@@ -130,3 +130,36 @@ class CustomerDnsTests(unittest.IsolatedAsyncioTestCase):
             )
         meter.settle.assert_not_called()
         meter.release.assert_awaited_once()
+
+
+    async def test_trial_upstream_failure_is_already_charged(self):
+        meter = AsyncMock()
+        meter.reserve.return_value = True
+        meter.settle.return_value = True
+        resolver = AsyncMock()
+        async def fail_after_charge(_query):
+            meter.settle.assert_awaited_once()
+            raise TimeoutError("upstream timeout")
+        resolver.resolve.side_effect = fail_after_charge
+        with self.assertRaises(TimeoutError):
+            await charge_one_question(
+                "aaaaaaaaaaaa.fi.dns.mnebyvpn.site", question("example.com"),
+                authorizer=AsyncMock(), meter=meter, resolver=resolver,
+                chargeable=lambda _: False, meter_policy=AsyncMock(return_value="TRIAL"),
+            )
+        meter.release.assert_not_called()
+
+    async def test_trial_revocation_after_charge_blocks_response(self):
+        meter = AsyncMock()
+        meter.reserve.return_value = True
+        meter.settle.return_value = True
+        resolver = AsyncMock()
+        resolver.resolve.side_effect = answer
+        with self.assertRaisesRegex(MeteredDnsError, "grant revoked"):
+            await charge_one_question(
+                "aaaaaaaaaaaa.fi.dns.mnebyvpn.site", question("example.com"),
+                authorizer=AsyncMock(), meter=meter, resolver=resolver,
+                chargeable=lambda _: False, meter_policy=AsyncMock(side_effect=["TRIAL", "TRIAL", None]),
+            )
+        meter.settle.assert_awaited_once()
+        meter.release.assert_not_called()
