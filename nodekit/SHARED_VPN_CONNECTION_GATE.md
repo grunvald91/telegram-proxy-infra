@@ -54,3 +54,20 @@ interface columns for `awg show <interface> dump` (AWG 3.1 fields), while
 peer rows remain eight columns. A WireGuard four-column parser falsely
 reported BLOCKED for FI217 in [live audit 45182487157](https://github.com/grunvald91/telegram-proxy-infra/actions/runs/45182487157).
 Reference: https://github.com/amnezia-vpn/amneziawg-tools/blob/ee0f0a9aa34ff0a0da4b3433b9512781cfe02843/src/show.c
+
+
+## Node lease client (offline candidate)
+
+The shared-vpn-node-lease.mjs module implements the node half of the controller
+wire contract: request signatures, pinned controller identity, exact session
+binding, conservative monotonic expiry, close-before-release, and fail-closed
+refresh. It is exercised using an injected synthetic transport gate, not a live
+VPN. The required adapter must provide close() and allowUntil(monotonicDeadline)
+with an independent hard timeout, initially deny traffic and verify identity
+binding before constructing a session. The hardTimeout flag describes that
+contract; it is not proof that a real adapter implements it.
+
+Do not wire this library to online counters or handshake polling as a claimed
+admission hook. Actual Xray device/session attribution, AWG key reuse semantics,
+kernel/transport gate, verified peer receipt publication and the private
+controller endpoint remain open. No production install or release flag changes.
