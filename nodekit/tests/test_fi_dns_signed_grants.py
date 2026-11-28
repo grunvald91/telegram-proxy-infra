@@ -180,5 +180,17 @@ class FiDnsGrantsTests(unittest.TestCase):
             grants.validate(policy(rows), now=T0+10)
 
 
+    def test_trial_policy_is_explicit_and_never_legacy_passthrough(self):
+        p = policy([item(state="ACTIVE_TRIAL")])
+        grants.validate(p, T0+10)
+        self.assertEqual(grants.meter_policy(p, HOST, now=T0+10), "TRIAL")
+        self.assertFalse(grants.authorized(p, HOST, now=T0+10)[0])
+        self.assertIsNone(grants.meter_policy(p, HOST, now=T0+91))
+        self.assertIsNone(grants.meter_policy(p, OTHER, now=T0+10))
+        self.assertEqual(grants.meter_policy(policy(), HOST, now=T0+10), "LEGACY")
+        self.assertNotEqual(grants.message(p), grants.message(dict(p, grants=[
+            dict(p["grants"][0], state="ACTIVE")])))
+
+
 if __name__ == "__main__":
     unittest.main()
