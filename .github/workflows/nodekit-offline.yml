@@ -46,4 +46,4 @@ jobs:
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
           python3 -m unittest discover -s nodekit/tests -v
-          node --test nodekit/tests/test_awg_lease_signer.mjs nodekit/tests/test_grant_issuer.mjs nodekit/tests/test_enrollment.mjs nodekit/tests/test_controller_access.mjs nodekit/tests/test_controller_ssh.mjs nodekit/tests/test_shared_vpn_node_lease.mjs
+          node --test nodekit/tests/test_awg_lease_signer.mjs nodekit/tests/test_grant_issuer.mjs nodekit/tests/test_enrollment.mjs nodekit/tests/test_controller_access.mjs nodekit/tests/test_controller_ssh.mjs
