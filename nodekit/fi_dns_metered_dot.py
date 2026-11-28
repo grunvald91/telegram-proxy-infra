@@ -212,6 +212,22 @@ async def charge_one_question(
                 flags = 0x8082 | (query[2] & 1) << 8
                 return query[:2] + struct.pack("!HHHHH", flags, 1, 0, 0, 0) + query[12:question_end(query)]
             raise MeteredDnsError("FI DNS quota denied")
+        # Trial accounting is per admitted valid question, even if the
+        # upstream times out. Reuse the existing atomic shared meter.
+        if mode == "TRIAL":
+            await still_allowed()
+            settled = (await asyncio.wait_for(
+                meter.settle(request_id), timeout=METER_TIMEOUT_SECONDS
+            )) is True
+            if not settled:
+                raise MeteredDnsError("DNS settlement not confirmed")
+            result = await asyncio.wait_for(
+                resolver.resolve(query), timeout=UPSTREAM_TIMEOUT_SECONDS
+            )
+            valid_answer(query, result)
+            await still_allowed()
+            return result
+
         result = await asyncio.wait_for(
             resolver.resolve(query), timeout=UPSTREAM_TIMEOUT_SECONDS
         )
