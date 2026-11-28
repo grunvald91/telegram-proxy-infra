@@ -141,7 +141,7 @@ def validate(data: object, now: float) -> dict:
                 not SHA.fullmatch(grant["tokenSha256"]) or
                 grant["tokenSha256"] <= previous or
                 grant["entitlementId"] in seen_entitlements or
-                grant["state"] not in ("ACTIVE", "REVOKED")):
+                grant["state"] not in ("ACTIVE", "ACTIVE_TRIAL", "REVOKED")):
             fail()
         expires = utc_seconds(grant["expiresAt"])
         if expires > issued + 366 * 86400:
@@ -196,6 +196,23 @@ def load(snapshot_path: Path, controller_public_spki: Path,
     valid = validate(data, time.time() if now is None else now)
     verify_signature(valid, controller_public_spki, expected_sha256)
     return valid
+
+
+def meter_policy(snapshot: dict, hostname: str, *, now: float | None = None) -> str | None:
+    """Only a verified current signed grant may choose the accounting mode."""
+    current = time.time() if now is None else now
+    try:
+        digest = hostname_digest(hostname)
+        if current >= utc_seconds(snapshot["validUntil"]):
+            return None
+        for grant in snapshot["grants"]:
+            if grant["tokenSha256"] == digest:
+                if utc_seconds(grant["expiresAt"]) <= current:
+                    return None
+                return {"ACTIVE": "LEGACY", "ACTIVE_TRIAL": "TRIAL"}.get(grant["state"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return None
 
 
 def authorized(snapshot: dict, hostname: str, *,
