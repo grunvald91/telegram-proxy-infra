@@ -68,3 +68,65 @@ class CustomerDnsTests(unittest.IsolatedAsyncioTestCase):
                 "aaaaaaaaaaaa.fi.dns.mnebyvpn.site", question("example.com"),
                 authorizer=direct, meter=AsyncMock(), resolver=upstream, chargeable=lambda _: False,
             )
+
+
+    async def test_signed_trial_charges_normal_cached_and_mapped_replies(self):
+        policy = chargeable_questions({"exact": ["www.youtube.com"], "families": []})
+        auth = AsyncMock()
+        meter = AsyncMock()
+        meter.reserve.side_effect = [True, True, True, False]
+        meter.settle.return_value = True
+        resolver = AsyncMock()
+        resolver.resolve.side_effect = answer
+        mode = AsyncMock(return_value="TRIAL")
+        name = "aaaaaaaaaaaa.fi.dns.mnebyvpn.site"
+        normal = question("example.com")
+        for q in (normal, normal, question("www.youtube.com")):
+            self.assertEqual(await charge_one_question(
+                name, q, authorizer=auth, meter=meter, resolver=resolver,
+                chargeable=policy, meter_policy=mode,
+            ), answer(q))
+        failed = await charge_one_question(
+            name, normal, authorizer=auth, meter=meter, resolver=resolver,
+            chargeable=policy, meter_policy=mode,
+        )
+        self.assertEqual(failed[3] & 15, 2)
+        self.assertEqual(meter.reserve.await_count, 4)
+        self.assertEqual(meter.settle.await_count, 3)
+        self.assertEqual(resolver.resolve.await_count, 3)
+        auth.allowed.assert_not_called()
+
+    async def test_legacy_direct_and_unknown_mode(self):
+        auth = AsyncMock()
+        meter = AsyncMock()
+        resolver = AsyncMock()
+        resolver.resolve.side_effect = answer
+        name = "aaaaaaaaaaaa.fi.dns.mnebyvpn.site"
+        normal = question("example.com")
+        mode = AsyncMock(return_value="LEGACY")
+        self.assertEqual(await charge_one_question(
+            name, normal, authorizer=auth, meter=meter, resolver=resolver,
+            chargeable=lambda _: False, meter_policy=mode,
+        ), answer(normal))
+        meter.reserve.assert_not_called()
+        mode.return_value = None
+        with self.assertRaises(MeteredDnsError):
+            await charge_one_question(
+                name, normal, authorizer=auth, meter=meter, resolver=resolver,
+                chargeable=lambda _: False, meter_policy=mode,
+            )
+        resolver.resolve.assert_awaited_once_with(normal)
+
+    async def test_trial_policy_revocation_blocks_inflight_answer(self):
+        meter = AsyncMock()
+        meter.reserve.return_value = True
+        resolver = AsyncMock()
+        resolver.resolve.side_effect = answer
+        with self.assertRaisesRegex(MeteredDnsError, "grant revoked"):
+            await charge_one_question(
+                "aaaaaaaaaaaa.fi.dns.mnebyvpn.site", question("example.com"),
+                authorizer=AsyncMock(), meter=meter, resolver=resolver,
+                chargeable=lambda _: False, meter_policy=AsyncMock(side_effect=["TRIAL", None]),
+            )
+        meter.settle.assert_not_called()
+        meter.release.assert_awaited_once()
