@@ -49,7 +49,7 @@ export function verifyDecision(signed,request,key,now){
 export class TrialNodeLease {
  constructor({nodeId,countryCode,entitlementId,peerSha256,nodeKey,controllerPin,exchange,gate,clock=Date.now,mono=()=>performance.now()}){
    if(!/^[a-z0-9][a-z0-9-]{2,39}$/.test(nodeId)||nodeId.endsWith('-')||!['DE','FI'].includes(countryCode)||!uuid.test(entitlementId)||!hex.test(peerSha256)||/^0+$/.test(peerSha256)||nodeKey?.type!=='private'||nodeKey.asymmetricKeyType!=='ed25519')throw Error('Invalid node session');
-   if(typeof exchange!=='function'||typeof gate?.close!=='function'||typeof gate?.allowFor!=='function'||gate.hardTimeout!==true)throw Error('Independent transport deadline gate required');
+   if(typeof exchange!=='function'||typeof gate?.close!=='function'||typeof gate?.allowUntil!=='function'||gate.hardTimeout!==true)throw Error('Independent transport deadline gate required');
    Object.assign(this,{nodeId,countryCode,entitlementId,peerSha256,nodeKey,exchange,gate,clock,mono});
    this.controller=pinnedKey(controllerPin);this.connectionId=randomUUID();this.state='NEW';this.deadline=0;this.queue=Promise.resolve();
  }
@@ -61,7 +61,7 @@ export class TrialNodeLease {
    const until=verifyDecision(response,r,this.controller,this.clock());
    // Conservative bound from BOTH local wall time and measured round trip.
    if(until===null)return 0;
-   return Math.floor(Math.min(until-this.clock(),45000-(this.mono()-start))-1000);
+   return Math.floor(Math.min(until-this.clock(),until-instant(response.decidedAt)-(this.mono()-start))-1000);
  }
  async closeLocal(){
    // On close failure never tell controller that the slot is free.
@@ -74,7 +74,7 @@ export class TrialNodeLease {
      const ttl=await this.request('claim');
      if(ttl<=0)return false;
      const end=this.mono()+ttl;
-     await this.gate.allowFor(ttl);
+     await this.gate.allowUntil(end);
      if(this.mono()>=end){await this.closeLocal();return false;}
      this.deadline=end;this.state='ACTIVE';return true;
    }catch{await this.closeLocal();return false;}
@@ -85,7 +85,7 @@ export class TrialNodeLease {
      const old=this.deadline,ttl=await this.request('refresh');
      if(ttl<=0||this.mono()>=old){await this.closeLocal();return false;}
      const end=this.mono()+ttl;
-     await this.gate.allowFor(ttl);
+     await this.gate.allowUntil(end);
      if(this.mono()>=end){await this.closeLocal();return false;}
      this.deadline=end;return true;
    }catch{await this.closeLocal();return false;}
