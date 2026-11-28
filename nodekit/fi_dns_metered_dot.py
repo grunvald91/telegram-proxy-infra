@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 import struct
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 import uuid
 
@@ -160,6 +160,7 @@ async def charge_one_question(
     authorizer: Authorizer | None, meter: QueryMeter | None,
     resolver: Resolver | None,
     chargeable: Callable[[bytes], bool] | None = None,
+    meter_policy: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> bytes:
     """Refuse unauthorized/over-quota queries BEFORE opening any upstream.
 
@@ -174,16 +175,24 @@ async def charge_one_question(
         token_sha256 = hostname_digest(hostname)
     except ValueError as exc:
         raise MeteredDnsError("Unsupported FI DNS hostname") from exc
-    if await asyncio.wait_for(
+    mode = None
+    if meter_policy is not None:
+        mode = await asyncio.wait_for(meter_policy(hostname), timeout=METER_TIMEOUT_SECONDS)
+        if mode not in ("LEGACY", "TRIAL"):
+            raise MeteredDnsError("Inactive or revoked FI entitlement")
+    elif await asyncio.wait_for(
         authorizer.allowed(hostname), timeout=METER_TIMEOUT_SECONDS
     ) is not True:
         raise MeteredDnsError("Inactive or revoked FI entitlement")
 
     async def still_allowed():
-        if await asyncio.wait_for(authorizer.allowed(hostname), timeout=METER_TIMEOUT_SECONDS) is not True:
+        if meter_policy is not None:
+            if await asyncio.wait_for(meter_policy(hostname), timeout=METER_TIMEOUT_SECONDS) != mode:
+                raise MeteredDnsError("FI DNS grant revoked while resolving")
+        elif await asyncio.wait_for(authorizer.allowed(hostname), timeout=METER_TIMEOUT_SECONDS) is not True:
             raise MeteredDnsError("FI DNS grant revoked while resolving")
 
-    if chargeable is not None and not chargeable(query):
+    if mode != "TRIAL" and chargeable is not None and not chargeable(query):
         result = await asyncio.wait_for(resolver.resolve(query), timeout=UPSTREAM_TIMEOUT_SECONDS)
         valid_answer(query, result)
         await still_allowed()
@@ -207,14 +216,14 @@ async def charge_one_question(
             resolver.resolve(query), timeout=UPSTREAM_TIMEOUT_SECONDS
         )
         valid_answer(query, result)
-        if chargeable is not None:
+        if chargeable is not None or meter_policy is not None:
             await still_allowed()
         settled = (await asyncio.wait_for(
             meter.settle(request_id), timeout=METER_TIMEOUT_SECONDS
         )) is True
         if not settled:
             raise MeteredDnsError("DNS settlement not confirmed")
-        if chargeable is not None:
+        if chargeable is not None or meter_policy is not None:
             await still_allowed()
         return result
     finally:
@@ -235,6 +244,7 @@ async def serve_one_tls_stream(
     hostname: str, *, authorizer: Authorizer | None,
     meter: QueryMeter | None, resolver: Resolver | None,
     chargeable: Callable[[bytes], bool] | None = None,
+    meter_policy: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> None:
     """Sequential RFC7858 two-byte framed questions on an authenticated TLS stream.
 
@@ -256,7 +266,7 @@ async def serve_one_tls_stream(
             )
             answer = await charge_one_question(
                 hostname, request, authorizer=authorizer,
-                meter=meter, resolver=resolver, chargeable=chargeable,
+                meter=meter, resolver=resolver, chargeable=chargeable, meter_policy=meter_policy,
             )
             writer.write(struct.pack("!H", len(answer)) + answer)
             await asyncio.wait_for(writer.drain(), timeout=WRITE_TIMEOUT_SECONDS)
