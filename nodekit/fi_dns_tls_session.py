@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 import ssl
 import threading
@@ -20,7 +20,7 @@ import weakref
 from fi_dns_metered_dot import (
     Authorizer, QueryMeter, Resolver, serve_one_tls_stream,
 )
-from fi_dns_signed_grants import hostname_digest, authorized
+from fi_dns_signed_grants import hostname_digest, authorized, meter_policy
 from fi_dns_guarded_ingress import Guard
 from fi_regional_cert_stage import DEST as REGIONAL_CERT_DIR, verify_pair
 
@@ -48,6 +48,15 @@ class SignedFiGrantAuthorizer:
         # high-water/cache lock inside the worker until verification finishes.
         with self._worker_lock:
             return self.guard._verified_policy()
+
+    async def meter_policy(self, hostname: str) -> str | None:
+        try:
+            hostname_digest(hostname)
+            async with self._lock:
+                snapshot = await asyncio.to_thread(self._verify_serialized)
+            return meter_policy(snapshot, hostname)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
 
     async def allowed(self, hostname: str) -> bool:
         try:
@@ -90,6 +99,7 @@ async def make_metered_loopback_server(
     resolver: Resolver | None,
     listen_port: int = LISTEN_PORT,
     chargeable: Callable[[bytes], bool] | None = None,
+    meter_policy: Callable[[str], Awaitable[str | None]] | None = None,
 ) -> asyncio.AbstractServer:
     """Bind loopback only after certificate and all accounting gates verified.
 
@@ -128,7 +138,7 @@ async def make_metered_loopback_server(
             counted = True
             await serve_one_tls_stream(
                 reader, writer, name, authorizer=authorizer,
-                meter=meter, resolver=resolver, chargeable=chargeable,
+                meter=meter, resolver=resolver, chargeable=chargeable, meter_policy=meter_policy,
             )
         finally:
             if counted and digest is not None:
