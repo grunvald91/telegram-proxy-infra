@@ -1,5 +1,8 @@
 from importlib.util import module_from_spec, spec_from_file_location
+import os
 from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +13,33 @@ spec.loader.exec_module(flow)
 
 
 class GoogleFlowActivationTest(unittest.TestCase):
+    def test_de_vpn_guard_requires_live_provisioner_and_healthy_child(self):
+        script = flow.ROOT / 'scripts/mnebydns-dot-config-change-20261111.sh'
+        with TemporaryDirectory() as directory:
+            mock = Path(directory)
+            tools = {
+                'systemctl': '[ "$*" = "is-active --quiet mnebyvpn-vpn-provisioner.service" ] && [ "$UNIT" = 1 ]',
+                'curl': 'printf "%s" "$HEALTH"; exit "$CURL_STATUS"',
+            }
+            for name, body in tools.items():
+                path = mock / name
+                path.write_text('#!/bin/sh\n' + body + '\n')
+                path.chmod(0o700)
+            cases = (
+                ('1', '{"healthy":true}', '0', 0),
+                ('0', '{"healthy":true}', '0', 3),
+                ('1', '{"healthy":false}', '0', 3),
+                ('1', 'malformed', '0', 3),
+                ('1', '{"healthy":true}', '22', 3),
+            )
+            for unit, health, status, expected in cases:
+                with self.subTest(unit=unit, health=health, curl_status=status):
+                    env = dict(os.environ, PATH=f'{directory}:{os.environ["PATH"]}',
+                               UNIT=unit, HEALTH=health, CURL_STATUS=status)
+                    result = subprocess.run(['bash', script, '--de-vpn-health'],
+                                            env=env, capture_output=True, check=False)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_only_verified_flow_redirect_advances(self):
         result = {'tls': 'verified', 'status': 301, 'redirect_host': 'flow.google.com'}
         with patch.object(flow, 'https_probe', return_value=result) as probe:

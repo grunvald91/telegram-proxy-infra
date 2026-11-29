@@ -2,6 +2,18 @@
 # Shared CoreDNS config-change readiness check. Never blindly restart a
 # resolver that already has the tested CoreDNS reload plugin configured.
 set -Eeuo pipefail
+if [[ "$#" == 1 && "$1" == --de-vpn-health ]]; then
+  service=mnebyvpn-vpn-provisioner.service
+  if ! systemctl is-active --quiet "$service" ||
+     ! curl --noproxy '*' --fail --silent --max-time 5 --max-filesize 4096 \
+        http://10.66.77.1:18944/healthz |
+        python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("healthy") is True else 1)' 2>/dev/null; then
+    echo "owner_domain_preflight_service_unhealthy=$service" >&2
+    exit 3
+  fi
+  echo 'owner_domain_de_vpn_child_healthy=true'
+  exit 0
+fi
 [[ $# == 1 && "$1" == /opt/mnebydns-dot/Corefile ]] || exit 2
 dns="$1"
 service=mnebydns-dot.service
