@@ -39,8 +39,15 @@ test -s "$work/mnebydns-owner-domain-render-20261110.py"
 test -s "$work/mnebydns-owner-domain-rollback-20261110.sh"
 test -s "$work/mnebydns-dot-config-change-20261111.sh"
 bash "$work/mnebydns-dot-config-change-20261111.sh" --de-vpn-health
-test -x /opt/mnebydns-maintenance/mnebydns_safe_deploy.py
-python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py status >/dev/null
+deployer=/opt/mnebydns-maintenance/mnebydns_safe_deploy.py
+[[ -f "$deployer" && -r "$deployer" && -O "$deployer" && ! -L "$deployer" ]] || {
+  echo 'owner_domain_deployer_unavailable=true' >&2
+  exit 3
+}
+python3 "$deployer" status >/dev/null || {
+  echo 'owner_domain_deployer_status_failed=true' >&2
+  exit 3
+}
 # Refuse any route edit BEFORE touching nginx or Corefile when a non-disruptive
 # CoreDNS reload cannot be verified. Legacy config needs separate maintenance.
 grep -Fxq '    reload 5s 1s' "$dns" || {
