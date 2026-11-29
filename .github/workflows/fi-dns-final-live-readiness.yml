@@ -1,10 +1,10 @@
-name: FI Smart DNS final live readiness (read-only)
+name: Smart DNS live readiness and reviewed personal route refresh
 "on":
   pull_request:
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py", "nodekit/tests/test_google_personal_refresh.py"]
   push:
     branches: [main]
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py"]
   workflow_dispatch:
   schedule:
     - cron: "17 5 * * 2"
@@ -38,6 +38,7 @@ jobs:
           bash -n /tmp/fi-live-readiness.sh
           python3 -B -m unittest discover -s nodekit/tests -p 'test_fi_dns_live_inventory.py' -v
           python3 -B -m unittest discover -s nodekit/tests -p 'test_google_flow_route_audit.py' -v
+          python3 -B -m unittest discover -s nodekit/tests -p 'test_google_personal_refresh.py' -v
   live-readiness:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -51,7 +52,7 @@ jobs:
       FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, fetch-depth: 2}
       - name: Verify pinned hosts and inspect live deployment gates
         shell: bash
         run: |
@@ -162,6 +163,38 @@ jobs:
               -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" \
               root@89.125.90.101 "$@"
           }
+          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
+              git diff --name-only HEAD^ HEAD -- \
+                nodekit/google_fi_personal_refresh.py scripts/mnebydns-google-de-personal.py |
+              grep -q .; then
+            # Same reviewed DE route source feeds both countries.
+            DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
+              python3 -B scripts/mnebydns-google-personal-source.py > "$audit/google-source.json"
+            tag="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            [[ "$tag" =~ ^[0-9]+-[0-9]+$ ]]
+            ru_work="/var/lib/mnebydns-google-de-refresh/$tag"
+            fi_work="/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/google-refresh-$tag"
+            ru_node "umask 077; install -d -m 0700 /var/lib/mnebydns-google-de-refresh; mkdir -m 0700 '$ru_work'"
+            fi_node "umask 077; mkdir -m 0700 '$fi_work'"
+            ru_node "umask 077; cat > '$ru_work/source.json'" < "$audit/google-source.json"
+            fi_node "umask 077; cat > '$fi_work/source.json'" < "$audit/google-source.json"
+            ru_node "umask 077; cat > '$ru_work/refresh.py'" < scripts/mnebydns-google-de-personal.py
+            fi_node "umask 077; cat > '$fi_work/refresh.py'" < nodekit/google_fi_personal_refresh.py
+            fi_node "umask 077; cat > '$fi_work/google_flow_route_audit.py'" < nodekit/google_flow_route_audit.py
+            refresh_result=0
+            ru_node "python3 -B '$ru_work/refresh.py' refresh '$ru_work'" |
+              tee -a "$GITHUB_STEP_SUMMARY" || refresh_result=1
+            fi_node "set -eu
+              cmd=\$(systemctl show --value -p ExecStart mnebyvpn-fi-dns-country.service)
+              case \"\$cmd\" in
+                *'/opt/mnebyvpn-fi-dns-customers-v1/fi_routed_runtime.py'*) root=/opt/mnebyvpn-fi-dns-customers-v1 ;;
+                *'/opt/mnebyvpn-fi-dns-country-v2/fi_routed_runtime.py'*) root=/opt/mnebyvpn-fi-dns-country-v2 ;;
+                *) exit 2 ;;
+              esac
+              PYTHONPATH=\"\$root\" python3 -B '$fi_work/refresh.py' refresh '$fi_work'" |
+              tee -a "$GITHUB_STEP_SUMMARY" || refresh_result=1
+            echo "$refresh_result" > "$audit/refresh-status"
+          fi
           capture() {
             local name="$1"; shift
             if ! "$@" > "$audit/$name" 2>/dev/null || [[ ! -s "$audit/$name" ]]; then
@@ -234,7 +267,11 @@ jobs:
           capture fi-sni fi_node 'systemctl is-active --quiet mnebyvpn-fi-sni-routed-v3.service && head -c 500001 /run/credentials/mnebyvpn-fi-sni-routed-v3.service/nginx.conf'
           capture fi-origin fi_node 'systemctl is-active --quiet mnebyvpn-fi-dns-country.service && PYTHONPATH=/opt/mnebyvpn-fi-dns-country-v2 python3 -B - --fi-origin' < nodekit/google_flow_route_audit.py
           python3 -B nodekit/google_flow_route_audit.py "$audit" "$RUNNER_TEMP/google-flow-coverage.json" --live | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -e "$audit/refresh-status" ]]; then
+            test "$(cat "$audit/refresh-status")" = 0
+          fi
       - name: Publish public Google domain coverage matrix
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: google-flow-coverage

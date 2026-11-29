@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Read confirmed Google exact routes from the single live DE source."""
+import importlib.util
+import json
+from pathlib import Path
+
+path = Path(__file__).with_name('mnebydns-owner-google-approved.py')
+spec = importlib.util.spec_from_file_location('approved', path)
+assert spec and spec.loader
+approved = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(approved)
+owner = approved.owner
+
+
+def main():
+    if not owner.live_checkpoint_unchanged():
+        raise RuntimeError('Shared route checkpoint differs from live configuration')
+    candidates = sorted(set(approved.inventory()) | {'flow.google'})
+    core = approved.bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile')
+    nginx = approved.bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
+    selected = approved.committed_routes(candidates, dict.fromkeys(candidates, ('PENDING', '1')), core, nginx)
+    hosts = [host for host, _ in selected]
+    if 'flow.google' not in hosts or not owner.live_checkpoint_unchanged():
+        raise RuntimeError('Flow source unverified')
+    print(json.dumps({'hosts': hosts, 'core_sha256': approved.bulk.sha(core)}))
+
+
+if __name__ == '__main__':
+    main()
