@@ -27,6 +27,18 @@ de = load('fixture_de_refresh', NODEKIT.parent / 'scripts/mnebydns-google-de-per
 
 
 class GooglePersonalRefreshTests(unittest.TestCase):
+    def test_fi_waits_for_dns_before_reopening_sockets(self):
+        with (patch.object(fi, 'command') as command,
+              patch.object(fi, 'active', return_value=True),
+              patch.object(fi, 'wire_query', return_value=(0, 1, [fi.FI])),
+              patch.object(fi, 'healthy', return_value=True)):
+            fi.start()
+        self.assertEqual([c.args for c in command.call_args_list], [
+            ('systemctl', 'stop', *fi.SOCKETS),
+            ('systemctl', 'restart', fi.SNI, fi.DNS),
+            ('systemctl', 'start', *fi.SOCKETS),
+        ])
+
     def test_docker_mount_order_is_not_configuration_drift(self):
         a = {'Destination': '/one', 'Source': '/existing', 'RW': False}
         b = {'Destination': '/two', 'Source': '/other', 'RW': True}
