@@ -187,6 +187,48 @@ jobs:
             capture de-core de_node 'test -f /opt/mnebydns-dot/Corefile && test "$(stat -c %s /opt/mnebydns-dot/Corefile)" -le 2000000 && cat /opt/mnebydns-dot/Corefile'
             capture de-sni de_node 'nginx -T 2>/dev/null | head -c 2000001'
             capture de-personal de_node "$personal"
+            if ! de_node 'python3 -' <<'DE_OWNER_PREFLIGHT' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          from urllib.request import urlopen
+
+          def run(*args):
+              return subprocess.run(args, capture_output=True, text=True, timeout=12)
+
+          def flag(label, value):
+              print('DE_OWNER_ROUTE_' + label + '=' + str(value).lower())
+
+          deployer = '/opt/mnebydns-maintenance/mnebydns_safe_deploy.py'
+          flag('DEPLOYER_EXECUTABLE', os.access(deployer, os.X_OK))
+          result = run('python3', deployer, 'status')
+          try:
+              reason = json.loads(result.stdout).get('reason', '')
+          except (ValueError, AttributeError):
+              reason = ''
+          known = {
+              'CoreDNS Corefile must be root:reader mode 0640': 'config_permissions',
+              'CoreDNS service lost restricted reader group': 'restricted_reader_group',
+              'Installer directories not initialized': 'deployer_paths',
+              'Untrusted installer location': 'deployer_paths',
+          }
+          flag('DEPLOYER_STATUS', 'pass' if result.returncode == 0 else known.get(reason, 'failed'))
+          flag('RELOAD_DIRECTIVE', '    reload 5s 1s' in Path('/opt/mnebydns-dot/Corefile').read_text().splitlines())
+          plugins = run('/opt/mnebydns-dot/coredns', '-plugins')
+          flag('RELOAD_PLUGIN', plugins.returncode == 0 and bool(re.search(r'(^|[\s.])reload([\s]|$)', plugins.stdout + plugins.stderr)))
+          flag('NGINX_SYNTAX', run('nginx', '-t').returncode == 0)
+          flag('VPN_UNIT', run('systemctl', 'is-active', '--quiet', 'mnebyvpn-vpn-provisioner.service').returncode == 0)
+          try:
+              with urlopen('http://10.66.77.1:18944/healthz', timeout=5) as response:
+                  flag('VPN_CHILD', response.status == 200 and json.loads(response.read(4096)).get('healthy') is True)
+          except (OSError, ValueError, AttributeError):
+              flag('VPN_CHILD', False)
+          DE_OWNER_PREFLIGHT
+            then
+              echo 'DE_OWNER_ROUTE_PREFLIGHT_UNAVAILABLE=true' | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           capture fi-core fi_node 'systemctl is-active --quiet mnebyvpn-fi-dns-country.service && head -c 500001 /var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/CountryRoutedCorefile'
           capture fi-sni fi_node 'systemctl is-active --quiet mnebyvpn-fi-sni-routed-v3.service && head -c 500001 /run/credentials/mnebyvpn-fi-sni-routed-v3.service/nginx.conf'
