@@ -38,5 +38,18 @@ class GoogleApprovedRoutes(unittest.TestCase):
             approved.finalize([('gemini.google', '93.184.215.14')], {'gemini.google': ('PENDING', '6')})
         statement = sql.call_args.args[0]
         self.assertIn("('gemini.google','93.184.215.14',6)", statement)
-        self.assertIn('d.revision=v.revision', statement)
+        self.assertIn('revision=d.revision+1', statement)
+        self.assertIn('d.revision=v.expected_revision', statement)
         self.assertIn('GOOGLE_555_DB_CAS_LOST', statement)
+
+    def test_reconcile_only_complete_owner_markers_with_the_live_pin(self):
+        host = 'gemini.google'
+        ip = '93.184.215.14'
+        candidates = [host]
+        states = {host: ('PENDING', '1')}
+        dns = approved.renderer.core_add(CORE, host)
+        sni = approved.renderer.nginx_add(NGINX, host, ip)
+        self.assertEqual(approved.committed_routes(candidates, states, dns, sni), [(host, ip)])
+        self.assertEqual(approved.committed_routes(candidates, {host: ('ACTIVE', '2')}, dns, sni), [])
+        with self.assertRaisesRegex(RuntimeError, 'Inconsistent committed owner marker'):
+            approved.committed_routes(candidates, states, dns, NGINX)
