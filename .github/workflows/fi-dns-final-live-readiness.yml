@@ -1,11 +1,13 @@
 name: FI Smart DNS final live readiness (read-only)
 "on":
   pull_request:
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py"]
   push:
     branches: [main]
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py"]
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 2"
 permissions: {contents: read}
 concurrency:
   group: mnebyvpn-fleet-fi
@@ -34,7 +36,8 @@ jobs:
           Path('/tmp/fi-live-readiness.sh').write_text(text)
           PY
           bash -n /tmp/fi-live-readiness.sh
-          python3 -m unittest discover -s nodekit/tests -p 'test_fi_dns_live_inventory.py' -v
+          python3 -B -m unittest discover -s nodekit/tests -p 'test_fi_dns_live_inventory.py' -v
+          python3 -B -m unittest discover -s nodekit/tests -p 'test_google_flow_route_audit.py' -v
   live-readiness:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -42,6 +45,7 @@ jobs:
     timeout-minutes: 12
     environment: node-fi
     env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
       RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
       FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
       FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
@@ -143,3 +147,55 @@ jobs:
           fi_node 'for unit in mnebyvpn-fi-dns-country.service mnebyvpn-fi-public-dot.socket; do if systemctl is-active --quiet "$unit"; then printf "%s=active\n" "$unit"; else printf "%s=inactive\n" "$unit"; fi; done'
           fi_node 'python3 -' < nodekit/fi_dns_live_inventory.py
           echo 'LIVE_READINESS_READ_ONLY=true'
+
+          # Raw snapshots stay in the runner's private directory.
+          audit="$work/flow"
+          mkdir -m 0700 "$audit"
+          trap 'rm -rf -- "$audit"' EXIT
+          ru_node() { SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          de_node() {
+            SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null \
+              -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+              -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no \
+              -o ClearAllForwardings=yes -o PubkeyAuthentication=no \
+              -o PreferredAuthentications=password -o ConnectTimeout=12 -o LogLevel=ERROR \
+              -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" \
+              root@89.125.90.101 "$@"
+          }
+          capture() {
+            local name="$1"; shift
+            if ! "$@" > "$audit/$name" 2>/dev/null || [[ ! -s "$audit/$name" ]]; then
+              rm -f -- "$audit/$name"
+              printf '%s snapshot unavailable\n' "$name"
+            fi
+          }
+          personal=$(cat <<'PERSONAL_COMMAND'
+          docker exec mnebydns-personal-dot-private sh -ec '
+            path=${MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_FILE:-}
+            case "$path" in /run/mnebydns-personal/policy*.json) ;; *) exit 2 ;; esac
+            test "$(dirname "$path")" = /run/mnebydns-personal
+            test "$(wc -c < "$path")" -le 500000
+            if test -n "${MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256:-}"; then
+              test "$(sha256sum "$path" | cut -d " " -f 1)" = "$MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256"
+            fi
+            cat -- "$path"'
+          PERSONAL_COMMAND
+          )
+          capture ru-sni ru_node 'nginx -T 2>/dev/null | head -c 2000001'
+          capture ru-personal ru_node "$personal"
+          if [[ -n "$DE_PASSWORD" ]]; then
+            capture de-core de_node 'test -f /opt/mnebydns-dot/Corefile && test "$(stat -c %s /opt/mnebydns-dot/Corefile)" -le 2000000 && cat /opt/mnebydns-dot/Corefile'
+            capture de-sni de_node 'nginx -T 2>/dev/null | head -c 2000001'
+            capture de-personal de_node "$personal"
+          fi
+          capture fi-core fi_node 'systemctl is-active --quiet mnebyvpn-fi-dns-country.service && head -c 500001 /var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/CountryRoutedCorefile'
+          capture fi-sni fi_node 'systemctl is-active --quiet mnebyvpn-fi-sni-routed-v3.service && head -c 500001 /run/credentials/mnebyvpn-fi-sni-routed-v3.service/nginx.conf'
+          capture fi-origin fi_node 'systemctl is-active --quiet mnebyvpn-fi-dns-country.service && PYTHONPATH=/opt/mnebyvpn-fi-dns-country-v2 python3 -B - --fi-origin' < nodekit/google_flow_route_audit.py
+          python3 -B nodekit/google_flow_route_audit.py "$audit" "$RUNNER_TEMP/google-flow-coverage.json" --live | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish public Google domain coverage matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: google-flow-coverage
+          path: ${{ runner.temp }}/google-flow-coverage.json
+          if-no-files-found: error
+          retention-days: 14
