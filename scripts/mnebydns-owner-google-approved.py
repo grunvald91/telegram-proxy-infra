@@ -155,6 +155,7 @@ def release():
     if not selected:
         emit('NO_NEW_ELIGIBLE_ROUTES', approved=len(hosts))
         return
+    emit('PREFLIGHT_READY', eligible=len(selected), approved=len(hosts))
     bulk.batch.ensure_quiet()
     try:
         _, base, _ = bulk.stage_and_verify(selected, summary, prepared_work=True)
