@@ -27,6 +27,13 @@ de = load('fixture_de_refresh', NODEKIT.parent / 'scripts/mnebydns-google-de-per
 
 
 class GooglePersonalRefreshTests(unittest.TestCase):
+    def test_docker_mount_order_is_not_configuration_drift(self):
+        a = {'Destination': '/one', 'Source': '/existing', 'RW': False}
+        b = {'Destination': '/two', 'Source': '/other', 'RW': True}
+        self.assertEqual(de.mounts({'Mounts': [a, b]}), de.mounts({'Mounts': [b, a]}))
+        self.assertNotEqual(de.mounts({'Mounts': [a, b]}),
+                            de.mounts({'Mounts': [b, dict(a, RW=True)]}))
+
     def test_de_preserves_rules_and_skips_already_covered_names(self):
         raw, added = de.extend(b'["*.google.com","private.example.org"]',
                                ['flow.google', 'flow.google.com', 'google.com'])
