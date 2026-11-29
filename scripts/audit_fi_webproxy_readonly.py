@@ -65,10 +65,10 @@ def inventory():
             'active': active}
 
 def compare(ru, fi):
-    known = all(v is not None for v in [ru['upstreams'], fi['addresses'], fi['listeners']])
-    candidates = [] if not known else [(host,port) for host,port in ru['upstreams'] if host in fi['addresses']]
+    known = all(v is not None for v in [ru['upstreams'], ru['addresses'], fi['addresses'], fi['listeners']])
+    candidates = [] if not known else [(host,port) for host,port in ru['upstreams'] if host in fi['addresses'] and host not in ru['addresses']]
     matched = [(host,port) for host,port in candidates if any(
-        p == port and h in (host, '*', '0.0.0.0', '[::]') for h,p in fi['listeners'])]
+        p == port and h in (host, '0.0.0.0') for h,p in fi['listeners'])]
     return {'ru_running_web_units': ru['active']['web'],
             'fi_running_web_units': fi['active']['web'],
             'fi_running_mtproxy_units': fi['active']['mtproxy'],
@@ -81,7 +81,7 @@ def compare(ru, fi):
 def self_test():
     assert upstreams(' proxy_pass http://10.2.0.3:8082/private;\n server 127.0.0.1:2399;\n proxy_pass http://$backend;') == [('10.2.0.3', 8082)]
     assert listeners('LISTEN 0 128 10.2.0.3:8082 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:8083 0.0.0.0:*') == [('10.2.0.3',8082)]
-    ru = {'upstreams': [('10.2.0.3',8082),('10.2.0.4',8082)], 'active': {'web': 0}}
+    ru = {'addresses':['10.2.0.2'], 'upstreams': [('10.2.0.3',8082),('10.2.0.4',8082)], 'active': {'web': 0}}
     fi = {'addresses':['10.2.0.3'], 'listeners':[('0.0.0.0',8082)], 'active':{'web':1,'mtproxy':1}}
     result = compare(ru,fi)
     assert result['ru_literal_upstreams_matching_fi_addresses'] == result['matching_fi_tcp_listeners'] == 1
