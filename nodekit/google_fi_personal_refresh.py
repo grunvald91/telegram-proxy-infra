@@ -76,20 +76,40 @@ def healthy():
     return all(active(unit) for unit in (DNS, SNI, GUARD, *SOCKETS))
 
 
+def restore_public_dot():
+    socket_unit = SOCKETS[0]
+    if active(socket_unit):
+        return
+    require(all(active(unit) for unit in (DNS, SNI, GUARD)), 'fi_dot_dependencies_inactive')
+    read(STATE / 'public-dot.enable', 128)
+    require(command('systemctl', 'is-enabled', socket_unit).strip() == b'enabled',
+            'fi_public_dot_not_enabled')
+    command('systemctl', 'start', socket_unit, timeout=25)
+    require(active(socket_unit), 'fi_public_dot_restart_failed')
+    with socket.create_connection((FI, 853), timeout=5) as raw:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname=CONNECTION[2]):
+            pass
+    print('GOOGLE_555_FI_PUBLIC_DOT_RESTORED=true', flush=True)
+
+
 def start():
     require(active(GUARD), 'fi_egress_guard_inactive')
     command('systemctl', 'stop', *SOCKETS, timeout=25)
     command('systemctl', 'restart', SNI, DNS, timeout=45)
-    command('systemctl', 'start', *SOCKETS, timeout=25)
     for _ in range(28):
-        if healthy():
+        if active(DNS) and active(SNI):
             try:
                 if wire_query('flow.google.com', 1, *CONNECTION) == (0, 1, [FI]):
-                    return
+                    break
             except (OSError, ValueError, EOFError):
                 pass
         time.sleep(1)
-    raise RuntimeError('fi_runtime_not_ready')
+    else:
+        raise RuntimeError('fi_runtime_not_ready')
+    command('systemctl', 'start', *SOCKETS, timeout=25)
+    if not active(SOCKETS[0]):
+        restore_public_dot()
+    require(healthy(), 'fi_public_sockets_not_ready')
 
 
 def snapshot(folder, values):
@@ -137,23 +157,14 @@ def verify(names):
             results[i] = (name, dns, tls_check(name))
     for name, dns, tls in results:
         print('GOOGLE_555_FI', name, 'DNS', dns, 'TLS', tls, flush=True)
-    require(all(dns and tls == 'verified' for _, dns, tls in results), 'fi_public_google_verification_failed')
+    return [name for name, dns, tls in results if not dns or tls != 'verified']
 
 
-def refresh(work):
-    require(healthy(), 'existing_fi_service_unhealthy')
-    source = json.loads(read(work / 'source.json', 16000))
-    before = tuple(read(x, 500000) for x in FILES)
-    private_core = read(STATE / 'PrivateCorefile', 120000).decode('ascii')
-    after, added = generate(before, private_core, source)
-    if not added:
-        verify(source['hosts'])
-        print('GOOGLE_555_FI_LIVE=true added=0', flush=True)
-        return
+def apply(work, before, after, source):
     snapshot(work / 'before', before)
     snapshot(work / 'after', after)
     command('nginx', '-t', '-c', str(work / 'after' / 'RoutedNginxV2.conf'), timeout=15)
-    unit = 'mnebydns-google-fi-' + work.name.rsplit('-', 2)[-2] + '-' + work.name.rsplit('-', 1)[-1]
+    unit = 'mnebydns-' + work.name
     # When the runner is interrupted, the timer restores both serving configs.
     runtime = os.environ['PYTHONPATH']
     command('systemd-run', '--quiet', '--unit=' + unit, '--on-active=6min',
@@ -161,18 +172,45 @@ def refresh(work):
     try:
         install(before, after)
         start()
-        verify(source['hosts'])
+        failures = verify(source['hosts'])
+        if failures:
+            rollback(work)
         immutable(work / 'committed', (source['core_sha256'] + '\n').encode())
     except Exception:
         rollback(work)
         raise
     command('systemctl', 'stop', unit + '.timer')
-    print(f'GOOGLE_555_FI_LIVE=true added={len(added)}', flush=True)
+    return failures
+
+
+def refresh(work):
+    restore_public_dot()
+    require(healthy(), 'existing_fi_service_unhealthy')
+    source = json.loads(read(work / 'source.json', 16000))
+    before = tuple(read(x, 500000) for x in FILES)
+    private_core = read(STATE / 'PrivateCorefile', 120000).decode('ascii')
+    after, added = generate(before, private_core, source)
+    if not added:
+        require(not verify(source['hosts']), 'fi_public_google_verification_failed')
+        print('GOOGLE_555_FI_LIVE=true added=0', flush=True)
+        return
+    failures = apply(work, before, after, source)
+    if failures:
+        require('flow.google' not in failures, 'fi_flow_route_unverified')
+        require(all(name in added for name in failures), 'fi_existing_route_regression')
+        reduced = dict(source, hosts=[name for name in source['hosts'] if name not in failures])
+        after, added = generate(before, private_core, reduced)
+        retry = work.with_name(work.name + '-verified')
+        private_dir(retry, create=True)
+        require(not apply(retry, before, after, reduced), 'fi_verified_subset_failed')
+        for name in failures:
+            print('GOOGLE_555_FI_UNVERIFIED=' + name, flush=True)
+    print(f'GOOGLE_555_FI_LIVE=true added={len(added)} pending={len(failures)}', flush=True)
 
 
 def main():
     host(FI)
-    require(len(sys.argv) == 3 and re.fullmatch(r'/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/google-refresh-[0-9]+-[0-9]+', sys.argv[2]), 'bad_work_path')
+    require(len(sys.argv) == 3 and re.fullmatch(r'/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/google-refresh-[0-9]+-[0-9]+(?:-verified)?', sys.argv[2]), 'bad_work_path')
     work = Path(sys.argv[2])
     private_dir(work)
     with (STATE / '.google-route-refresh.lock').open('a') as lock:
