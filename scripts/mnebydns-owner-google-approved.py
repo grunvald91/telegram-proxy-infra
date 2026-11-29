@@ -125,13 +125,46 @@ def verify(selected):
 def finalize(selected, states):
     values = ','.join(f"('{h}','{ip}',{states[h][1]})" for h, ip in selected)
     owner.sql("DO $release$ DECLARE modified integer; BEGIN "
-              "UPDATE dns_admin_domains d SET status='ACTIVE', revision=revision+1, "
+              "UPDATE dns_admin_domains d SET status='ACTIVE', revision=d.revision+1, "
               "verified_origin_ip=v.ip::inet, applied_at=now(), confirmed_at=now(), "
               "updated_at=now(), last_error_code=NULL, canary_run_id=NULL, canary_expires_at=NULL "
-              f'FROM (VALUES {values}) AS v(host,ip,revision) '
-              "WHERE d.domain=v.host AND d.revision=v.revision AND d.status IN ('PENDING','FAILED'); "
+              f'FROM (VALUES {values}) AS v(host,ip,expected_revision) '
+              "WHERE d.domain=v.host AND d.revision=v.expected_revision AND d.status IN ('PENDING','FAILED'); "
               f"GET DIAGNOSTICS modified=ROW_COUNT; IF modified<>{len(selected)} "
               "THEN RAISE EXCEPTION 'GOOGLE_555_DB_CAS_LOST'; END IF; END $release$;")
+
+
+def committed_routes(hosts, states, core, nginx):
+    selected = []
+    for host in hosts:
+        tag = renderer.mark(host)
+        marker = rf'(?m)^[ \t]*# BEGIN {re.escape(tag)}[ \t]*\n(.*?)^[ \t]*# END {re.escape(tag)}[ \t]*$'
+        dns = re.findall(marker, core, re.S)
+        sni = re.findall(marker, nginx, re.S)
+        if not dns and not sni:
+            continue
+        if len(dns) != 1 or len(sni) != 1 or len(re.findall(r'(?m)^\s*template IN ', dns[0])) != 5:
+            raise RuntimeError('Inconsistent committed owner marker: ' + host)
+        matches = re.findall(rf'(?m)^[ \t]*{re.escape(host)}[ \t]+([\d.]+):443;[ \t]*$', sni[0])
+        if len(matches) != 1:
+            raise RuntimeError('Invalid committed upstream: ' + host)
+        ip = renderer.validated_public_ip(matches[0])
+        if states[host][0] in {'PENDING', 'FAILED'}:
+            selected.append((host, ip))
+    return selected
+
+
+def finalize_verified(selected, states, hosts):
+    try:
+        finalize(selected, states)
+    except RuntimeError:
+        # The DB may commit before its SSH response reaches the runner.
+        current = stage_queue(hosts)
+        if not all(current[h] == ('ACTIVE', str(int(states[h][1]) + 1)) for h, _ in selected):
+            emit('DB_RECONCILIATION_REQUIRED', run=owner.RUNID)
+            raise
+    for host, _ in selected:
+        emit('ACTIVE', host=host)
 
 
 def release():
@@ -143,14 +176,24 @@ def release():
     bulk.batch.ensure_quiet()
     states = stage_queue(hosts)
     emit('APPROVED_QUEUE_SAVED', count=len(states))
+    core = bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile')
+    nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
+    committed = committed_routes(hosts, states, core, nginx)
+    if committed:
+        verify(committed)
+        bulk.batch.ensure_quiet()
+        if (bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile') != core or
+                bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf') != nginx):
+            raise RuntimeError('Committed config changed during verification')
+        finalize_verified(committed, states, hosts)
+        emit('COMMITTED_STATUS_RECONCILED', count=len(committed))
+        states = stage_queue(hosts)
     owner.transfer_to_de()
     origin_command = shlex.join(['python3', '-c', ORIGINS,
                                  owner.WORK + '/' + owner.RENDER.name, *hosts])
     origins = json.loads(owner.ssh('de', origin_command, 135))
     if set(origins) != set(hosts):
         raise RuntimeError('Incomplete DE origin preflight')
-    core = bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile')
-    nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
     selected, summary = plan(hosts, states, origins, core, nginx)
     if not selected:
         emit('NO_NEW_ELIGIBLE_ROUTES', approved=len(hosts))
@@ -177,16 +220,7 @@ def release():
                 raise RuntimeError('Google batch rollback unverified')
             emit('ROLLBACK_VERIFIED', run=owner.RUNID)
         raise
-    try:
-        finalize(selected, states)
-    except RuntimeError:
-        # The database may have committed before the SSH response was lost.
-        current = stage_queue(hosts)
-        if not all(current[h] == ('ACTIVE', str(int(states[h][1]) + 1)) for h, _ in selected):
-            emit('DB_RECONCILIATION_REQUIRED', run=owner.RUNID)
-            raise
-    for host, _ in selected:
-        emit('ACTIVE', host=host)
+    finalize_verified(selected, states, hosts)
     emit('SHARED_DE_DEPLOYED', count=len(selected), approved=len(hosts))
 
 
