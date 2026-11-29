@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""FI WEB proxy compatibility smoke. Only temporary files and a transient private-network unit."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+STAGE = Path("/opt/mnebyvpn-fi-webproxy-stage")
+NAMES = ("tproxy-server", "mtproto-proxy")
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def protected(path, directory=False):
+    s = path.lstat()
+    require((stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode))
+            and s.st_uid == 0 and not s.st_mode & 0o022, "unsafe staged object")
+    return s
+
+def read_stage():
+    protected(STAGE, True)
+    p = STAGE / "manifest.json"
+    require(0 < protected(p).st_size <= 1024, "manifest size")
+    manifest = json.loads(p.read_text())
+    require(set(manifest) == set(NAMES), "manifest names")
+    blobs = {}
+    for name in NAMES:
+        p = STAGE / name
+        s = protected(p)
+        require(0 < s.st_size <= 64*1024*1024 and s.st_mode & 0o111, "binary size/mode")
+        blob = p.read_bytes()
+        require(hashlib.sha256(blob).hexdigest() == manifest[name], "binary hash mismatch")
+        blobs[name] = blob
+    return blobs
+
+def run(args, timeout=10):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+def get_official(name):
+    url = {"proxy-secret":"https://core.telegram.org/getProxySecret",
+           "proxy-multi.conf":"https://core.telegram.org/getProxyConfig"}[name]
+    with urllib.request.urlopen(url, timeout=12) as r:
+        require(r.status == 200 and r.geturl() == url, "unexpected upstream response")
+        data = r.read(65537)
+    require(0 < len(data) <= 65536, "invalid upstream config size")
+    return data
+
+def config(work, secret):
+    return {"public_hostname":"webproxy-smoke.invalid", "base_path":"smoke",
+            "listen":"127.0.0.1:18084", "admin_listen":"127.0.0.1:18085",
+            "public_upstream":"http://127.0.0.1:18082",
+            "token_key_file":str(work/"token.key"), "static_routes":"exact",
+            "profiles_file":str(work/"profiles.json")}, {
+            "profiles":[{"name":"smoke","secret":secret,"backend":"127.0.0.1:12399","carrier_mode":"https"}]}
+
+def put(path, data, mode=0o444):
+    path.write_bytes(data)
+    path.chmod(mode)
+
+def local_http(port, path):
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            "http://127.0.0.1:"+str(port)+path, timeout=1) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def wait_http(proc, port, path):
+    for _ in range(25):
+        if proc.poll() is not None:
+            return False
+        if local_http(port, path):
+            return True
+        time.sleep(0.4)
+    return False
+
+def child(work):
+    # All child processes inherit systemd's private network namespace.
+    # No listener can accept traffic from the host or outside network.
+    require(os.geteuid() != 0, "unexpected root in smoke")
+    require(set(os.listdir("/sys/class/net")) == {"lo"}, "not an isolated network namespace")
+    for name in NAMES:
+        p = run(["ldd", str(work/name)])
+        output = p.stdout + p.stderr
+        require("not found" not in output and
+                (p.returncode == 0 or "not a dynamic executable" in output or "statically linked" in output),
+                "runtime dependency check failed")
+        print(name.upper().replace("-", "_")+"_DEPENDENCIES=PASS", flush=True)
+    p = run([str(work/"tproxy-server"),"-config",str(work/"config.json"),
+             "-profiles-file",str(work/"profiles.json"),"-check"])
+    require(p.returncode == 0, "WEB configuration check failed")
+    print("FI_WEB_CONFIG_CHECK=PASS", flush=True)
+    proxy = web = None
+    try:
+        # A newly generated synthetic credential is never published.
+        secret = json.loads((work/"profiles.json").read_text())["profiles"][0]["secret"]
+        proxy = subprocess.Popen([str(work/"mtproto-proxy"), "-p", "18889",
+             "-H", "12399", "-S", secret, "--aes-pwd", str(work/"proxy-secret"),
+             str(work/"proxy-multi.conf"), "-M", "1", "-C", "64"],
+             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mt_ok = wait_http(proxy, 18889, "/stats")
+        print("FI_MTPROXY_PRIVATE_STATS="+("PASS" if mt_ok else "FAIL"), flush=True)
+        web = subprocess.Popen([str(work/"tproxy-server"), "-config", str(work/"config.json")],
+             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        web_ok = wait_http(web, 18085, "/healthz") and local_http(18085, "/readyz")
+        print("FI_WEB_PRIVATE_READINESS="+("PASS" if web_ok else "FAIL"), flush=True)
+        require(mt_ok and web_ok, "private service smoke failed")
+    finally:
+        for p in (web, proxy):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try: p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=3)
+
+def smoke():
+    require(os.geteuid() == 0, "root required to create transient sandbox")
+    blobs = read_stage()
+    work = Path(tempfile.mkdtemp(prefix="mnebyvpn-fi-web-smoke-", dir="/opt"))
+    unit = work.name + ".service"
+    try:
+        work.chmod(0o755)
+        for name, data in blobs.items(): put(work/name, data, 0o555)
+        for name in ("proxy-secret", "proxy-multi.conf"): put(work/name, get_official(name))
+        c,p = config(work, secrets.token_hex(16))
+        put(work/"config.json", json.dumps(c).encode())
+        put(work/"profiles.json", json.dumps(p).encode())
+        put(work/"token.key", secrets.token_bytes(32))
+        put(work/"smoke.py", Path(__file__).read_bytes())
+        result = run(["systemd-run", "--quiet", "--wait", "--pipe", "--unit="+unit,
+            "--property=DynamicUser=yes", "--property=PrivateNetwork=yes",
+            "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+            "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+            "--property=RuntimeMaxSec=65s", "--property=TimeoutStopSec=5s",
+            "--property=KillMode=control-group", "--property=MemoryMax=256M",
+            "--property=TasksMax=96", "--property=WorkingDirectory=/tmp",
+            "/usr/bin/python3", str(work/"smoke.py"), "--child", str(work)], timeout=80)
+        allowed = {"TPROXY_SERVER_DEPENDENCIES=PASS","MTPROTO_PROXY_DEPENDENCIES=PASS",
+                   "FI_WEB_CONFIG_CHECK=PASS","FI_MTPROXY_PRIVATE_STATS=PASS",
+                   "FI_MTPROXY_PRIVATE_STATS=FAIL","FI_WEB_PRIVATE_READINESS=PASS",
+                   "FI_WEB_PRIVATE_READINESS=FAIL","FI_WEBPROXY_SMOKE_ERROR"}
+        for line in result.stdout.splitlines():
+            if line in allowed: print(line, flush=True)
+        require(result.returncode == 0, "sandbox failure")
+    finally:
+        run(["systemctl", "stop", unit])
+        state = run(["systemctl", "show", unit, "--property=ActiveState", "--value"])
+        require(state.stdout.strip() in ("inactive","failed",""), "transient unit still active")
+        shutil.rmtree(work)
+        print("FI_WEBPROXY_SMOKE_CLEANUP=PASS", flush=True)
+    print("FI_WEBPROXY_PRIVATE_SMOKE=PASS")
+    print("FI_WEBPROXY_PUBLIC_ROUTE_ENABLED=false")
+
+def self_test():
+    c,p = config(Path("/opt/test"), "a"*32)
+    assert c["listen"] == "127.0.0.1:18084" and c["admin_listen"] == "127.0.0.1:18085"
+    assert p["profiles"][0]["backend"] == "127.0.0.1:12399"
+    assert p["profiles"][0]["secret"] == "a"*32
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--self-test"]: self_test()
+        elif sys.argv[1:] == ["--smoke"]: smoke()
+        elif len(sys.argv) == 3 and sys.argv[1] == "--child": child(Path(sys.argv[2]))
+        else: raise ValueError("mode")
+    except Exception:
+        print("FI_WEBPROXY_SMOKE_ERROR", flush=True)
+        sys.exit(2)
