@@ -126,3 +126,44 @@
 5. Ввод новой страны требует только inventory и исходного доступа VPS, **никаких ручных A, wildcard A, TXT, кнопок в DNS-панели или ручного запуска продления**.
 
 Статус: контракт добавлен; DNS provider credentials, выбор провайдера, рабочий adapter и его live-проверки ещё не подтверждены. Никаких DNS mutations/NS switch не выполнено.
+
+## 8. Уроки реальных развёртываний и входной контракт (сверка истории 17–29 ноября)
+
+Восстановлено из доступных диалогов «Авторазвёртывание сервера», «Авторазвертывание серверов» (17–18.11), «продолжение авторазвертывания FI217» (20.11), обсуждений FI DNS (24–26.11), диагностики VPN/WEB (27–29.11). Это выборка, не полный экспорт всех сообщений; утверждения о production проверяются по Actions/репозиторию, а не по словам в чате. Не переносить старые success в текущее состояние.
+
+### 8.1 Что потребуется от владельца при подключении нового VPS
+
+| Данные | Кто задаёт / как хранится |
+|---|---|
+| IPv4 VPS, страна фактического выхода, согласие на установку | Владелец/провайдер; reviewed inventory, не payload произвольного webhook |
+| SSH-пользователь и начальный credential (предпочтительно ключ), SSH host identity | Защищённое окружение конкретной ноды, не Git/чат; независимо подтверждённый host key предпочтителен |
+| Роль ingress / egress / combined, регион и сервисы | Inventory; по умолчанию не вмешиваться в существующие узлы |
+| ОС, архитектура, ресурсы, свободные порты, time sync, маршруты, firewall и исходящая связность | Автоматический read-only preflight; поддержка x86_64 текущим Fleet, иной target только после отдельной проверки |
+| node_id, публичные имена, разрешённые listeners, desired state | Генерировать/валидировать из inventory и утверждённого профиля; не требовать ручной настройки каждой службы |
+| DNS API credential и зона; доступ RU188 и контроллерская публичная identity | Однократная защищённая настройка инфраструктуры; private signing key остаётся на RU188 |
+| Сервисные TLS/AWG/Ed25519 ключи, конфигурация systemd, CA/SAN, миграции, ACL, leases | Генерировать/проверять автоматически; существующие ключи и клиентские права не пересоздавать |
+
+Текущий формат v1 подтверждён [fi.json](fleet/fi.json) и [fleet_plan.py](fleet_plan.py): schema_version, country_code, node_id, advertise_host, ssh_ipv4, role, services, listeners, status, automatic_bootstrap_allowed, subscriber_publication_allowed, expected_identity_public_sha256. V1 поддерживает combined, фиксированный набор служб/портов и одну запись на страну; будущие роли и несколько нод на страну требуют совместимого v2, не считать их реализованными. Флаг bootstrap не даёт права публикации.
+
+### 8.2 Ошибка → правило кода → обязательная проверка
+
+| Наблюдавшаяся проблема | Сохраняемое решение и регрессионная проверка | Источник |
+|---|---|---|
+| SSH timeout до SQL (20.11) | До 3 попыток, интервалы 5с только при SSH transport exit 255; прикладную ошибку не ретраить как сетевую | [#423](https://github.com/grunvald91/telegram-proxy-infra/pull/423) |
+| Worker не имел необходимых прав, выдача зависала до signed ACK (20.11) | Минимальные SQL grants, проверка owner-scoped trigger и миграции 0139, SECURITY DEFINER с pinned search_path и запретом PUBLIC EXECUTE; FOR SHARE вместо расширения UPDATE. Приёмка по фактически applied peers и подписанным ACK, не по запуску worker | [#412](https://github.com/grunvald91/telegram-proxy-infra/pull/412), [Mnebyvpn #209](https://github.com/grunvald91/Mnebyvpn/pull/209) |
+| Гонка отзыва подписки / слабая проверка identity | Транзакционный контроль актуального entitlement, проверка подписанной команды и receipt, безопасные файлы без symlink; отрицательные тесты expiry/replay/identity | [Mnebyvpn #193](https://github.com/grunvald91/Mnebyvpn/pull/193), [#235](https://github.com/grunvald91/telegram-proxy-infra/pull/235) |
+| FI пропадал из обновлённой подписки | Разделять свежесть proof для новых выдач и корректное отображение уже подтверждённого доступа; не обходить gates для новых грантов; проверять фактическое обновление существующей ссылки, включая пробный доступ | [#416](https://github.com/grunvald91/telegram-proxy-infra/pull/416), [#418](https://github.com/grunvald91/telegram-proxy-infra/pull/418) |
+| Installer/recovery пытался проверять legacy state после изменения | Определять действующий release по pinned manifest, проверять исходники и effective unit, восстанавливать текущий стек без перевыпуска ключей; отдельный режим recovery, а не bootstrap | [#389](https://github.com/grunvald91/telegram-proxy-infra/pull/389), [#546](https://github.com/grunvald91/telegram-proxy-infra/pull/546) |
+| Неактивный legacy xray.service при рабочем production VPN | Проверять provisioner, его реальный Xray child, healthz и Nginx upstream, не перезапускать legacy service | [#429](https://github.com/grunvald91/telegram-proxy-infra/pull/429), [#558](https://github.com/grunvald91/telegram-proxy-infra/pull/558) |
+| Python helper без executable-bit / неодинаковый CoreDNS reload | Проверять readable root-owned regular file, запуск python3, actual status, конфигурацию и поддерживаемый reload текущей службы | [#560](https://github.com/grunvald91/telegram-proxy-infra/pull/560) |
+| Ручной TXT в Jino и неподходящий wildcard *.fi.dns вместо *.fi | DNS API и точный TXT на всех authoritative NS, отдельный ACME home, фактический SAN *.fi.mnebyvpn.site, строгий TLS и проверка current runtime; см. раздел 7 | [#494](https://github.com/grunvald91/telegram-proxy-infra/pull/494), [#522](https://github.com/grunvald91/telegram-proxy-infra/pull/522), [#548](https://github.com/grunvald91/telegram-proxy-infra/pull/548) |
+| TLS/DNS локально успешны, но приложение снаружи не работает | Независимо проверить DoT/853, разрешённые и неизвестные credentials, внешнее HTTPS с корректным маршрутом и фактическим выходом; обычные DNS-запросы не списывают premium quota согласно существующей политике | [#531](https://github.com/grunvald91/telegram-proxy-infra/pull/531), [#533](https://github.com/grunvald91/telegram-proxy-infra/pull/533) |
+| HTTPS SNI не несёт entitlement | Не обещать, что DNS revoke отключает уже закешированный HTTPS IP; сохранить явно принятую модель shared-IP до отдельного изменения архитектуры | [#531](https://github.com/grunvald91/telegram-proxy-infra/pull/531) |
+| Локальный WEB smoke не подтверждает Telegram | Проверять реальный backend, stats, внешний клиент и путь ingress→egress, не выдавать MTProxy вместо WEB | [#553](https://github.com/grunvald91/telegram-proxy-infra/pull/553), [#554](https://github.com/grunvald91/telegram-proxy-infra/pull/554) |
+| Пользователь 29.11 сообщил, что FI VPN не работает даже без Smart DNS | Не считать старый handshake доказательством текущего здоровья; отдельно измерять сегменты пользователь→RU188, RU188→FI, FI→интернет и проверять фактическую схему маршрута. Причина потерь между 188 и FI не подтверждена | история проекта 29.11; [#418](https://github.com/grunvald91/telegram-proxy-infra/pull/418) задаёт внешний proof |
+
+### 8.3 Структура кода
+
+Сохранять существующий Python Nodekit и GitHub Actions. Контроллерские Node.js/PostgreSQL модули остаются в Mnebyvpn; общие контракты проверять в обоих репозиториях. Предлагаемые модульные интерфейсы (не реализованные имена файлов): inventory/preflight, host trust, DNS adapter, ACME lifecycle, enrollment, tunnel, VPN, personal DNS, WEB, publication, verify/rollback. Каждый принимает валидированный spec/manifest, возвращает machine-readable результат, проверяет актуальное состояние и допускает безопасный повтор. Запрещены произвольные shell args из событий, повторная установка работающей службы, безусловный restart, silent success при непроверенном live состоянии. Перед любым изменением — offline CI с fixtures и negative tests; отдельно approved main-only live, затем независимый postcheck.
+
+Требование к первому новому серверу: из минимального input контракта в 8.1 получить полный 3-в-1 на чистом VPS, без ручной правки DNS/конфигураций и без воздействия на DE/RU. До выполнения этого теста документ и green CI не равны готовой автоматизации.
