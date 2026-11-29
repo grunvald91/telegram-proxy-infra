@@ -43,7 +43,7 @@ def cancel(canary):
 
 
 def activate():
-    print('FLOW_SHARED_EXACT_ROUTE_PREFLIGHT=DE89_PROVISIONER', flush=True)
+    print('FLOW_SHARED_EXACT_ROUTE_PREFLIGHT=DE89_PROVISIONER_AND_PYTHON_DEPLOYER', flush=True)
     if not owner.live_checkpoint_unchanged():
         raise RuntimeError('FLOW_SHARED_CHECKPOINT_DRIFT')
     owner.sql(
