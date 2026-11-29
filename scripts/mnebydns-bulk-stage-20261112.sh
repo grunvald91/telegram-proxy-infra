@@ -15,6 +15,7 @@ base="/opt/mnebydns-owner-domain/$id"
 name="mnebydns-owner-rollback-$id"
 for file in manifest.tsv expected.json dns.pilot nginx.pilot \
     mnebydns-owner-domain-render-20261110.py \
+    mnebydns-bulk-publish-20261112.py \
     mnebydns-bulk-remote-verify-20261112.py \
     mnebydns-owner-domain-rollback-20261110.sh \
     mnebydns-owner-domain-confirm-20261110.sh \
@@ -28,9 +29,11 @@ for pair in "dns:$dns" "nginx:$nginx" "proxy:$proxy"; do
   IFS=: read -r kind file <<< "$pair"
   cmp -s "$checkpoint/$kind.stable" "$file" || exit 3
 done
-for svc in nginx mnebydns-dot.service mnebydns-googlepilot.service xray.service; do
+for svc in nginx mnebydns-dot.service mnebydns-googlepilot.service; do
   systemctl is-active --quiet "$svc" || exit 3
 done
+bash "$work/mnebydns-dot-config-change-20261111.sh" --de-vpn-health
+python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py status >/dev/null
 exec 9>/run/lock/mnebyvpn-public-route.lock
 flock -w 45 9 || exit 3
 checkpoint="$(cat /opt/mnebydns-stable-checkpoints/current)"
@@ -55,6 +58,7 @@ chown --reference="$nginx" "$base/nginx.pilot"
 python3 "$work/mnebydns-bulk-remote-verify-20261112.py" "$work" "$base"
 nginx -t -c "$base/nginx.pilot" >/dev/null 2>&1
 install -m 700 "$work/mnebydns-owner-domain-rollback-20261110.sh" "$base/rollback.sh"
+install -m 600 "$work/mnebydns-bulk-publish-20261112.py" "$base/bulk-publish.py"
 install -m 700 "$work/mnebydns-dot-config-change-20261111.sh" "$base/reload.sh"
 install -m 700 "$work/mnebydns-owner-domain-confirm-20261110.sh" "$base/confirm.sh"
 deadline="$(date -u -d '+60 minutes' '+%Y-%m-%d %H:%M:%S UTC')"
@@ -91,14 +95,12 @@ abort(){
   exit "$status"
 }
 trap abort EXIT
-cp -p "$base/nginx.pilot" "$nginx.owner-stage-$id"
-mv -f "$nginx.owner-stage-$id" "$nginx"
+python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py owner-publish stage "$base" nginx
 nginx -t >/dev/null 2>&1
 systemctl reload nginx
 systemctl is-active --quiet nginx
 cmp -s "$base/nginx.pilot" "$nginx"
-cp -p "$base/dns.pilot" "$dns.owner-stage-$id"
-mv -f "$dns.owner-stage-$id" "$dns"
+python3 "$base/bulk-publish.py" stage "$base"
 bash "$base/reload.sh" "$dns"
 for attempt in $(seq 1 50); do
   if systemctl is-active --quiet mnebydns-dot.service &&

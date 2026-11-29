@@ -80,7 +80,7 @@ class BulkContracts(unittest.TestCase):
         self.assertIn('trap abort EXIT',stage)
         self.assertIn('python3 "$work/mnebydns-bulk-remote-verify-20261112.py"',stage)
         self.assertLess(stage.index('systemctl enable --now "$name.timer"'),
-                        stage.index('mv -f "$nginx.owner-stage-$id" "$nginx"'))
+                        stage.index('owner-publish stage "$base" nginx'))
         self.assertLess(stage.index('python3 "$work/mnebydns-bulk-remote-verify-20261112.py"'),
                         stage.index('systemctl enable --now "$name.timer"'))
         deploy_source=(ROOT/"scripts/mnebydns-bulk-deploy-20261112.py").read_text()

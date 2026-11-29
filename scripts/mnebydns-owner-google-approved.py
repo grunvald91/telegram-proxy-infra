@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Apply the owner-approved exact Google audit delta as one guarded release."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+
+SCRIPTS = Path(__file__).resolve().parent
+MANIFEST = SCRIPTS.parent / 'data/mnebydns-google-555-approved-hosts.txt'
+spec = importlib.util.spec_from_file_location('bulk', SCRIPTS / 'mnebydns-bulk-deploy-20261112.py')
+if spec is None or spec.loader is None:
+    raise RuntimeError('Bulk release unavailable')
+bulk = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bulk)
+owner = bulk.owner
+renderer = bulk.renderer
+
+# Run on DE, where the pinned address will actually serve the fallback SNI.
+ORIGINS = '''
+from concurrent.futures import ThreadPoolExecutor
+import json, runpy, socket, sys
+probe = runpy.run_path(sys.argv[1])['origin_ip']
+def origin(name):
+    try:
+        return name, probe(name)
+    except socket.gaierror:
+        return name, 'NO_IPV4'
+    except ValueError:
+        return name, 'INVALID_ORIGIN'
+    except (OSError, RuntimeError):
+        return name, 'ORIGIN_TLS_UNVERIFIED'
+with ThreadPoolExecutor(max_workers=10) as pool:
+    print(json.dumps(dict(pool.map(origin, sys.argv[2:]))))
+'''
+
+
+def inventory():
+    hosts = MANIFEST.read_text().splitlines()
+    if len(hosts) != 39 or hosts != sorted(set(hosts)):
+        raise ValueError('Approved inventory must contain 39 unique sorted exact names')
+    return [renderer.validate_domain(host) for host in hosts]
+
+
+def emit(status, **fields):
+    print('GOOGLE_555 ' + json.dumps({'status': status, **fields}, sort_keys=True), flush=True)
+
+
+def stage_queue(hosts):
+    quoted = ','.join(f"('{host}','Google coverage #555','PENDING')" for host in hosts)
+    owner.sql('INSERT INTO dns_admin_domains (domain,product,status) VALUES ' + quoted +
+              ' ON CONFLICT (domain) DO NOTHING')
+    names = ','.join(f"'{host}'" for host in hosts)
+    rows = owner.sql("SELECT domain||'|'||status||'|'||revision FROM dns_admin_domains "
+                     f'WHERE domain IN ({names})')
+    states = {}
+    for line in rows.splitlines():
+        name, status, revision = line.split('|')
+        if name not in hosts or name in states or not re.fullmatch(r'[1-9][0-9]{0,14}', revision):
+            raise RuntimeError('Invalid DB result for approved hosts')
+        states[name] = (status, revision)
+    if set(states) != set(hosts):
+        raise RuntimeError('Missing approved DB entries')
+    return states
+
+
+def plan(hosts, states, origins, core, nginx):
+    current_core, current_nginx = core, nginx
+    selected = []
+    for host in hosts:
+        state, revision = states[host]
+        if state in {'ACTIVE', 'COVERED'}:
+            emit('EXISTING_DB_ROUTE', host=host, state=state)
+            continue
+        if state not in {'PENDING', 'FAILED'}:
+            emit('EXISTING_OWNER_STATE', host=host, state=state)
+            continue
+        origin = origins[host]
+        if origin in {'NO_IPV4', 'INVALID_ORIGIN', 'ORIGIN_TLS_UNVERIFIED'}:
+            emit(origin, host=host)
+            continue
+        ip = renderer.validated_public_ip(origin)
+        try:
+            next_core = renderer.core_add(current_core, host)
+            next_nginx = renderer.nginx_add(current_nginx, host, ip)
+        except ValueError as exc:
+            emit('EXISTING_RULE_CHECK', host=host, reason=str(exc))
+            continue
+        current_core, current_nginx = next_core, next_nginx
+        selected.append((host, ip))
+    return selected, {
+        'eligible': len(selected), 'no_live_mutations': True,
+        'source_sha256': {'core': bulk.sha(core), 'nginx': bulk.sha(nginx)},
+        'target_sha256': {'core': bulk.sha(current_core), 'nginx': bulk.sha(current_nginx)},
+    }
+
+
+def verify(selected):
+    hosts = [host for host, _ in selected]
+    owner.oracle_canary_check(hosts[0], True)
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        dns = dict(pool.map(bulk.validate_dns_one, hosts))
+    payload = base64.b64encode(json.dumps(hosts).encode()).decode()
+    command = shlex.join(['python3', '-c', bulk.RU_HTTPS, payload, owner.RU])
+    outcomes = json.loads(owner.ssh('ru', command, 110))
+    if len(outcomes) != len(hosts) or {x['host'] for x in outcomes} != set(hosts):
+        raise RuntimeError('Missing or duplicate public probe results')
+    failures = []
+    for item in outcomes:
+        host = item['host']
+        ok = dns[host] == 'PASS' and item['error'] is None and isinstance(item['status'], int)
+        emit('CANARY_PASS' if ok else 'CANARY_FAILED', host=host,
+             dns=dns[host], http=item['status'], error=item['error'])
+        if not ok:
+            failures.append(host)
+    if failures:
+        raise RuntimeError('Public DNS/TLS verification failed: ' + ', '.join(failures))
+
+
+def finalize(selected, states):
+    values = ','.join(f"('{h}','{ip}',{states[h][1]})" for h, ip in selected)
+    owner.sql("DO $release$ DECLARE modified integer; BEGIN "
+              "UPDATE dns_admin_domains d SET status='ACTIVE', revision=revision+1, "
+              "verified_origin_ip=v.ip::inet, applied_at=now(), confirmed_at=now(), "
+              "updated_at=now(), last_error_code=NULL, canary_run_id=NULL, canary_expires_at=NULL "
+              f'FROM (VALUES {values}) AS v(host,ip,revision) '
+              "WHERE d.domain=v.host AND d.revision=v.revision AND d.status IN ('PENDING','FAILED'); "
+              f"GET DIAGNOSTICS modified=ROW_COUNT; IF modified<>{len(selected)} "
+              "THEN RAISE EXCEPTION 'GOOGLE_555_DB_CAS_LOST'; END IF; END $release$;")
+
+
+def release():
+    if (os.environ.get('GITHUB_EVENT_NAME') != 'push' or
+            os.environ.get('GITHUB_REF') != 'refs/heads/main' or
+            not re.fullmatch(r'[1-9][0-9]{8,12}', owner.RUNID)):
+        raise RuntimeError('Google batch requires a reviewed main push')
+    hosts = inventory()
+    bulk.batch.ensure_quiet()
+    states = stage_queue(hosts)
+    emit('APPROVED_QUEUE_SAVED', count=len(states))
+    owner.transfer_to_de()
+    origin_command = shlex.join(['python3', '-c', ORIGINS,
+                                 owner.WORK + '/' + owner.RENDER.name, *hosts])
+    origins = json.loads(owner.ssh('de', origin_command, 135))
+    if set(origins) != set(hosts):
+        raise RuntimeError('Incomplete DE origin preflight')
+    core = bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile')
+    nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
+    selected, summary = plan(hosts, states, origins, core, nginx)
+    if not selected:
+        emit('NO_NEW_ELIGIBLE_ROUTES', approved=len(hosts))
+        return
+    bulk.batch.ensure_quiet()
+    try:
+        _, base, _ = bulk.stage_and_verify(selected, summary, prepared_work=True)
+        verify(selected)
+        if stage_queue(hosts) != states:
+            raise RuntimeError('Owner queue changed during canary')
+        confirmation = owner.ssh('de', shlex.join(['bash', base + '/confirm.sh', base]), 80)
+        if not any(marker in confirmation for marker in (
+            'owner_domain_confirmed_stable=true', 'owner_domain_already_confirmed=true',
+        )):
+            raise RuntimeError('Stable confirmation missing')
+        owner.verified_live_confirmed(owner.RUNID)
+    except Exception:
+        if owner.is_confirmed(owner.RUNID):
+            emit('CHECKPOINT_CONFIRMATION_REQUIRES_RECONCILIATION', run=owner.RUNID)
+        else:
+            owner.rollback_or_unchanged(owner.RUNID)
+            if not owner.live_checkpoint_unchanged():
+                raise RuntimeError('Google batch rollback unverified')
+            emit('ROLLBACK_VERIFIED', run=owner.RUNID)
+        raise
+    try:
+        finalize(selected, states)
+    except RuntimeError:
+        # The database may have committed before the SSH response was lost.
+        current = stage_queue(hosts)
+        if not all(current[h] == ('ACTIVE', str(int(states[h][1]) + 1)) for h, _ in selected):
+            emit('DB_RECONCILIATION_REQUIRED', run=owner.RUNID)
+            raise
+    for host, _ in selected:
+        emit('ACTIVE', host=host)
+    emit('SHARED_DE_DEPLOYED', count=len(selected), approved=len(hosts))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['self-test']:
+        print('GOOGLE_555_APPROVED_HOSTS=' + str(len(inventory())))
+        compile(ORIGINS, '<DE origin probe>', 'exec')
+    elif sys.argv[1:] == ['run']:
+        release()
+    else:
+        raise SystemExit('usage: mnebydns-owner-google-approved.py self-test|run')

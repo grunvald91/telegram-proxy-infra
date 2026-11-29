@@ -134,7 +134,7 @@ def transfer_more(work, names):
             "root@"+owner.EDGE+":"+work+"/"+Path(f).name],
             password=os.environ["DE_PASS"],timeout=90)
 
-def stage_and_verify(selected, raw_summary):
+def stage_and_verify(selected, raw_summary, *, prepared_work=False):
     run=os.environ["GITHUB_RUN_ID"]
     if not re.fullmatch(r"[1-9][0-9]{8,12}",run):
         raise RuntimeError("Invalid GitHub canary ID")
@@ -142,7 +142,8 @@ def stage_and_verify(selected, raw_summary):
     base="/opt/mnebydns-owner-domain/"+run
     owner.RUNID=run
     owner.WORK=work
-    owner.transfer_to_de()
+    if not prepared_work:
+        owner.transfer_to_de()
     raw_core=plan.read_exact_remote("de","/opt/mnebydns-dot/Corefile")
     raw_nginx=plan.read_exact_remote("de","/etc/nginx/nginx.conf")
     if sha(raw_core)!=raw_summary["source_sha256"]["core"] or (
@@ -163,12 +164,14 @@ def stage_and_verify(selected, raw_summary):
         (folder/"dns.pilot").write_text(c)
         (folder/"nginx.pilot").write_text(n)
         for extra in ("mnebydns-bulk-stage-20261112.sh",
+                      "mnebydns-bulk-publish-20261112.py",
                       "mnebydns-bulk-remote-verify-20261112.py",
                       "mnebydns-bulk-compensate-20261112.sh"):
             (folder/extra).write_bytes((ROOT/"scripts"/extra).read_bytes())
         transfer_more(work,[folder/x for x in
             ("manifest.tsv","expected.json","dns.pilot","nginx.pilot",
              "mnebydns-bulk-stage-20261112.sh",
+             "mnebydns-bulk-publish-20261112.py",
              "mnebydns-bulk-remote-verify-20261112.py",
              "mnebydns-bulk-compensate-20261112.sh")])
     if not owner.live_checkpoint_unchanged():
