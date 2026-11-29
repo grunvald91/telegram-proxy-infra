@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""FI WEB proxy compatibility smoke. Only temporary files and a transient private-network unit."""
+"""FI WEB proxy live backend smoke. Temporary files, transient unit and scoped inbound drop."""
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -83,11 +84,24 @@ def wait_http(proc, port, path):
         time.sleep(0.4)
     return False
 
+def ready_targets(body):
+    matches = re.findall(r"(?m)^total_ready_targets\t([0-9]+)\r?$", body)
+    return int(matches[0]) if len(matches) == 1 else 0
+
+def live_backend_ready(proc):
+    for _ in range(35):
+        if proc.poll() is not None: return False
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:18889/stats", timeout=1) as r:
+                if r.status == 200 and ready_targets(r.read(1048577).decode("ascii", errors="replace")) > 0: return True
+        except (OSError, ValueError): pass
+        time.sleep(0.6)
+    return False
+
 def child(work):
-    # All child processes inherit systemd's private network namespace.
-    # No listener can accept traffic from the host or outside network.
+    # External egress is available; parent installed a scoped inbound drop before launch.
     require(os.geteuid() != 0, "unexpected root in smoke")
-    require(set(os.listdir("/sys/class/net")) == {"lo"}, "not an isolated network namespace")
+    require(set(os.listdir("/sys/class/net")) != {"lo"}, "no external network")
     for name in NAMES:
         p = run(["ldd", str(work/name)])
         output = p.stdout + p.stderr
@@ -110,15 +124,17 @@ def child(work):
         # A newly generated synthetic credential is never published.
         proxy = subprocess.Popen([str(work/"mtproto-proxy"), "-p", "18889",
              "-H", "12399", "-S", secret, "--aes-pwd", str(work/"proxy-secret"),
-             str(work/"proxy-multi.conf"), "-M", "1", "-C", "64"],
+             str(work/"proxy-multi.conf"), "--http-stats", "-M", "1", "-C", "64"],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         mt_ok = wait_http(proxy, 18889, "/stats")
         print("FI_MTPROXY_PRIVATE_STATS="+("PASS" if mt_ok else "FAIL"), flush=True)
+        targets_ok = mt_ok and live_backend_ready(proxy)
+        print("FI_MTPROXY_TELEGRAM_TARGETS="+("PASS" if targets_ok else "FAIL"), flush=True)
         web = subprocess.Popen([str(work/"tproxy-server"), "-config", str(private/"config.json")],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         web_ok = wait_http(web, 18085, "/healthz") and local_http(18085, "/readyz")
         print("FI_WEB_PRIVATE_READINESS="+("PASS" if web_ok else "FAIL"), flush=True)
-        require(mt_ok and web_ok, "private service smoke failed")
+        require(mt_ok and targets_ok and web_ok, "live service smoke failed")
     finally:
         for p in (web, proxy):
             if p is not None and p.poll() is None:
@@ -133,33 +149,48 @@ def smoke():
     blobs = read_stage()
     work = Path(tempfile.mkdtemp(prefix="mnebyvpn-fi-web-smoke-", dir="/opt"))
     unit = work.name + ".service"
+    table = "fi_web_smoke_" + secrets.token_hex(8)
+    firewall = False
     try:
+        # Never use test ports already owned by another process.
+        for port in (12399, 18889, 18084, 18085):
+            p = run(["ss", "-H", "-lnt", "sport = :"+str(port)])
+            require(p.returncode == 0 and not p.stdout.strip(), "test port occupied")
+        rules = "table inet "+table+" { chain inbound { type filter hook input priority -20; policy accept; iifname != \"lo\" tcp dport { 12399, 18889, 18084, 18085 } drop; } }\n"
+        p = subprocess.run(["nft", "-f", "-"], input=rules, capture_output=True, text=True, timeout=10)
+        require(p.returncode == 0, "test firewall failed")
+        firewall = True
+        require(run(["nft", "list", "table", "inet", table]).returncode == 0, "test firewall missing")
+        print("FI_WEBPROXY_TEST_PORTS_PROTECTED=PASS", flush=True)
         work.chmod(0o755)
         for name, data in blobs.items(): put(work/name, data, 0o555)
         for name in ("proxy-secret", "proxy-multi.conf"): put(work/name, get_official(name))
         put(work/"smoke.py", Path(__file__).read_bytes())
         result = run(["systemd-run", "--quiet", "--wait", "--pipe", "--unit="+unit,
-            "--property=DynamicUser=yes", "--property=PrivateNetwork=yes",
+            "--property=DynamicUser=yes",
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
             "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
-            "--property=RuntimeMaxSec=65s", "--property=TimeoutStopSec=5s",
+            "--property=RuntimeMaxSec=100s", "--property=TimeoutStopSec=5s",
             "--property=KillMode=control-group", "--property=MemoryMax=256M",
             "--property=TasksMax=96", "--property=WorkingDirectory=/tmp",
-            "/usr/bin/python3", str(work/"smoke.py"), "--child", str(work)], timeout=80)
+            "/usr/bin/python3", str(work/"smoke.py"), "--child", str(work)], timeout=115)
         allowed = {"TPROXY_SERVER_DEPENDENCIES=PASS","MTPROTO_PROXY_DEPENDENCIES=PASS",
                    "FI_WEB_CONFIG_CHECK=PASS","FI_MTPROXY_PRIVATE_STATS=PASS",
-                   "FI_MTPROXY_PRIVATE_STATS=FAIL","FI_WEB_PRIVATE_READINESS=PASS",
+                   "FI_MTPROXY_PRIVATE_STATS=FAIL","FI_MTPROXY_TELEGRAM_TARGETS=PASS",
+                   "FI_MTPROXY_TELEGRAM_TARGETS=FAIL","FI_WEB_PRIVATE_READINESS=PASS",
                    "FI_WEB_PRIVATE_READINESS=FAIL","FI_WEBPROXY_SMOKE_ERROR"}
         for line in result.stdout.splitlines():
             if line in allowed: print(line, flush=True)
         require(result.returncode == 0, "sandbox failure")
     finally:
-        run(["systemctl", "stop", unit])
+        stopped = run(["systemctl", "stop", unit])
         state = run(["systemctl", "show", unit, "--property=ActiveState", "--value"])
-        require(state.stdout.strip() in ("inactive","failed",""), "transient unit still active")
+        require(state.stdout.strip() in ("inactive","failed") or (state.returncode != 0 and "not found" in state.stderr.lower()), "transient unit still active; keep port protection")
+        if firewall:
+            require(run(["nft", "delete", "table", "inet", table]).returncode == 0, "test firewall cleanup failed")
         shutil.rmtree(work)
         print("FI_WEBPROXY_SMOKE_CLEANUP=PASS", flush=True)
-    print("FI_WEBPROXY_PRIVATE_SMOKE=PASS")
+    print("FI_WEBPROXY_LIVE_BACKEND_SMOKE=PASS")
     print("FI_WEBPROXY_PUBLIC_ROUTE_ENABLED=false")
 
 def self_test():
@@ -167,6 +198,10 @@ def self_test():
     assert c["listen"] == "127.0.0.1:18084" and c["admin_listen"] == "127.0.0.1:18085"
     assert p["profiles"][0]["backend"] == "127.0.0.1:12399"
     assert p["profiles"][0]["secret"] == "a"*32
+    assert ready_targets("total_ready_targets\t2\n") == 2
+    assert ready_targets("total_ready_targets\t0\n") == 0
+    assert ready_targets("total_ready_targets\t2\ntotal_ready_targets\t1\n") == 0
+    assert ready_targets("unrelated\t5") == 0
 
 if __name__ == "__main__":
     try:
