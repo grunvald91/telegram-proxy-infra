@@ -60,6 +60,10 @@ def records(config):
     return dict(rows)
 
 
+def mounts(container):
+    return sorted(container['Mounts'], key=lambda item: item['Destination'])
+
+
 def extend(raw, names):
     existing = json.loads(raw)
     if (not isinstance(existing, list) or not existing or
@@ -177,7 +181,7 @@ def refresh(work):
                 raise RuntimeError('personal_container_clone_drift')
         if records(candidate['Config']) != new_env or candidate['Image'] != match['Image']:
             raise RuntimeError('personal_candidate_config_drift')
-        if candidate['Mounts'] != match['Mounts']:
+        if mounts(candidate) != mounts(match):
             raise RuntimeError('personal_candidate_mounts_drift')
         (work / 'transaction.json').write_text(json.dumps({'old': old, 'new': new}))
         unit = 'mnebydns-google-de-' + tag

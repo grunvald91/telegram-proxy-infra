@@ -16,7 +16,7 @@ import time
 from fi_dns_ssh_stage import command, host, immutable, private_dir, read, require
 from fi_routed_runtime import atomic_snapshot, country_corefile
 from fi_shared_routes import FI, covered, hostname, render_core, render_nginx
-from google_flow_route_audit import RR, dns_probe
+from google_flow_route_audit import RR, dns_probe, wire_query
 
 STATE = Path('/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth')
 BUNDLE = ('policy.json', 'Corefile', 'nginx.conf')
@@ -81,9 +81,13 @@ def start():
     command('systemctl', 'stop', *SOCKETS, timeout=25)
     command('systemctl', 'restart', SNI, DNS, timeout=45)
     command('systemctl', 'start', *SOCKETS, timeout=25)
-    for _ in range(12):
-        if healthy() and dns_probe('flow.google.com', CONNECTION, {FI}).get('A') == 'routed':
-            return
+    for _ in range(28):
+        if healthy():
+            try:
+                if wire_query('flow.google.com', 1, *CONNECTION) == (0, 1, [FI]):
+                    return
+            except (OSError, ValueError, EOFError):
+                pass
         time.sleep(1)
     raise RuntimeError('fi_runtime_not_ready')
 
@@ -113,21 +117,27 @@ def rollback(work):
 
 
 def verify(names):
+    def tls_check(name):
+        try:
+            with socket.create_connection((FI, 443), timeout=10) as raw:
+                with ssl.create_default_context().wrap_socket(raw, server_hostname=name):
+                    return 'verified'
+        except (OSError, ValueError) as exc:
+            return type(exc).__name__
+
     def one(name):
         results = dns_probe(name, CONNECTION, {FI})
         dns = results == {kind: 'routed' if kind == 'A' else 'empty' for kind in RR}
-        try:
-            with socket.create_connection((FI, 443), timeout=6) as raw:
-                with ssl.create_default_context().wrap_socket(raw, server_hostname=name):
-                    tls = True
-        except (OSError, ValueError):
-            tls = False
-        return name, dns, tls
-    with ThreadPoolExecutor(max_workers=8) as pool:
+        return name, dns, tls_check(name)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
         results = list(pool.map(one, names))
+    for i, (name, dns, tls) in enumerate(results):
+        if dns and tls != 'verified':
+            results[i] = (name, dns, tls_check(name))
     for name, dns, tls in results:
         print('GOOGLE_555_FI', name, 'DNS', dns, 'TLS', tls, flush=True)
-    require(all(dns and tls for _, dns, tls in results), 'fi_public_google_verification_failed')
+    require(all(dns and tls == 'verified' for _, dns, tls in results), 'fi_public_google_verification_failed')
 
 
 def refresh(work):
