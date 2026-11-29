@@ -120,15 +120,23 @@ def child(work):
     require(p.returncode == 0, "WEB configuration check failed")
     print("FI_WEB_CONFIG_CHECK=PASS", flush=True)
     proxy = web = None
+    log = (private/"backend.log").open("w+b")
     try:
         # A newly generated synthetic credential is never published.
         proxy = subprocess.Popen([str(work/"mtproto-proxy"), "-p", "18889",
              "-H", "12399", "-S", secret, "--aes-pwd", str(work/"proxy-secret"),
              str(work/"proxy-multi.conf"), "--http-stats", "-M", "1", "-C", "64"],
-             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             stdout=subprocess.DEVNULL, stderr=log)
         mt_ok = wait_http(proxy, 18889, "/stats")
         print("FI_MTPROXY_PRIVATE_STATS="+("PASS" if mt_ok else "FAIL"), flush=True)
         targets_ok = mt_ok and live_backend_ready(proxy)
+        if not targets_ok:
+            log.seek(0)
+            diagnostic = log.read(32768).decode("utf-8", errors="replace").lower()
+            kind = ("EXITED" if proxy.poll() is not None else "RUNNING")
+            print("FI_MTPROXY_PROCESS="+kind, flush=True)
+            for label, terms in (("NETWORK", ("network is unreachable","cannot find local ip","no local ip")), ("PERMISSION", ("permission denied","operation not permitted")), ("CONFIG", ("configuration file","cannot read","invalid config")), ("DISCONNECT", ("disconnected from rpc middle-end",))):
+                if any(term in diagnostic for term in terms): print("FI_MTPROXY_DIAG="+label, flush=True)
         print("FI_MTPROXY_TELEGRAM_TARGETS="+("PASS" if targets_ok else "FAIL"), flush=True)
         web = subprocess.Popen([str(work/"tproxy-server"), "-config", str(private/"config.json")],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -143,6 +151,7 @@ def child(work):
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait(timeout=3)
+        log.close()
 
 def smoke():
     require(os.geteuid() == 0, "root required to create transient sandbox")
@@ -178,12 +187,15 @@ def smoke():
                    "FI_WEB_CONFIG_CHECK=PASS","FI_MTPROXY_PRIVATE_STATS=PASS",
                    "FI_MTPROXY_PRIVATE_STATS=FAIL","FI_MTPROXY_TELEGRAM_TARGETS=PASS",
                    "FI_MTPROXY_TELEGRAM_TARGETS=FAIL","FI_WEB_PRIVATE_READINESS=PASS",
+                   "FI_MTPROXY_PROCESS=EXITED","FI_MTPROXY_PROCESS=RUNNING",
+                   "FI_MTPROXY_DIAG=NETWORK","FI_MTPROXY_DIAG=PERMISSION",
+                   "FI_MTPROXY_DIAG=CONFIG","FI_MTPROXY_DIAG=DISCONNECT",
                    "FI_WEB_PRIVATE_READINESS=FAIL","FI_WEBPROXY_SMOKE_ERROR"}
         for line in result.stdout.splitlines():
             if line in allowed: print(line, flush=True)
         require(result.returncode == 0, "sandbox failure")
     finally:
-        stopped = run(["systemctl", "stop", unit])
+        run(["systemctl", "stop", unit])
         state = run(["systemctl", "show", unit, "--property=ActiveState", "--value"])
         require(state.stdout.strip() in ("inactive","failed") or (state.returncode != 0 and "not found" in state.stderr.lower()), "transient unit still active; keep port protection")
         if firewall:
