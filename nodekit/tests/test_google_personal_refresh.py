@@ -1,0 +1,58 @@
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import ModuleType
+import unittest
+from unittest.mock import patch
+
+NODEKIT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(NODEKIT))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+runtime = ModuleType('fi_routed_runtime')
+runtime.atomic_snapshot = lambda *_: None
+runtime.country_corefile = lambda raw: raw.replace(b'/fi-regional-tls/', b'/fi-country-tls-v2/')
+with patch.dict(sys.modules, {'fi_routed_runtime': runtime}):
+    fi = load('fixture_fi_refresh', NODEKIT / 'google_fi_personal_refresh.py')
+de = load('fixture_de_refresh', NODEKIT.parent / 'scripts/mnebydns-google-de-personal.py')
+
+
+class GooglePersonalRefreshTests(unittest.TestCase):
+    def test_de_preserves_rules_and_skips_already_covered_names(self):
+        raw, added = de.extend(b'["*.google.com","private.example.org"]',
+                               ['flow.google', 'flow.google.com', 'google.com'])
+        self.assertEqual(added, ['flow.google', 'google.com'])
+        self.assertEqual(json.loads(raw), ['*.google.com', 'private.example.org', 'flow.google', 'google.com'])
+        with self.assertRaises(RuntimeError):
+            de.extend(raw, ['*.google', 'flow.google'])
+
+    def test_fi_rebuilds_bundle_and_keeps_unrelated_rules(self):
+        base = ('tls://.:8853 {\n  bind 127.0.0.1\n'
+                '  tls /test/fi-regional-tls/fullchain.pem /test/fi-regional-tls/privkey.pem\n'
+                '  forward . tls://1.1.1.1 tls://1.0.0.1 {\n    tls_servername cloudflare-dns.com\n  }\n}\n')
+        old = {'exact': ['old.example.org'], 'families': ['google.com']}
+        policy = json.dumps(old).encode()
+        core = fi.render_core(old, base).encode()
+        nginx = fi.render_nginx(old).encode()
+        manifest = json.dumps({'config_sha256': dict(zip(fi.BUNDLE, map(fi.checksum, (policy, core, nginx)))),
+                               'local_canary_verified': True, 'public_activation': False}).encode()
+        country = runtime.country_corefile(core.replace(b':18855', b':8853'))
+        before = (policy, core, nginx, manifest, country, fi.production_nginx(nginx))
+        source = {'hosts': ['flow.google', 'flow.google.com'], 'core_sha256': 'a' * 64}
+        after, names = fi.generate(before, base, source)
+        self.assertEqual(names, ['flow.google'])
+        self.assertEqual(json.loads(after[0]), {'exact': ['flow.google', 'old.example.org'], 'families': ['google.com']})
+        self.assertEqual(json.loads(after[3])['config_sha256'], dict(zip(fi.BUNDLE, map(fi.checksum, after[:3]))))
+        self.assertIn(b'flow.google $ssl_preread_server_name:443;', after[-1])
+        self.assertIn(b'/fi-country-tls-v2/', after[-2])
+        with self.assertRaisesRegex(RuntimeError, 'active_fi_config_drift'):
+            fi.generate(before[:-1] + (b'invalid',), base, source)

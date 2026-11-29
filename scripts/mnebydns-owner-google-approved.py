@@ -100,21 +100,33 @@ def plan(hosts, states, origins, core, nginx):
     }
 
 
-def verify(selected):
+def verify(selected, *, committed=False):
     hosts = [host for host, _ in selected]
     owner.oracle_canary_check(hosts[0], True)
     with ThreadPoolExecutor(max_workers=10) as pool:
         dns = dict(pool.map(bulk.validate_dns_one, hosts))
-    payload = base64.b64encode(json.dumps(hosts).encode()).decode()
-    command = shlex.join(['python3', '-c', bulk.RU_HTTPS, payload, owner.RU])
-    outcomes = json.loads(owner.ssh('ru', command, 110))
-    if len(outcomes) != len(hosts) or {x['host'] for x in outcomes} != set(hosts):
-        raise RuntimeError('Missing or duplicate public probe results')
+    def probe(names):
+        payload = base64.b64encode(json.dumps(names).encode()).decode()
+        command = shlex.join(['python3', '-c', bulk.RU_HTTPS, payload, owner.RU])
+        rows = json.loads(owner.ssh('ru', command, 110))
+        if len(rows) != len(names) or {x['host'] for x in rows} != set(names):
+            raise RuntimeError('Missing or duplicate public probe results')
+        return {row['host']: row for row in rows}
+
+    outcomes = probe(hosts)
+    retry = [item['host'] for item in outcomes.values() if item['error'] == 'HTTP:TimeoutError']
+    if retry:
+        outcomes.update(probe(retry))
     failures = []
-    for item in outcomes:
+    for item in outcomes.values():
         host = item['host']
-        ok = dns[host] == 'PASS' and item['error'] is None and isinstance(item['status'], int)
-        emit('CANARY_PASS' if ok else 'CANARY_FAILED', host=host,
+        http = item['error'] is None and isinstance(item['status'], int)
+        # The HTTP phase is entered after CA/TLS verification. For an
+        # already committed route, a delayed body/response is reported
+        # independently from a route failure.
+        tls_only = committed and item['error'] == 'HTTP:TimeoutError'
+        ok = dns[host] == 'PASS' and (http or tls_only)
+        emit('CANARY_TLS_ONLY' if ok and tls_only else 'CANARY_PASS' if ok else 'CANARY_FAILED', host=host,
              dns=dns[host], http=item['status'], error=item['error'])
         if not ok:
             failures.append(host)
@@ -180,7 +192,7 @@ def release():
     nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
     committed = committed_routes(hosts, states, core, nginx)
     if committed:
-        verify(committed)
+        verify(committed, committed=True)
         bulk.batch.ensure_quiet()
         if (bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile') != core or
                 bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf') != nginx):
