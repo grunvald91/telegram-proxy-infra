@@ -26,12 +26,13 @@ for pair in "dns:$dns" "nginx:$nginx" "proxy:/etc/mnebydns-googlepilot/nginx.con
     exit 3
   }
 done
-for service in nginx mnebydns-dot.service mnebydns-googlepilot.service xray.service; do
+for service in nginx mnebydns-dot.service mnebydns-googlepilot.service; do
   systemctl is-active --quiet "$service"
 done
 test -s "$work/mnebydns-owner-domain-render-20261110.py"
 test -s "$work/mnebydns-owner-domain-rollback-20261110.sh"
 test -s "$work/mnebydns-dot-config-change-20261111.sh"
+bash "$work/mnebydns-dot-config-change-20261111.sh" --de-vpn-health
 test -x /opt/mnebydns-maintenance/mnebydns_safe_deploy.py
 python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py status >/dev/null
 # Refuse any route edit BEFORE touching nginx or Corefile when a non-disruptive

@@ -23,6 +23,7 @@ on:
       - "scripts/mnebydns-owner-domain-remove-20261110.sh"
       - "scripts/mnebydns-owner-domain-confirm-20261110.sh"
       - "scripts/mnebydns-owner-domain-rollback-20261110.sh"
+      - "scripts/mnebydns-dot-config-change-20261111.sh"
       - "scripts/tests/test_owner_domain_reconcile.py"
       - "scripts/tests/test_owner_domain_routes.py"
       - "ops/mnebydns-owner-ssh-known_hosts"
@@ -48,7 +49,9 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_owner_domain_*.py' -v
           test "$(grep -c ' ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts)" -eq 2
           ! grep -Eq 'accept-new|StrictHostKeyChecking=no' scripts/mnebydns-owner-domain-controller-20261110.py
-          bash -n scripts/mnebydns-owner-domain-stage-20261110.sh scripts/mnebydns-owner-domain-remove-20261110.sh scripts/mnebydns-owner-domain-rollback-20261110.sh scripts/mnebydns-owner-domain-confirm-20261110.sh
+          for script in scripts/mnebydns-owner-domain-{stage,remove,rollback,confirm}-20261110.sh scripts/mnebydns-dot-config-change-20261111.sh; do
+            bash -n "$script"
+          done
           echo 'owner_domain_offline_gate=PASS'
   deploy:
     if: github.event_name != 'pull_request'
