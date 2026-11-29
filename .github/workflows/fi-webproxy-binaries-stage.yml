@@ -1,0 +1,130 @@
+name: FI217 stage existing WEB proxy executables (no activation)
+on:
+  pull_request:
+    paths:
+      - 'scripts/stage_fi_webproxy_binaries.py'
+      - '.github/workflows/fi-webproxy-binaries-stage.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/stage_fi_webproxy_binaries.py'
+      - '.github/workflows/fi-webproxy-binaries-stage.yml'
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-fleet-fi
+  cancel-in-progress: false
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Test staging bundle and reject unexpected archive members
+        run: |
+          python3 -B scripts/stage_fi_webproxy_binaries.py --self-test
+          python3 - <<'PY'
+          from pathlib import Path
+          text=Path('.github/workflows/fi-webproxy-binaries-stage.yml').read_text()
+          script=text.split('        run: |\n')[-1]
+          Path('/tmp/fi-webproxy-binaries-stage.sh').write_text('\n'.join(line[10:] for line in script.splitlines())+'\n')
+          PY
+          bash -n /tmp/fi-webproxy-binaries-stage.sh
+          sudo python3 -B - <<'PY'
+          import sys, tempfile, pathlib, struct
+          sys.path.insert(0,'scripts')
+          import stage_fi_webproxy_binaries as m
+          with tempfile.TemporaryDirectory() as tmp:
+              m.STAGE=pathlib.Path(tmp)/'stage'
+              data=b'\x7fELF\x02\x01\x01'+bytes(9)+struct.pack('<HH',3,62)+bytes(44)
+              raw=m.make_bundle({name:data+name.encode() for name in m.SOURCES})
+              assert m.stage(raw)=='STAGED'
+              assert m.stage(raw)=='UNCHANGED'
+              changed=m.make_bundle({name:data+name.encode()+b'changed' for name in m.SOURCES})
+              try: m.stage(changed)
+              except ValueError: pass
+              else: raise AssertionError('overwrote stage')
+              assert m.stage(raw)=='UNCHANGED'
+          PY
+  stage:
+    needs: offline
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: node-fi
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Copy only existing owned executables from pinned DE to isolated FI stage
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]] || exit 2
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          work="$RUNNER_TEMP/fi-webproxy-stage"
+          mkdir -m 0700 "$work"
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PubkeyAuthentication no
+            PreferredAuthentications password
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller \
+            'test -f /root/mnebyvpn-controller/fi-known_hosts && test ! -L /root/mnebyvpn-controller/fi-known_hosts && test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = 0:600 && cat /root/mnebyvpn-controller/fi-known_hosts' > "$work/fi-known"
+          python3 - "$work/fi-known" <<'PY'
+          import base64,pathlib,sys
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(data)<512 and data.count(b'\n')==1 and data.endswith(b'\n')
+          name,kind,key=data.decode('ascii').strip().split()
+          assert (name,kind)==('fi.mnebyvpn.site','ssh-ed25519')
+          raw=base64.b64decode(key,validate=True)
+          assert len(raw)==51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          PY
+          cat > "$work/fi.cfg" <<CFG
+          Host fi-node
+            HostName 217.11.167.91
+            User root
+            HostKeyAlias fi.mnebyvpn.site
+            UserKnownHostsFile $work/fi-known
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PubkeyAuthentication no
+            PreferredAuthentications password
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          fi_node() { SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F "$work/fi.cfg" fi-node "$@"; }
+          test -n "$DE_PASSWORD"
+          grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          sed -e 's/Host ru-controller/Host de-relay/' -e 's/HostName 188\.120\.254\.223/HostName 89.125.90.101/' "$work/ru.cfg" > "$work/de.cfg"
+          SSHPASS="$DE_PASSWORD" timeout 100 sshpass -e ssh -T -F "$work/de.cfg" de-relay 'python3 - --export' < scripts/stage_fi_webproxy_binaries.py > "$work/binaries.zip"
+          test "$(stat -c '%s' "$work/binaries.zip")" -le 134225920
+          encoded="$(base64 -w0 scripts/stage_fi_webproxy_binaries.py)"
+          fi_node "python3 -c 'import base64;exec(base64.b64decode(\"$encoded\"))' --stage" < "$work/binaries.zip"
+          echo 'Existing DE and FI VPN/DNS/proxy services not modified by staging'
