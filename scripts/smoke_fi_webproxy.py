@@ -95,21 +95,26 @@ def child(work):
                 (p.returncode == 0 or "not a dynamic executable" in output or "statically linked" in output),
                 "runtime dependency check failed")
         print(name.upper().replace("-", "_")+"_DEPENDENCIES=PASS", flush=True)
-    p = run([str(work/"tproxy-server"),"-config",str(work/"config.json"),
-             "-profiles-file",str(work/"profiles.json"),"-check"])
+    private = Path(tempfile.mkdtemp(prefix='webproxy-smoke-'))
+    secret = secrets.token_hex(16)
+    cfg, profiles = config(private, secret)
+    put(private/'config.json', json.dumps(cfg).encode(), 0o400)
+    put(private/'profiles.json', json.dumps(profiles).encode(), 0o400)
+    put(private/'token.key', secrets.token_bytes(32), 0o400)
+    p = run([str(work/'tproxy-server'),'-config',str(private/'config.json'),
+             '-profiles-file',str(private/'profiles.json'),'-check'])
     require(p.returncode == 0, "WEB configuration check failed")
     print("FI_WEB_CONFIG_CHECK=PASS", flush=True)
     proxy = web = None
     try:
         # A newly generated synthetic credential is never published.
-        secret = json.loads((work/"profiles.json").read_text())["profiles"][0]["secret"]
         proxy = subprocess.Popen([str(work/"mtproto-proxy"), "-p", "18889",
              "-H", "12399", "-S", secret, "--aes-pwd", str(work/"proxy-secret"),
              str(work/"proxy-multi.conf"), "-M", "1", "-C", "64"],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         mt_ok = wait_http(proxy, 18889, "/stats")
         print("FI_MTPROXY_PRIVATE_STATS="+("PASS" if mt_ok else "FAIL"), flush=True)
-        web = subprocess.Popen([str(work/"tproxy-server"), "-config", str(work/"config.json")],
+        web = subprocess.Popen([str(work/"tproxy-server"), "-config", str(private/"config.json")],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         web_ok = wait_http(web, 18085, "/healthz") and local_http(18085, "/readyz")
         print("FI_WEB_PRIVATE_READINESS="+("PASS" if web_ok else "FAIL"), flush=True)
@@ -132,10 +137,6 @@ def smoke():
         work.chmod(0o755)
         for name, data in blobs.items(): put(work/name, data, 0o555)
         for name in ("proxy-secret", "proxy-multi.conf"): put(work/name, get_official(name))
-        c,p = config(work, secrets.token_hex(16))
-        put(work/"config.json", json.dumps(c).encode())
-        put(work/"profiles.json", json.dumps(p).encode())
-        put(work/"token.key", secrets.token_bytes(32))
         put(work/"smoke.py", Path(__file__).read_bytes())
         result = run(["systemd-run", "--quiet", "--wait", "--pipe", "--unit="+unit,
             "--property=DynamicUser=yes", "--property=PrivateNetwork=yes",
