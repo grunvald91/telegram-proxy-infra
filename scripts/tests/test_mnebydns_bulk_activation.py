@@ -36,7 +36,8 @@ class BulkContracts(unittest.TestCase):
             work.mkdir();base.mkdir()
             shutil.copy(ROOT/"scripts/mnebydns-owner-domain-render-20261110.py",
                         work/"mnebydns-owner-domain-render-20261110.py")
-            items=[("example.org","93.184.215.14"),("demo.example.net","93.184.215.14")]
+            items=[("example.org","93.184.215.14"),("example.org.au","93.184.215.14"),
+                   ("demo.example.net","93.184.215.14")]
             core,nginx=self.sample()
             c,n=core,nginx
             for host,ip in items:
