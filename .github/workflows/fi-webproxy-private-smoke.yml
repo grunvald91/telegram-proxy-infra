@@ -1,4 +1,4 @@
-name: FI217 WEB proxy private compatibility smoke
+name: FI217 WEB proxy protected live backend smoke
 on:
   pull_request:
     paths: ['scripts/smoke_fi_webproxy.py', '.github/workflows/fi-webproxy-private-smoke.yml']
@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Verify stage and test binaries inside an isolated transient unit
+      - name: Verify stage and real Telegram backend with protected transient listeners
         shell: bash
         run: |
           set -Eeuo pipefail
