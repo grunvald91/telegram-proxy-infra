@@ -21,7 +21,7 @@ class WriterTests(unittest.TestCase):
         parent = self
 
         class Adapter:
-            def _add_from_inventory(self, country, fleet_root, intent_root, *, before_write):
+            def _add_from_inventory(self, country, fleet_root, intent_root, *, before_write, remember_operation):
                 parent.calls += 1
                 if write:
                     before_write()
