@@ -20,7 +20,6 @@ import acme_exchange as exchange
 import acme_local_csr as local
 import dns_writer as writer
 import nodekit
-import provision_node
 import tls_stage
 
 STORE = "wildcard-tls"
@@ -115,6 +114,9 @@ def prepare(root, spec, pin, pem):
     key = local.private_read(key_dir / local.KEY, 12000)
     fingerprint = exchange.verify_certificate(pem, csr, spec, pin)
     leaf_sha = verify_public_chain(pem, identity["hostname"])
+    if local.validate_pair(key, csr["csr_pem"].encode("ascii"),
+                           identity["hostname"]) != csr["public_key_sha256"]:
+        raise InstallError("Candidate key changed before preparation")
     start, end = exchange.certificate_times(pem)
     record = dict(identity, schema_version=1, environment="production",
                   certificate_sha256=fingerprint, leaf_sha256=leaf_sha,
@@ -141,6 +143,7 @@ def prepare(root, spec, pin, pem):
                 local.write_new(tmp / "privkey.pem", key)
                 local.write_new(tmp / "fullchain.pem", pem)
                 local.write_new(tmp / "manifest.json", exchange.encoded(record))
+                local.fsync_dir(tmp)
                 nodekit._promote_stage_noreplace(tmp, dest)
                 local.fsync_dir(generations)
             finally:
@@ -148,6 +151,8 @@ def prepare(root, spec, pin, pem):
                     shutil.rmtree(tmp)
             if inspect_bundle(store, fingerprint, identity) != record:
                 raise InstallError("Stored TLS generation differs")
+        # Recovery after a crash between promotion and directory fsync.
+        local.fsync_dir(generations)
         return {"status": "TRUSTED_TLS_PREPARED", "generation": fingerprint,
                 "leaf_sha256": leaf_sha, "published": False}
 
@@ -167,6 +172,9 @@ def inspect_bundle(store, generation, identity):
             or type(record["schema_version"]) is not int or record["schema_version"] != 1
             or record["environment"] != "production"
             or record["certificate_sha256"] != generation
+            or type(record["not_before"]) is not int
+            or type(record["not_after"]) is not int
+            or not 0 < record["not_before"] < record["not_after"]
             or any(not exchange.hex_digest(record[k]) for k in (
                 "leaf_sha256", "csr_sha256", "public_key_sha256"))):
         raise InstallError("TLS generation identity mismatch")
@@ -223,7 +231,11 @@ def reload_and_verify(callback, store, generation, record):
     """Callback must consume the fixed generation path, not two mutable aliases."""
     path = None if generation is None else store / "generations" / generation
     try:
-        return callback(path, record) is True
+        # A callback reporting success must not have moved the pointer or
+        # modified the immutable generation. Preserve the journal if it did.
+        if callback(path, record) is not True:
+            return False
+        return current_generation(store) == generation
     except Exception:
         return False
 
@@ -292,6 +304,13 @@ def activate(root, spec, pin, generation, *, reload_verify):
         atomic_json(store / PENDING, journal)
         select(store, generation)
         if not reload_and_verify(reload_verify, store, generation, new):
+            return rollback(store, journal, identity, reload_verify)
+        # Re-read the selected bundle after service verification. A drifted
+        # generation must never be acknowledged as committed.
+        try:
+            if inspect_bundle(store, generation, identity) != new:
+                raise InstallError("Selected TLS generation changed")
+        except (OSError, ValueError):
             return rollback(store, journal, identity, reload_verify)
         (store / PENDING).unlink()
         local.fsync_dir(store)
