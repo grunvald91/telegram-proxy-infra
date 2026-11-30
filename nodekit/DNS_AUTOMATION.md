@@ -148,3 +148,27 @@ Next implement authoritative exact TXT verification, connect ACME staging
 and renewal hooks, and exercise issuance/cleanup on an approved test zone.
 No certificate issuance, credentials, DNS mutation, NS migration, or
 production workflow changes are performed by this PR.
+
+## Stage 6: independent ACME TXT propagation gate
+
+dns_acme_txt.verify_propagation validates the approved regional inventory,
+the current order receipt and provider RRset under the shared writer lock.
+It uses the same delegation discovery as the A-record readiness check,
+then requires both expected DNS-01 digests (or one for a single challenge)
+at all discovered authoritative IPv4 endpoints and both recursive resolvers.
+TXT is case-sensitive; exact quoted single-string RDATA is required, not
+substring matches, aliases, partial values or separate TXT fragments.
+Additional unrelated TXT values are allowed. The provider snapshot is
+rechecked before the function returns TXT_VERIFIED. Uncertain DNS or
+provider status returns WAIT_DNS/WAIT_PROVIDER without a CA request.
+The proof is read-only and does not publish subscribers.
+
+The future trusted ACME orchestrator must hold a per-order lifecycle guard
+through validation, recheck this gate immediately before contacting the CA,
+and persist the same order across bounded retries. No live ACME client,
+staging issuance, automatic renew or provider authorization is introduced
+here. The tests use mocked DNS/provider responses; the existing full
+delegation fixture continues to cover shared discovery. DNSSEC and
+IPv6-only nameserver endpoints remain outside the current verification
+scope. Next: connect ACME order lifecycle, staging issuance and renewal
+without placing the DNS API token on the VPS.
