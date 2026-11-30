@@ -120,6 +120,9 @@ def build_ca(regional, config):
             return response
     net = StagingNetwork(key=key, account=registration, alg=josepy.RS256,
                          verify_ssl=True, timeout=15)
+    # ClientNetwork overwrites the per-request verify argument with this
+    # property. Bind it to the OS CA bundle explicitly.
+    net.verify_ssl = "/etc/ssl/certs/ca-certificates.crt"
     net.session.trust_env = False
     directory = client.ClientV2.get_directory(issuance.STAGING, net)
     return driver.StagingDriver(client.ClientV2(directory, net))
@@ -176,6 +179,7 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
             local.private_dir(state_dir)
         initial = not (state_file.exists() or state_file.is_symlink())
         api = api_factory(regional, config)
+        ca = ca_factory(regional, config)
         if initial:
             # Verify the node before any DNS mutation and check actual
             # delegation before invoking the existing strict A writer.
@@ -194,7 +198,6 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
                 return safe_report(country, "WAIT_DNS")
         # Once the renewal journal exists, do not run the A writer: a
         # pending TXT operation must resume under its original ACME order.
-        ca = ca_factory(regional, config)
         result = tick(api, ca, country, fleet_root, intent_root, key, config["nameservers"],
                       root=renewal_root, writer_root=writer_root)
         if (not isinstance(result, dict) or result.get("environment") != "staging"
