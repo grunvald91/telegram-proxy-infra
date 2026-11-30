@@ -7,7 +7,8 @@ or a renewal service, and never modifies active TLS or installs a key.
 """
 from __future__ import annotations
 
-import hashlib
+import base64
+import secrets
 import hmac
 import json
 import os
@@ -203,15 +204,65 @@ def store_candidate(node, spec, pin, csr_receipt, pem):
             shutil.rmtree(tmp)
 
 
+def proof_message(request, receipt):
+    return b"MNEBYVPN nodekit ACME exchange v1\n" + encoded({
+        "request_sha256": local.sha(encoded(request)),
+        "receipt_sha256": local.sha(encoded(receipt)),
+    })
+
+
+def sign_receipt(node, request, receipt):
+    identity = node / "identity"
+    private = identity / "node-private.pk8"
+    local.private_read(private, 256)
+    pub = local.private_read(identity / "node-public.spki", 256)
+    derived = local.command("pkey", "-inform", "DER", "-in", str(private),
+                            "-pubout", "-outform", "DER").stdout
+    if derived != pub:
+        raise ExchangeError("Node identity key pair mismatch")
+    with tempfile.TemporaryDirectory(prefix=".acme-proof-", dir=node) as tmp:
+        message = Path(tmp) / "message"
+        local.write_new(message, proof_message(request, receipt))
+        signature = local.command("pkeyutl", "-sign", "-rawin", "-keyform", "DER",
+                                  "-inkey", str(private), "-in", str(message)).stdout
+    if len(signature) != 64:
+        raise ExchangeError("Unexpected identity signature")
+    return {"receipt": receipt, "public_spki": base64.b64encode(pub).decode("ascii"),
+            "signature": base64.b64encode(signature).decode("ascii")}
+
+
+def verify_envelope(reply, request, pin):
+    if (not isinstance(reply, dict) or set(reply) != {"receipt", "public_spki", "signature"}
+            or not isinstance(reply["receipt"], dict)
+            or not isinstance(reply["public_spki"], str) or len(reply["public_spki"]) != 60
+            or not isinstance(reply["signature"], str) or len(reply["signature"]) != 88):
+        raise ExchangeError("Invalid signed exchange envelope")
+    pub = base64.b64decode(reply["public_spki"], validate=True)
+    signature = base64.b64decode(reply["signature"], validate=True)
+    if (len(pub) != 44 or len(signature) != 64
+            or not pub.startswith(bytes.fromhex("302a300506032b6570032100"))
+            or not hmac.compare_digest(local.sha(pub), pin)):
+        raise ExchangeError("Unexpected signed node identity")
+    with tempfile.TemporaryDirectory(prefix="acme-proof-") as tmp:
+        root = Path(tmp)
+        local.write_new(root / "public.der", pub)
+        local.write_new(root / "signature", signature)
+        local.write_new(root / "message", proof_message(request, reply["receipt"]))
+        local.command("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                      "-inkey", str(root / "public.der"), "-sigfile", str(root / "signature"),
+                      "-in", str(root / "message"))
+    return reply["receipt"]
+
+
 def remote(request, root=local.ROOT):
     local.require_root()
     if not isinstance(request, dict) or request.get("action") not in ("csr", "stage"):
         raise ExchangeError("Unknown exchange action")
     action = request["action"]
-    fields = {"action", "spec", "node_identity_sha256"}
+    fields = {"action", "spec", "node_identity_sha256", "nonce"}
     if action == "stage":
         fields |= {"csr_sha256", "certificate_pem"}
-    if set(request) != fields:
+    if set(request) != fields or not hex_digest(request["nonce"]):
         raise ExchangeError("Unexpected exchange request")
     spec = nodekit.validate_spec(request["spec"])
     pin = request["node_identity_sha256"]
@@ -226,10 +277,11 @@ def remote(request, root=local.ROOT):
         receipt = dict(local.prepare(path, root), node_identity_sha256=pin)
     verify_csr_receipt(receipt, spec, pin)
     if action == "csr":
-        return receipt
+        return sign_receipt(node, request, receipt)
     if request["csr_sha256"] != receipt["csr_sha256"] or not isinstance(request["certificate_pem"], str):
         raise ExchangeError("Certificate does not address the current CSR")
-    return store_candidate(node, spec, pin, receipt, request["certificate_pem"].encode("ascii"))
+    stored = store_candidate(node, spec, pin, receipt, request["certificate_pem"].encode("ascii"))
+    return sign_receipt(node, request, stored)
 
 
 def ssh_exchange(entry, private_key, request, *, pin_root=trust.ROOT, runner=subprocess.run):
@@ -240,6 +292,8 @@ def ssh_exchange(entry, private_key, request, *, pin_root=trust.ROOT, runner=sub
     trust.check_identity(country, node, ip)
     # Only existing registry pins, never keyscan/TOFU here.
     pin_root = Path(pin_root)
+    if not pin_root.is_absolute() or pin_root.resolve() != pin_root:
+        raise ExchangeError("Canonical controller host-key registry required")
     trust._private_directory(pin_root)
     known = pin_root / (country + "-" + node + ".known_hosts")
     trust._read_pin(known, ip)
@@ -272,8 +326,9 @@ def collect(country, fleet_root, private_key, *, exchange=ssh_exchange):
     entry, spec = fleet_plan.inventory(fleet_root, country)
     pin = entry["expected_identity_public_sha256"]
     identity_for(spec, pin)
-    reply = exchange(entry, private_key, {"action": "csr", "spec": spec,
-                                          "node_identity_sha256": pin})
+    request = {"action": "csr", "spec": spec, "node_identity_sha256": pin,
+               "nonce": secrets.token_hex(32)}
+    reply = verify_envelope(exchange(entry, private_key, request), request, pin)
     verify_csr_receipt(reply, spec, pin)
     return reply
 
@@ -290,9 +345,10 @@ def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh
     expected = certificate_receipt(spec, pin, receipt, pem)
     if issuance.get("certificate_sha256") != expected["certificate_sha256"]:
         raise ExchangeError("Issuance certificate digest mismatch")
-    reply = exchange(entry, private_key, {"action": "stage", "spec": spec,
-                     "node_identity_sha256": pin, "csr_sha256": receipt["csr_sha256"],
-                     "certificate_pem": pem.decode("ascii")})
+    request = {"action": "stage", "spec": spec,
+               "node_identity_sha256": pin, "csr_sha256": receipt["csr_sha256"],
+               "certificate_pem": pem.decode("ascii"), "nonce": secrets.token_hex(32)}
+    reply = verify_envelope(exchange(entry, private_key, request), request, pin)
     if reply != expected:
         raise ExchangeError("Unexpected remote certificate receipt")
     return reply
