@@ -1,0 +1,11 @@
+[Unit]
+Description=MNEBYVPN Nodekit staging ACME timer (%i)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+Persistent=true
+RandomizedDelaySec=30s
+Unit=mnebyvpn-acme-staging@%i.service
+
+[Install]
+WantedBy=timers.target
