@@ -239,6 +239,12 @@ class ChallengeTests(unittest.TestCase):
         with self.assertRaises(m.v.DNSWait):
             m.v.parse_dig(raw)
 
+    def test_confirmed_order_does_not_recreate_removed_records(self):
+        self.assertEqual(self.change()["status"], "API_MATCHED")
+        self.api.record = None
+        self.assertEqual(self.change()["status"], "BLOCKED")
+        self.assertEqual(len(self.api.writes), 1)
+
     def test_invalid_digest_or_order_rejected(self):
         for order, tokens in (("../bad", TOKENS), ("ok", ["bad"]), ("ok", [TOKENS[0]] * 2)):
             with self.subTest(order=order), self.assertRaises(ValueError):
