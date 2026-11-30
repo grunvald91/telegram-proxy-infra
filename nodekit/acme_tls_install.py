@@ -95,6 +95,13 @@ def approved_node(root, spec, pin):
     return node, identity
 
 
+def local_csr(node, identity, pin):
+    csr_identity = {"schema_version": 1, "node_id": identity["node_id"],
+                    "hostname": identity["hostname"], "spec_sha256": identity["spec_sha256"],
+                    "key_algorithm": "ECDSA-P256"}
+    return dict(local.inspect(node / local.DEST, csr_identity), node_identity_sha256=pin)
+
+
 def prepare(root, spec, pin, pem):
     """Verify local key/CSR and CA chain; store a new immutable pair.
 
@@ -104,10 +111,7 @@ def prepare(root, spec, pin, pem):
     """
     node, identity = approved_node(root, spec, pin)
     key_dir = node / local.DEST
-    csr_identity = {"schema_version": 1, "node_id": identity["node_id"],
-                    "hostname": identity["hostname"], "spec_sha256": identity["spec_sha256"],
-                    "key_algorithm": "ECDSA-P256"}
-    csr = dict(local.inspect(key_dir, csr_identity), node_identity_sha256=pin)
+    csr = local_csr(node, identity, pin)
     key = local.private_read(key_dir / local.KEY, 12000)
     fingerprint = exchange.verify_certificate(pem, csr, spec, pin)
     leaf_sha = verify_public_chain(pem, identity["hostname"])
@@ -267,6 +271,11 @@ def activate(root, spec, pin, generation, *, reload_verify):
         new = inspect_bundle(store, generation, identity)
         candidate = store / "generations" / generation
         pem = local.private_read(candidate / "fullchain.pem", 50000)
+        csr = local_csr(node, identity, pin)
+        if (new["csr_sha256"] != csr["csr_sha256"]
+                or new["public_key_sha256"] != csr["public_key_sha256"]
+                or exchange.verify_certificate(pem, csr, spec, pin) != generation):
+            raise InstallError("TLS generation no longer matches approved local CSR")
         if verify_public_chain(pem, identity["hostname"]) != new["leaf_sha256"]:
             raise InstallError("Current CA verification differs")
         local.command("x509", "-noout", "-checkend", str(tls_stage.MIN_REMAINING_SECONDS),
