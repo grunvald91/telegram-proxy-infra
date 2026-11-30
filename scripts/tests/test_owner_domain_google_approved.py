@@ -20,8 +20,8 @@ NGINX = ('stream {\nmap $ssl_preread_server_name $direct_mtproxy_backend {\n'
 class GoogleApprovedRoutes(unittest.TestCase):
     def test_exact_inventory_and_additive_batch(self):
         hosts = approved.inventory()
-        self.assertEqual(len(hosts), 39)
-        self.assertTrue({'gemini.google', 'gvt2.com', 'crl.pki.goog'} <= set(hosts))
+        self.assertEqual(len(hosts), 40)
+        self.assertTrue({'flow-content.google', 'gemini.google', 'gvt2.com', 'crl.pki.goog'} <= set(hosts))
         ip = '93.184.215.14'
         states = dict.fromkeys(hosts, ('PENDING', '1'))
         origins = dict.fromkeys(hosts, ip)
@@ -29,9 +29,14 @@ class GoogleApprovedRoutes(unittest.TestCase):
         with patch.object(approved, 'emit'):
             routes, receipt = approved.plan(hosts, states, origins, CORE, NGINX)
         self.assertEqual([host for host, _ in routes], [host for host in hosts if host != 'gvt2.com'])
-        self.assertEqual(receipt['eligible'], 38)
+        self.assertEqual(receipt['eligible'], 39)
         self.assertEqual(receipt['source_sha256']['core'], approved.bulk.sha(CORE))
         self.assertNotEqual(receipt['source_sha256'], receipt['target_sha256'])
+
+    def test_find_new_exact_approval_without_retrying_previous_hosts(self):
+        with patch.object(approved.subprocess, 'check_output', return_value='gemini.google\ngvt2.com\n'):
+            self.assertEqual(approved.new_approvals(['flow-content.google', 'gemini.google', 'gvt2.com']),
+                             ['flow-content.google'])
 
     def test_pinned_revision_and_scope_in_db_confirmation(self):
         with patch.object(approved.owner, 'sql') as sql:

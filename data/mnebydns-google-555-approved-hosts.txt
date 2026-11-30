@@ -15,6 +15,7 @@ cros-omahaproxy.appspot.com
 deepmind.google
 edgedl.me.gvt1.com
 families.google
+flow-content.google
 gemini.google
 googlebook.google
 grow.google

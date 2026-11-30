@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -42,9 +43,17 @@ with ThreadPoolExecutor(max_workers=10) as pool:
 
 def inventory():
     hosts = MANIFEST.read_text().splitlines()
-    if len(hosts) != 39 or hosts != sorted(set(hosts)):
-        raise ValueError('Approved inventory must contain 39 unique sorted exact names')
+    if not 1 <= len(hosts) <= 40 or hosts != sorted(set(hosts)):
+        raise ValueError('Approved inventory must contain up to 40 unique sorted exact names')
     return [renderer.validate_domain(host) for host in hosts]
+
+
+def new_approvals(hosts):
+    root = MANIFEST.parent.parent
+    path = MANIFEST.relative_to(root).as_posix()
+    previous = subprocess.check_output(['git', 'show', f'HEAD^:{path}'], cwd=root, text=True)
+    old_hosts = set(previous.splitlines())
+    return [host for host in hosts if host not in old_hosts]
 
 
 def emit(status, **fields):
@@ -184,7 +193,9 @@ def release():
             os.environ.get('GITHUB_REF') != 'refs/heads/main' or
             not re.fullmatch(r'[1-9][0-9]{8,12}', owner.RUNID)):
         raise RuntimeError('Google batch requires a reviewed main push')
-    hosts = inventory()
+    approved = inventory()
+    added = new_approvals(approved)
+    hosts = added or approved
     bulk.batch.ensure_quiet()
     states = stage_queue(hosts)
     emit('APPROVED_QUEUE_SAVED', count=len(states))
@@ -209,6 +220,8 @@ def release():
     selected, summary = plan(hosts, states, origins, core, nginx)
     if not selected:
         emit('NO_NEW_ELIGIBLE_ROUTES', approved=len(hosts))
+        if added and any(states[host][0] not in {'ACTIVE', 'COVERED'} for host in added):
+            raise RuntimeError('New Google route remains queued pending origin or route verification')
         return
     emit('PREFLIGHT_READY', eligible=len(selected), approved=len(hosts))
     bulk.batch.ensure_quiet()
