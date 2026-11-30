@@ -20,8 +20,8 @@ def main():
     nginx = approved.bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
     selected = approved.committed_routes(candidates, dict.fromkeys(candidates, ('PENDING', '1')), core, nginx)
     hosts = [host for host, _ in selected]
-    if 'flow.google' not in hosts or not owner.live_checkpoint_unchanged():
-        raise RuntimeError('Flow source unverified')
+    if not {'flow.google', 'flow-content.google'}.issubset(hosts) or not owner.live_checkpoint_unchanged():
+        raise RuntimeError('Flow entry or media route is missing from the verified shared checkpoint')
     print(json.dumps({'hosts': hosts, 'core_sha256': approved.bulk.sha(core)}))
 
 
