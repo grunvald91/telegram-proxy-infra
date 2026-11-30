@@ -48,9 +48,10 @@ class GooglePersonalRefreshTests(unittest.TestCase):
 
     def test_de_preserves_rules_and_skips_already_covered_names(self):
         raw, added = de.extend(b'["*.google.com","private.example.org"]',
-                               ['flow.google', 'flow.google.com', 'google.com'])
-        self.assertEqual(added, ['flow.google', 'google.com'])
-        self.assertEqual(json.loads(raw), ['*.google.com', 'private.example.org', 'flow.google', 'google.com'])
+                               ['flow-content.google', 'flow.google', 'flow.google.com', 'google.com'])
+        self.assertEqual(added, ['flow-content.google', 'flow.google', 'google.com'])
+        self.assertEqual(json.loads(raw), ['*.google.com', 'private.example.org', 'flow-content.google',
+                                          'flow.google', 'google.com'])
         with self.assertRaises(RuntimeError):
             de.extend(raw, ['*.google', 'flow.google'])
 
@@ -66,12 +67,14 @@ class GooglePersonalRefreshTests(unittest.TestCase):
                                'local_canary_verified': True, 'public_activation': False}).encode()
         country = runtime.country_corefile(core.replace(b':18855', b':8853'))
         before = (policy, core, nginx, manifest, country, fi.production_nginx(nginx))
-        source = {'hosts': ['flow.google', 'flow.google.com'], 'core_sha256': 'a' * 64}
+        source = {'hosts': ['flow-content.google', 'flow.google', 'flow.google.com'], 'core_sha256': 'a' * 64}
         after, names = fi.generate(before, base, source)
-        self.assertEqual(names, ['flow.google'])
-        self.assertEqual(json.loads(after[0]), {'exact': ['flow.google', 'old.example.org'], 'families': ['google.com']})
+        self.assertEqual(names, ['flow-content.google', 'flow.google'])
+        self.assertEqual(json.loads(after[0]), {'exact': ['flow-content.google', 'flow.google', 'old.example.org'],
+                                              'families': ['google.com']})
         self.assertEqual(json.loads(after[3])['config_sha256'], dict(zip(fi.BUNDLE, map(fi.checksum, after[:3]))))
         self.assertIn(b'flow.google $ssl_preread_server_name:443;', after[-1])
+        self.assertIn(b'flow-content.google $ssl_preread_server_name:443;', after[-1])
         self.assertIn(b'/fi-country-tls-v2/', after[-2])
         with self.assertRaisesRegex(RuntimeError, 'active_fi_config_drift'):
             fi.generate(before[:-1] + (b'invalid',), base, source)

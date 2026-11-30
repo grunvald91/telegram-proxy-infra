@@ -39,7 +39,7 @@ FLOW = {
     'flow-content.google': 'authenticated use unverified',
 }
 ENTRY_PATHS = {
-    'flow.google': '/', 'flow.google.com': '/', 'labs.google': '/fx/tools/flow',
+    'flow.google': '/', 'flow.google.com': '/', 'flow-content.google': '/', 'labs.google': '/fx/tools/flow',
     'support.google.com': '/flow/answer/16353333',
 }
 SOURCES = {

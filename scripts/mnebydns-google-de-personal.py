@@ -69,7 +69,7 @@ def extend(raw, names):
     if (not isinstance(existing, list) or not existing or
             any(not isinstance(name, str) or len(name) > 253 or not DOMAIN.fullmatch(name) for name in existing)):
         raise RuntimeError('invalid_existing_policy')
-    if (not 1 <= len(names) <= 40 or names != sorted(set(names)) or 'flow.google' not in names or
+    if (not 1 <= len(names) <= 41 or names != sorted(set(names)) or 'flow.google' not in names or
             any(not DOMAIN.fullmatch(name) or name.startswith('*.') or len(name) > 253 for name in names)):
         raise RuntimeError('invalid_source_policy')
     suffix = tuple('.' + name[2:] for name in existing if name.startswith('*.'))

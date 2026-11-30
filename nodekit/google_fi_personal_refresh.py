@@ -43,7 +43,7 @@ def generate(before, base, source):
     old_origin = country_corefile(core.replace(b'tls://.:18855 {', b'tls://.:8853 {'))
     require(country == old_origin and deployed_nginx == production_nginx(nginx), 'active_fi_config_drift')
     domains = [hostname(x) for x in source['hosts']]
-    require(1 <= len(domains) <= 40 and domains == sorted(set(domains)) and 'flow.google' in domains,
+    require(1 <= len(domains) <= 41 and domains == sorted(set(domains)) and 'flow.google' in domains,
             'invalid_source_hosts')
     digest = source['core_sha256']
     require(re.fullmatch(r'[a-f0-9]{64}', digest), 'invalid_source_digest')
@@ -196,7 +196,7 @@ def refresh(work):
         return
     failures = apply(work, before, after, source)
     if failures:
-        require('flow.google' not in failures, 'fi_flow_route_unverified')
+        require(not {'flow.google', 'flow-content.google'}.intersection(failures), 'fi_flow_route_unverified')
         require(all(name in added for name in failures), 'fi_existing_route_regression')
         reduced = dict(source, hosts=[name for name in source['hosts'] if name not in failures])
         after, added = generate(before, private_core, reduced)
