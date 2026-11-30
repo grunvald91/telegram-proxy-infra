@@ -118,6 +118,12 @@ class TLSProofTests(unittest.TestCase):
             local.write_new(cert, pem)
             leaf = local.sha(local.command("x509", "-outform", "DER", data=pem).stdout)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            # The negative fingerprint probe intentionally closes immediately
+            # after handshake, before sending any DNS bytes. Do not have the
+            # TLS 1.3 test server race that close with post-handshake tickets.
+            # Keep the actual handshake, hostname/CA checks and fingerprint
+            # rejection intact; only disable unused session resumption.
+            ctx.num_tickets = 0
             ctx.load_cert_chain(cert, key)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(("127.0.0.1", 0))
