@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,8 @@ import acme_local_csr as local
 import dns_verify
 import dns_writer as writer
 import fleet_plan
+import dns_plan
+import provision_node
 
 
 class SchedulerTests(unittest.TestCase):
@@ -105,11 +108,35 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(report["published"])
         self.assertFalse(report["activation_enabled"])
 
+    def existing_state(self, retry_at=0, blocked=False):
+        regional = self.renew / "nl"
+        regional.mkdir(mode=0o700)
+        entry, spec = fleet_plan.inventory(self.region / "fleet", "nl")
+        intent = dns_plan.load_intent("nl", self.region / "fleet", self.region / "dns-intent")
+        identity = {"schema_version": 1, "environment": "staging", "node_id": entry["node_id"],
+                    "spec_sha256": provision_node.spec_digest(spec),
+                    "pin": entry["expected_identity_public_sha256"], "ssh_ipv4": entry["ssh_ipv4"],
+                    "intent": intent, "account_id": self.config["account_uri"],
+                    "zone_id": self.config["zone_id"], "expected_ns": self.config["nameservers"]}
+        state = {"identity": identity, "pending": "a"*32, "last": None,
+                 "retry_at": retry_at, "csr_sha256": None, "blocked": blocked}
+        with writer.locked(regional) as lock:
+            issuance.save_state(lock, state)
+
     def test_existing_renewal_skips_address_writer(self):
-        (self.renew / "nl").mkdir(mode=0o700)
-        local.write_new(self.renew / "nl" / issuance.STATE, b"{}")
+        self.existing_state()
         self.assertEqual(self.run_step()["status"], "WAIT_CA")
         self.assertEqual(self.events, ["controller", "api", "ca", "renewal"])
+
+    def test_not_due_retry_does_not_open_network_clients(self):
+        self.existing_state(retry_at=int(time.time()) + 600)
+        self.assertEqual(self.run_step()["status"], "WAIT_SCHEDULE")
+        self.assertEqual(self.events, ["controller"])
+
+    def test_blocked_state_does_not_open_network_clients(self):
+        self.existing_state(blocked=True)
+        self.assertEqual(self.run_step()["status"], "REVIEW_REQUIRED")
+        self.assertEqual(self.events, ["controller"])
 
     def test_dns_wait_prevents_order(self):
         self.dns_status = "WAIT_PROVIDER"
