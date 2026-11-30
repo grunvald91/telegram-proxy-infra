@@ -17,6 +17,7 @@ import dns_plan
 import dns_writer
 
 BASE = "https://dns.api.cloud.yandex.net/dns/v1/zones/"
+OPERATIONS = "https://operation.api.cloud.yandex.net/operations/"
 IDENT = re.compile(r"[a-zA-Z0-9_-]{1,128}\Z")
 MAX_RESPONSE = 4 * 1024 * 1024
 
@@ -42,7 +43,9 @@ class YandexDNS:
         self._opener = opener or urllib.request.build_opener(NoRedirect())
 
     def _request(self, suffix="", payload=None):
-        url = BASE + self._zone_id + suffix
+        return self._request_url(BASE + self._zone_id + suffix, payload)
+
+    def _request_url(self, url, payload=None):
         request = urllib.request.Request(
             url, data=None if payload is None else json.dumps(payload).encode(),
             headers={"Authorization": "Bearer " + self._token,
@@ -114,7 +117,7 @@ class YandexDNS:
     def add_from_inventory(self, country, fleet_root, intent_root, *, writer_root=dns_writer.ROOT):
         return dns_writer.guarded_add(self, country, fleet_root, intent_root, root=writer_root)
 
-    def _add_from_inventory(self, country, fleet_root, intent_root, *, before_write):
+    def _add_from_inventory(self, country, fleet_root, intent_root, *, before_write, remember_operation):
         # Recompute from provider data and approved local inventory; never
         # accept a caller-provided list of arbitrary names or operations.
         intent = dns_plan.load_intent(country, fleet_root, intent_root)
@@ -140,6 +143,9 @@ class YandexDNS:
         try:
             operation = self._request(":updateRecordSets",
                                       {"additions": additions, "deletions": []})
+            operation_id = operation.get("id")
+            if isinstance(operation_id, str) and IDENT.fullmatch(operation_id):
+                remember_operation(self._operation_context(country, latest, operation_id))
             # HTTP success does not prove the asynchronous operation succeeded.
             if (operation.get("done") is not True or "error" in operation
                     or not isinstance(operation.get("response"), dict)):
@@ -154,12 +160,72 @@ class YandexDNS:
             return _report("WAIT_PROVIDER", latest, True)
         if verified["status"] == "BLOCKED":
             return _report("BLOCKED", verified, True)
-        before = [(r["name"], r["value"]) for r in latest["records"]]
-        after = [(r["name"], r["value"]) for r in verified["records"]]
+        before = self._desired(latest)
+        after = self._desired(verified)
         if before != after:
             return _report("REPLAN_REQUIRED", verified, True)
         return _report("API_MATCHED" if not verified["create_candidates"]
                        else "WAIT_PROVIDER", verified, True)
+
+    @staticmethod
+    def _desired(plan):
+        return [{key: row[key] for key in ("name", "type", "value", "ttl", "proxied")}
+                for row in plan["records"]]
+
+    def _operation_context(self, country, plan, operation_id):
+        return {"schema_version": 1, "provider": "yandex", "zone_id": self._zone_id,
+                "country": country, "node_id": plan["node_id"],
+                "desired": self._desired(plan), "operation_id": operation_id}
+
+    def _get_operation(self, operation_id):
+        if not isinstance(operation_id, str) or not IDENT.fullmatch(operation_id):
+            raise ProviderError("Invalid operation ID")
+        return self._request_url(OPERATIONS + operation_id)
+
+    def _recover_operation(self, country, fleet_root, intent_root, context):
+        # No POST or deletion on recovery. Only the original, unchanged
+        # approved deployment can resolve its own journal.
+        waiting = {"status": "WAIT_PROVIDER", "authoritative_verified": False,
+                   "published": False, "write_attempted": False}
+        if (set(context) != {"schema_version", "provider", "zone_id", "country",
+                             "node_id", "desired", "operation_id"}
+                or type(context["schema_version"]) is not int
+                or context["schema_version"] != 1
+                or context["provider"] != "yandex"
+                or context["zone_id"] != self._zone_id
+                or context["country"] != country
+                or not isinstance(context["operation_id"], str)
+                or not IDENT.fullmatch(context["operation_id"])):
+            return waiting
+        try:
+            intent = dns_plan.load_intent(country, fleet_root, intent_root)
+            plan = dns_plan.plan(country, fleet_root, intent_root, self.snapshot(intent["host"]))
+            if (context["node_id"] != plan["node_id"]
+                    or context["desired"] != self._desired(plan)):
+                return _report("REPLAN_REQUIRED", plan, False)
+            operation = self._get_operation(context["operation_id"])
+            if operation.get("id") != context["operation_id"]:
+                return waiting
+            if operation.get("done") is not True:
+                return waiting
+            if "error" in operation:
+                # Terminal failure still requires explicit review: partial
+                # effects or a conflicting external writer cannot be assumed away.
+                return _report("PROVIDER_FAILED", plan, False)
+            if not isinstance(operation.get("response"), dict):
+                return waiting
+            verified = dns_plan.plan(country, fleet_root, intent_root,
+                                     self.snapshot(intent["host"]))
+            if (verified["node_id"] != context["node_id"]
+                    or self._desired(verified) != context["desired"]):
+                return _report("REPLAN_REQUIRED", verified, False)
+            if verified["status"] == "BLOCKED":
+                return _report("BLOCKED", verified, False)
+            if verified["create_candidates"]:
+                return _report("WAIT_PROVIDER", verified, False)
+            return _report("API_MATCHED", verified, False)
+        except (ProviderError, OSError, ValueError, TypeError, KeyError):
+            return waiting
 
 
 def _report(status, plan, attempted):
