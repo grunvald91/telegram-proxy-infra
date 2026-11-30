@@ -95,6 +95,20 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def read_json(path, limit):
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise LocalCSRError("Duplicate JSON field")
+            obj[key] = value
+        return obj
+    value = json.loads(private_read(path, limit), object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise LocalCSRError("Expected private JSON object")
+    return value
+
+
 def validate_pair(key, csr, host):
     if (not re.fullmatch(rb"-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+"
                          rb"-----END PRIVATE KEY-----\r?\n?", key)
@@ -102,7 +116,13 @@ def validate_pair(key, csr, host):
                                 rb"-----END CERTIFICATE REQUEST-----\r?\n?", csr)):
         raise LocalCSRError("Unexpected key or CSR encoding")
     verified = command("req", "-verify", "-noout", data=csr)
-    if b"self-signature verify OK" not in verified.stderr:
+    # OpenSSL versions differ in message wording and output stream.
+    # Older req -verify may return zero for an invalid signature, so
+    # require an explicit success line in addition to command exit status.
+    lines = (verified.stdout + b"\n" + verified.stderr).splitlines()
+    messages = [line.strip().lower() for line in lines if line.strip()]
+    if messages not in ([b"certificate request self-signature verify ok"],
+                        [b"verify ok"]):
         raise LocalCSRError("CSR signature not verified")
     # OpenSSL under C locale renders the generated SAN on one line.
     # Require exactly the two expected DNS entries; refuse other types.
@@ -114,7 +134,8 @@ def validate_pair(key, csr, host):
         raise LocalCSRError("CSR SAN mismatch")
     subject = command("req", "-noout", "-subject", "-nameopt", "RFC2253",
                       data=csr).stdout.strip()
-    if subject != ("subject=CN=" + host).encode():
+    if subject not in (("subject=CN=" + host).encode(),
+                        ("subject= CN=" + host).encode()):
         raise LocalCSRError("CSR subject mismatch")
     public_key = command("pkey", "-pubout", "-outform", "DER", data=key).stdout
     public_csr_pem = command("req", "-pubkey", "-noout", data=csr).stdout
@@ -136,7 +157,7 @@ def inspect(destination, identity):
     csr = private_read(destination / CSR, 32768)
     fingerprint = validate_pair(key, csr, identity["hostname"])
     expected = dict(identity, csr_sha256=sha(csr), public_key_sha256=fingerprint)
-    if json.loads(private_read(destination / MANIFEST, 4096)) != expected:
+    if read_json(destination / MANIFEST, 4096) != expected:
         raise LocalCSRError("Candidate receipt differs from key or reviewed spec")
     return dict(expected, status="CSR_READY", csr_pem=csr.decode("ascii"),
                 private_key_exported=False, activation_enabled=False, published=False)
@@ -144,7 +165,7 @@ def inspect(destination, identity):
 
 def prepare(spec_path, root=ROOT):
     require_root()
-    spec = nodekit.validate_spec(json.loads(private_read(Path(spec_path), 16384)))
+    spec = nodekit.validate_spec(read_json(Path(spec_path), 16384))
     host = spec["advertise_host"]
     if not tls_stage.COUNTRY_HOST.fullmatch(host) or "dns" not in spec["services"]:
         raise LocalCSRError("Approved regional DNS hostname required")
@@ -153,7 +174,7 @@ def prepare(spec_path, root=ROOT):
     node = root / spec["node_id"]
     private_dir(node)
     spec_sha = provision_node.spec_digest(spec)
-    stage = json.loads(private_read(node / "manifest.json", 10000))
+    stage = read_json(node / "manifest.json", 10000)
     if (stage.get("node_id") != spec["node_id"] or stage.get("advertise_host") != host
             or stage.get("spec_sha256") != spec_sha or stage.get("state") != "testing"
             or stage.get("registration_enabled") is not False
@@ -164,13 +185,16 @@ def prepare(spec_path, root=ROOT):
                 "key_algorithm": "ECDSA-P256"}
     destination = node / DEST
     if destination.exists() or destination.is_symlink():
+        # A previous process may have crashed after promotion but before
+        # directory fsync. Make the winner durable before exporting its CSR.
+        fsync_dir(node)
         return inspect(destination, identity)
     temporary = Path(tempfile.mkdtemp(prefix=".acme-candidate-", dir=node))
     try:
         key = command("genpkey", "-algorithm", "EC", "-pkeyopt",
                       "ec_paramgen_curve:P-256").stdout
         write_new(temporary / KEY, key)
-        csr = command("req", "-new", "-key", str(temporary / KEY),
+        csr = command("req", "-new", "-config", "/dev/null", "-key", str(temporary / KEY),
                       "-subj", "/CN=" + host,
                       "-addext", "subjectAltName=DNS:" + host + ",DNS:*." + host,
                       "-sha256").stdout
@@ -183,6 +207,7 @@ def prepare(spec_path, root=ROOT):
             nodekit._promote_stage_noreplace(temporary, destination)
         except FileExistsError:
             # Concurrent winner must be validated rather than overwritten.
+            fsync_dir(node)
             return inspect(destination, identity)
         fsync_dir(node)
         return inspect(destination, identity)
