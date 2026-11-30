@@ -365,3 +365,22 @@ separate. Production CA issuance and authenticated delivery, active-node
 authorization, scheduler and external end-to-end testing are still
 needed. The test CA exists only in disposable offline fixtures; the
 production code defaults to the system trust bundle.
+
+### Review hardening
+
+The order journal now rejects duplicate JSON fields and pins the exact
+certificate SHA-256 before cleanup/delivery. Repeated downloads for the
+same order must have identical bytes; an inconsistent valid order or
+malformed CA response cannot authorize delivery. The journal shape has
+changed: earlier experimental journals without the certificate digest
+field require reviewed reconciliation, never automatic deletion/reissue.
+The renewal coordinator stops on unknown or non-staging results rather
+than cycling indefinitely on an unrecognized status.
+
+TLS bundle preparation fsyncs the candidate directory before atomic
+promotion and the generation parent on reentry. It checks the key again
+before copying. The switch validates the pointer after the service
+callback and re-inspects the selected bundle before clearing the
+journal; drift triggers rollback. These are offline checks only; the
+production CA delivery, actual service reload/probe callback, and
+scheduler remain unimplemented.
