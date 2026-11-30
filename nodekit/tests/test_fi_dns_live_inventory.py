@@ -95,10 +95,23 @@ class TestFiDnsInventory(unittest.TestCase):
             connect.assert_not_called()
 
     def test_country_summary_never_probes_inactive_service(self):
-        with patch.object(audit,"systemd_active",return_value=False), patch.object(audit,"country_probe") as probe:
+        with (patch.object(audit,"systemd_active",return_value=False),
+              patch.object(audit,"country_startup_phase",return_value="controller_ping"),
+              patch.object(audit,"country_probe") as probe):
             result=audit.country_live_summary()
         self.assertEqual(result["origin"],"not_tested")
+        self.assertEqual(result["startup_phase"], "controller_ping")
         probe.assert_not_called()
+
+    def test_startup_report_only_exposes_allowlisted_phase(self):
+        compile(audit.STARTUP_PROBE, "startup-probe", "exec")
+        runtime = audit.subprocess.CompletedProcess([], 0, "/opt/mnebyvpn-fi-dns-customers-v1/fi_routed_runtime.py")
+        with (patch.object(audit, "command", return_value=runtime),
+              patch.object(audit.subprocess, "run") as start):
+            start.return_value = audit.subprocess.CompletedProcess([], 0, "unexpected raw output\nsigned_snapshot\n")
+            self.assertEqual(audit.country_startup_phase(), "signed_snapshot")
+            start.return_value = audit.subprocess.CompletedProcess([], 0, "unexpected raw output\n")
+            self.assertEqual(audit.country_startup_phase(), "diagnostic_unavailable")
 
     def test_country_summary_refuses_non_loopback_listener(self):
         with patch.object(audit,"systemd_active",return_value=True), patch.object(audit,"command",return_value=type("Result",(),{"returncode":0,"stdout":"LISTEN 0 128 0.0.0.0:8853 0.0.0.0:*"})()), patch.object(audit,"country_probe") as probe:
