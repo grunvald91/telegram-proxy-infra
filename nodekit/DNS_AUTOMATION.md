@@ -61,3 +61,38 @@ implement verification of actual delegation, all authoritative NS,
 wildcard A, independent resolvers, then DNS-01 TXT and renewal. Do not
 open publication or wire this into the existing Fleet workflow beforehand.
 No production DNS record or NS delegation was changed by this PR.
+
+## Stage 3: serialized writer and independent propagation proof
+
+The public adapter method now uses dns_writer.guarded_add. All future
+production callers must share the same pre-created private directory on
+RU188 (default /root/mnebyvpn-controller/dns-writer); no alternate production
+writer, directory, or manual DNS mutation may bypass this contract. A
+nonblocking zone-wide flock prevents concurrent writes even for different
+countries. A fsynced pending marker is created immediately before the API
+mutation and survives interruption. Only a completed API response followed
+by matching readback clears it automatically. WAIT_PROVIDER with a marker
+does not perform another write, even if a subsequent snapshot might match.
+Explicit terminal-operation reconciliation and auditable recovery are still
+required; never remove the marker blindly. File-lock coordination is local
+to the shared controller filesystem, not distributed across arbitrary runners.
+
+dns_verify.verify accepts the reviewed absolute nameserver list and the
+existing approved inventory/intent. It uses dig over IPv4 TCP, checks
+referrals from two root server addresses, all discovered IPv4 .site
+authoritative endpoints, exact parent/child delegation agreement, literal
+wildcard and random synthetic hostname at every discovered zone-authority
+IPv4 address, and recursive A/AAAA answers from two independent resolvers.
+It requires exact A answers, no alias, no unexpected AAAA, and appropriate
+authoritative/recursive response flags. Disagreement, timeout or invalid
+reply gives WAIT_DNS; DNS_VERIFIED does not enable publication. Requires
+/usr/bin/dig on the future verification host. The code is not a DNSSEC
+validator, does not check IPv6-only endpoints, and does not establish
+reachability from every client network. The production orchestrator must
+persist WAIT_DNS and retry with bounded backoff, and independently validate
+DNSSEC/DS if enabled. No network calls were added to CI; tests use synthetic
+provider and DNS responses, not live domains.
+
+Next: terminal provider-operation journal/recovery, approved provider and
+credentials, ACME TXT challenge lifecycle under the same zone lock, renewal
+and end-to-end integration. No live DNS change or new workflow activation.
