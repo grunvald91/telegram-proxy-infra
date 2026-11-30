@@ -7,7 +7,6 @@ or customer policy. The production certificate delivery path is separate.
 """
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import os
 from pathlib import Path
@@ -17,7 +16,21 @@ import ssl
 import stat
 import struct
 import subprocess
+import sys
 import time
+
+if __name__ == "__main__":
+    install = Path("/opt/mnebyvpn-nodekit/acme-runtime")
+    if (Path(__file__) != install / "acme_coredns_canary.py"
+            or install.resolve() != install or os.geteuid() != 0):
+        raise SystemExit(2)
+    for path in (install, *install.iterdir()):
+        meta = path.lstat()
+        if (meta.st_uid != 0 or meta.st_mode & 0o022
+                or (path == install and not stat.S_ISDIR(meta.st_mode))
+                or (path != install and not stat.S_ISREG(meta.st_mode))):
+            raise SystemExit(2)
+    sys.path.insert(0, str(install))
 
 import acme_exchange as ex
 import acme_local_csr as local
@@ -319,3 +332,28 @@ def activate(root, spec, pin, generation, base_ip, wildcard_ip):
     status(node)
     return tls.activate(root, spec, pin, generation,
                         reload_verify=callback(node, identity, base_ip, wildcard_ip))
+
+def main():
+    # Fixed local invocation, never exposed in the staging SSH protocol.
+    import argparse
+    import json
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--spec", required=True, type=Path)
+    parser.add_argument("--identity-sha", required=True)
+    parser.add_argument("--generation", required=True)
+    parser.add_argument("--base-ipv4", required=True)
+    parser.add_argument("--wildcard-ipv4", required=True)
+    args = parser.parse_args()
+    try:
+        result = activate(local.ROOT, local.read_json(args.spec, 16384),
+                          args.identity_sha, args.generation,
+                          args.base_ipv4, args.wildcard_ipv4)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in ("TLS_SWITCH_VERIFIED", "UNCHANGED_VERIFIED") else 2
+    except Exception:
+        print("nodekit_wildcard_canary_blocked=true", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
