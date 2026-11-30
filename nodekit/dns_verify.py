@@ -48,7 +48,9 @@ def parse_dig(text):
             fields = line.split(None, 4)
             if len(fields) != 5 or fields[2] != "IN" or not fields[1].isdigit():
                 raise DNSWait("Unexpected DNS record")
-            sections[current].append((fields[0].lower(), fields[3], fields[4].strip().lower()))
+            value = fields[4].strip()
+            sections[current].append((fields[0].lower(), fields[3],
+                                      value if fields[3] == "TXT" else value.lower()))
         else:
             raise DNSWait("Unexpected DNS output")
     return Reply(statuses[0], frozenset(flags[0].split()),
@@ -58,9 +60,10 @@ def parse_dig(text):
 def dig(server, name, kind, recurse):
     dns_plan.ipv4(server)
     if not (FQDN.fullmatch(name) or
-            name.startswith("*.") and FQDN.fullmatch(name[2:])):
+            name.startswith("*.") and FQDN.fullmatch(name[2:]) or
+            kind == "TXT" and re.fullmatch(r"_acme-challenge\.[a-z]{2}\.mnebyvpn\.site\.", name)):
         raise DNSWait("Invalid query name")
-    if kind not in ("NS", "A", "AAAA"):
+    if kind not in ("NS", "A", "AAAA", "TXT"):
         raise DNSWait("Invalid query type")
     try:
         result = subprocess.run(
@@ -95,27 +98,12 @@ def ns_values(rows, name):
     return result
 
 
-def verify(country, fleet_root, intent_root, expected_ns, *, query=dig,
-           probe_label=None, budget=180):
-    intent = dns_plan.load_intent(country, fleet_root, intent_root)
+def discover_authority(expected_ns, ask):
     if (not isinstance(expected_ns, (list, tuple)) or not 1 <= len(expected_ns) <= 12
             or any(not isinstance(n, str) or not FQDN.fullmatch(n) for n in expected_ns)
             or len(set(expected_ns)) != len(expected_ns)):
         raise ValueError("Reviewed absolute nameserver list required")
     expected = frozenset(expected_ns)
-    label = probe_label if probe_label is not None else secrets.token_hex(6)
-    if not isinstance(label, str) or not re.fullmatch(r"[a-z0-9]{12}", label):
-        raise ValueError("Invalid synthetic wildcard label")
-    deadline = time.monotonic() + budget
-    checks = 0
-
-    def ask(server, name, kind, recurse=False):
-        nonlocal checks
-        if time.monotonic() >= deadline:
-            raise DNSWait("DNS verification deadline")
-        checks += 1
-        return query(server, name, kind, recurse)
-
     def referral(server, name):
         reply = ask(server, name, "NS")
         usable(reply)
@@ -147,21 +135,42 @@ def verify(country, fleet_root, intent_root, expected_ns, *, query=dig,
             raise DNSWait("Unexpected authoritative endpoint count")
         return sorted(ips)
 
+    zone = dns_plan.ZONE + "."
+    parent = unanimous_sets([referral(root, "site.") for root in ROOTS])
+    actual = unanimous_sets([referral(ip, zone) for ip in endpoints(parent)])
+    if actual != expected:
+        raise DNSWait("Delegation differs from reviewed nameservers")
+    authoritative = endpoints(actual)
+    for ip in authoritative:
+        reply = ask(ip, zone, "NS")
+        usable(reply, aa=True)
+        if ns_values(reply.answer, zone) != actual:
+            raise DNSWait("Child and parent nameserver sets differ")
+    return authoritative
+
+
+def verify(country, fleet_root, intent_root, expected_ns, *, query=dig,
+           probe_label=None, budget=180):
+    intent = dns_plan.load_intent(country, fleet_root, intent_root)
+    label = probe_label if probe_label is not None else secrets.token_hex(6)
+    if not isinstance(label, str) or not re.fullmatch(r"[a-z0-9]{12}", label):
+        raise ValueError("Invalid synthetic wildcard label")
+    deadline = time.monotonic() + budget
+    checks = 0
+
+    def ask(server, name, kind, recurse=False):
+        nonlocal checks
+        if time.monotonic() >= deadline:
+            raise DNSWait("DNS verification deadline")
+        checks += 1
+        return query(server, name, kind, recurse)
+
     host = intent["host"] + "."
     zone = dns_plan.ZONE + "."
     desired = {host: intent["country_ipv4"], "*." + host: intent["personal_dot_ipv4"],
                label + "." + host: intent["personal_dot_ipv4"]}
     try:
-        parent = unanimous_sets([referral(root, "site.") for root in ROOTS])
-        actual = unanimous_sets([referral(ip, zone) for ip in endpoints(parent)])
-        if actual != expected:
-            raise DNSWait("Delegation differs from reviewed nameservers")
-        authoritative = endpoints(actual)
-        for ip in authoritative:
-            reply = ask(ip, zone, "NS")
-            usable(reply, aa=True)
-            if ns_values(reply.answer, zone) != actual:
-                raise DNSWait("Child and parent nameserver sets differ")
+        authoritative = discover_authority(expected_ns, ask)
         for ip, recursive in [(ip, False) for ip in authoritative] + [
                 (ip, True) for ip in RESOLVERS]:
             for name, address in desired.items():
