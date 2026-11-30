@@ -33,7 +33,7 @@ def parse_dig(text):
     if len(text) > 65536:
         raise DNSWait("Oversized DNS response")
     statuses = re.findall(r"^;; ->>HEADER<<- .*?\bstatus: ([A-Z]+),", text, re.M)
-    flags = re.findall(r"^;; flags: ([a-z ]*);", text, re.M)
+    flags = re.findall(r"^;; flags: ([a-z ]*); QUERY: (\d+), ANSWER: (\d+), AUTHORITY: (\d+), ADDITIONAL: (\d+)", text, re.M)
     if len(statuses) != 1 or len(flags) != 1:
         raise DNSWait("Missing or ambiguous DNS header")
     sections = {"ANSWER": [], "AUTHORITY": []}
@@ -53,7 +53,10 @@ def parse_dig(text):
                                       value if fields[3] == "TXT" else value.lower()))
         else:
             raise DNSWait("Unexpected DNS output")
-    return Reply(statuses[0], frozenset(flags[0].split()),
+    bits, questions, answers, authority, _ = flags[0]
+    if int(questions) != 1 or int(answers) != len(sections["ANSWER"]) or int(authority) != len(sections["AUTHORITY"]):
+        raise DNSWait("DNS section counts do not match response header")
+    return Reply(statuses[0], frozenset(bits.split()),
                  tuple(sections["ANSWER"]), tuple(sections["AUTHORITY"]))
 
 
@@ -166,7 +169,6 @@ def verify(country, fleet_root, intent_root, expected_ns, *, query=dig,
         return query(server, name, kind, recurse)
 
     host = intent["host"] + "."
-    zone = dns_plan.ZONE + "."
     desired = {host: intent["country_ipv4"], "*." + host: intent["personal_dot_ipv4"],
                label + "." + host: intent["personal_dot_ipv4"]}
     try:
