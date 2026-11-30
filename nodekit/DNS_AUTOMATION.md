@@ -442,3 +442,36 @@ authenticated production CA issuance/delivery, service-specific
 CoreDNS reload and actual served fingerprint/DNS response proof with
 rollback, active-node renewal authorization, and the final full
 three-service bootstrap. Do not select or publish the staging certificate.
+
+## Stage 13: isolated CoreDNS TLS selection and real protocol proof
+
+The new acme_coredns_canary module connects the existing TLS transaction
+to a fixed, separate systemd instance. It is not the existing customer
+CoreDNS service. The template is intentionally inactive and must be
+reviewed and installed separately; it binds only 127.0.0.1:18853 with no
+personal routes. The runtime installer includes the new module. The
+root-only invocation requires an identical unpublished node spec,
+independently approved identity, prepared trusted TLS generation, and
+root-private wildcard-canary-approval.json with exact schema_version=1,
+node_id, hostname, spec_sha256, node_identity_sha256, canary_allowed=true,
+base_ipv4, wildcard_ipv4, public_listener_allowed=false.
+
+The callback verifies the staged CoreDNS binary digest, exact installed
+unit, no systemd drop-ins and no pending daemon reload. It writes the
+isolated Corefile atomically, pinning both files to the same immutable
+generation. Only this dedicated instance may be started/restarted/stopped.
+A foreign listener is never killed. It verifies a fresh trusted TLS
+session, exact served leaf DER SHA-256, hostname, and a strictly parsed
+DNS A answer for both the base domain and random 12-character wildcard
+hostname, comparing exact approved IPv4 addresses. Failure returns to
+the existing journaled rollback flow; the same callback verifies the
+old generation, or stops the dedicated instance on initial failure.
+Public listeners, existing Certbot hooks and nginx stay unchanged.
+
+Offline tests include an actual local TLS socket with a disposable trust
+anchor and DNS wire frames, plus mocked service control. Neither a real
+CoreDNS instance nor systemd on a VPS is exercised in these tests.
+Production CA issuance/delivery, authorization of active customer
+services, actual live staging and clean-VPS end-to-end testing remain
+necessary. Do not deploy the canary as a public resolver or treat it as
+proof that the existing customer service has switched certificates.
