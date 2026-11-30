@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -139,6 +140,78 @@ class ChallengeTests(unittest.TestCase):
         with self.assertRaises(m.ProviderError):
             self.change()
         self.assertEqual(self.api.writes, [])
+
+    def proof(self, *, responses=None, order="order-1", tokens=TOKENS):
+        self.queries = []
+        def query(server, name, kind, recurse):
+            self.queries.append((server, name, kind, recurse))
+            if responses is not None:
+                reply = responses(server, name, kind, recurse)
+                if reply is not None:
+                    return reply
+            flags = frozenset(("qr", "ra") if recurse else ("qr", "aa"))
+            return m.v.Reply("NOERROR", flags,
+                             tuple((name, "TXT", '"' + token + '"') for token in TOKENS))
+        with patch.object(m.v, "discover_authority", return_value=["4.2.2.1", "4.2.2.2"]):
+            return m.verify_propagation(self.api, "nl", self.fleet, self.intent,
+                                        order, tokens, ["ns1.example.net."],
+                                        root=self.writer, query=query)
+
+    def test_txt_proof_requires_ownership_and_all_endpoints(self):
+        self.assertEqual(self.proof()["status"], "NO_OWNERSHIP")
+        self.change()
+        result = self.proof()
+        self.assertEqual(result["status"], "TXT_VERIFIED")
+        self.assertTrue(result["acme_txt_verified"])
+        self.assertFalse(result["published"])
+        self.assertFalse(result["write_attempted"])
+        self.assertEqual(len(self.queries), 4)
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_txt_proof_rejects_substring_case_and_split_records(self):
+        self.change()
+        variants = ['"' + TOKENS[1].lower() + '"',
+                    '"prefix' + TOKENS[1] + '"',
+                    '"' + TOKENS[1][:20] + '" "' + TOKENS[1][20:] + '"']
+        for value in variants:
+            def reply(server, name, kind, recurse):
+                if server == "4.2.2.2":
+                    return m.v.Reply("NOERROR", frozenset(("qr", "aa")),
+                                     ((name, "TXT", '"' + TOKENS[0] + '"'),
+                                      (name, "TXT", value)))
+            with self.subTest(value=value):
+                self.assertEqual(self.proof(responses=reply)["status"], "WAIT_DNS")
+
+    def test_txt_proof_waits_for_recursive_cache_and_rejects_alias(self):
+        self.change()
+        for record in ((), ((NAME, "CNAME", "other.example."),)):
+            def reply(server, name, kind, recurse):
+                if server == m.v.RESOLVERS[1]:
+                    return m.v.Reply("NOERROR", frozenset(("qr", "ra")), record)
+            self.assertEqual(self.proof(responses=reply)["status"], "WAIT_DNS")
+
+    def test_txt_proof_requires_authoritative_flag(self):
+        self.change()
+        def reply(server, name, kind, recurse):
+            if not recurse:
+                return m.v.Reply("NOERROR", frozenset(("qr",)),
+                                 tuple((name, "TXT", '"' + t + '"') for t in TOKENS))
+        self.assertEqual(self.proof(responses=reply)["status"], "WAIT_DNS")
+
+    def test_txt_proof_blocks_changed_order_provider_and_pending(self):
+        self.change()
+        self.assertEqual(self.proof(order="other")["status"], "BLOCKED")
+        self.api.record["data"].append('"external"')
+        self.assertEqual(self.proof()["status"], "BLOCKED")
+        with w.locked(self.writer) as directory:
+            w.arm(directory)
+        self.assertEqual(self.proof()["status"], "WAIT_PROVIDER")
+
+    def test_dig_parser_preserves_txt_case(self):
+        raw = (';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 42\n'
+               ';; flags: qr aa; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n'
+               ';; ANSWER SECTION:\n' + NAME + ' 300 IN TXT "AbC_DeF"\n')
+        self.assertEqual(m.v.parse_dig(raw).answer, ((NAME, "TXT", '"AbC_DeF"'),))
 
     def test_invalid_digest_or_order_rejected(self):
         for order, tokens in (("../bad", TOKENS), ("ok", ["bad"]), ("ok", [TOKENS[0]] * 2)):

@@ -9,8 +9,10 @@ import json
 import os
 import re
 import urllib.parse
+import time
 
 import dns_plan
+import dns_verify as v
 import dns_writer as w
 from dns_yandex import ProviderError, IDENT
 
@@ -232,3 +234,82 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
             return report("WAIT_PROVIDER", True)
         w.clear(directory)
         return finish(True)
+
+
+def verify_propagation(api, country, fleet_root, intent_root, order_id, tokens,
+                       expected_ns, *, root=w.ROOT, query=v.dig, budget=180):
+    """Read-only gate for one owned order; no CA request or publication.
+
+    Use immediately before validation. The future ACME orchestrator must
+    serialize the same order's lifecycle so cleanup cannot race CA validation.
+    """
+    intent = dns_plan.load_intent(country, fleet_root, intent_root)
+    if (not isinstance(order_id, str) or not ORDER.fullmatch(order_id)
+            or not isinstance(tokens, (list, tuple)) or not 1 <= len(tokens) <= 2
+            or any(not isinstance(t, str) or not TOKEN.fullmatch(t) for t in tokens)
+            or len(set(tokens)) != len(tokens)
+            or type(budget) is not int or not 1 <= budget <= 180):
+        raise ValueError("Invalid ACME order, challenge digests or budget")
+    name = "_acme-challenge." + intent["host"] + "."
+    tokens = sorted(tokens)
+    expected = frozenset('"' + token + '"' for token in tokens)
+    identity = {"schema_version": 1, "provider": "yandex", "zone_id": api._zone_id,
+                "node_id": intent["node_id"], "name": name,
+                "order_id": order_id, "tokens": tokens}
+    checks = 0
+
+    def result(status, verified=False):
+        return dict(report(status), checks=checks,
+                    authoritative_verified=verified, acme_txt_verified=verified)
+
+    with w.locked(root) as directory:
+        if directory is None:
+            return result("WAIT_LOCK")
+        if w.fenced(directory):
+            return result("WAIT_PROVIDER")
+        if w.read_operation(directory) is not None:
+            raise w.WriterError("Operation journal without pending marker")
+        receipt = read_receipt(directory, country + ".acme-txt.json")
+        if receipt is None:
+            return result("NO_OWNERSHIP")
+        if set(receipt) != set(identity) | {"base", "owned"} or any(
+                receipt.get(key) != value for key, value in identity.items()):
+            return result("BLOCKED")
+        base = receipt["base"]
+        if base is not None:
+            base = rrset(base, name)
+        owned = rrset(receipt["owned"], name)
+        if not equal(owned, augmented(base, name, tokens)):
+            raise w.WriterError("Invalid ownership receipt")
+        deadline = time.monotonic() + budget
+
+        def ask(server, qname, kind, recurse=False):
+            nonlocal checks
+            if time.monotonic() >= deadline:
+                raise v.DNSWait("ACME verification deadline")
+            checks += 1
+            return query(server, qname, kind, recurse)
+
+        try:
+            if not equal(read_txt(api, name), owned):
+                return result("BLOCKED")
+            authoritative = v.discover_authority(expected_ns, ask)
+            for server, recurse in [(ip, False) for ip in authoritative] + [
+                    (ip, True) for ip in v.RESOLVERS]:
+                reply = ask(server, name, "TXT", recurse)
+                v.usable(reply, aa=not recurse, recursive=recurse)
+                observed = v.values(reply.answer, name, "TXT")
+                # Exact case-sensitive single-string TXT RDATA. Do not use
+                # substring matching or merge multiple independent records.
+                # Additional unrelated baseline values are permitted.
+                if not expected.issubset(observed):
+                    return result("WAIT_DNS")
+            if time.monotonic() >= deadline:
+                return result("WAIT_DNS")
+            if not equal(read_txt(api, name), owned):
+                return result("BLOCKED")
+            return result("TXT_VERIFIED", True)
+        except ProviderError:
+            return result("WAIT_PROVIDER")
+        except v.DNSWait:
+            return result("WAIT_DNS")
