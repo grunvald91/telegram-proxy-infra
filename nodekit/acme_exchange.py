@@ -22,7 +22,7 @@ import tempfile
 
 if __name__ == "__main__":
     # Isolated Python deliberately ignores script-directory imports.
-    install = Path("/opt/mnebyvpn-nodekit")
+    install = Path("/opt/mnebyvpn-nodekit/acme-runtime")
     if (Path(__file__) != install / "acme_exchange.py" or install.resolve() != install
             or os.geteuid() != 0 or install.stat().st_uid != 0
             or install.stat().st_mode & 0o022):
@@ -43,7 +43,7 @@ import nodekit
 import provision_node
 import tls_stage
 
-REMOTE = "/usr/bin/python3 -I /opt/mnebyvpn-nodekit/acme_exchange.py --remote"
+REMOTE = "/usr/bin/python3 -IB /opt/mnebyvpn-nodekit/acme-runtime/acme_exchange.py --remote"
 # Python -I excludes the script directory; the remote launcher adds only
 # its fixed, root-controlled installation directory before importing code.
 MAX_MESSAGE = 100000
