@@ -35,7 +35,20 @@ class GooglePersonalRefreshTests(unittest.TestCase):
             fi.start()
         self.assertEqual([c.args for c in command.call_args_list], [
             ('systemctl', 'stop', *fi.SOCKETS),
-            ('systemctl', 'restart', fi.SNI, fi.DNS),
+            ('systemctl', 'restart', fi.DNS),
+            ('systemctl', 'restart', fi.SNI),
+            ('systemctl', 'start', *fi.SOCKETS),
+        ])
+
+    def test_fi_can_restore_an_enabled_runtime_after_a_failed_restart(self):
+        with (patch.object(fi, 'command', return_value=b'enabled\n') as command,
+              patch.object(fi, 'active', return_value=True),
+              patch.object(fi, 'wire_query', return_value=(0, 1, [fi.FI])),
+              patch.object(fi, 'healthy', return_value=True)):
+            fi.restore_existing_runtime()
+        self.assertEqual([c.args for c in command.call_args_list[-3:]], [
+            ('systemctl', 'start', fi.DNS),
+            ('systemctl', 'start', fi.SNI),
             ('systemctl', 'start', *fi.SOCKETS),
         ])
 
