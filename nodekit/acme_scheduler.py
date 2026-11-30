@@ -153,6 +153,7 @@ def safe_report(country, status):
 
 
 def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROOT,
+        legacy_order_root=issuance.ROOT,
         api_factory=build_api, ca_factory=build_ca, controller_check=trust.check_controller,
         collect=exchange.collect, delegation=verify_delegation, verify=dns_verify.verify,
         tick=renewal.tick):
@@ -178,6 +179,9 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
         if state_dir.exists() or state_dir.is_symlink():
             local.private_dir(state_dir)
         initial = not (state_file.exists() or state_file.is_symlink())
+        legacy = Path(legacy_order_root) / country / issuance.STATE
+        if initial and (legacy.exists() or legacy.is_symlink()):
+            return safe_report(country, "BLOCKED_LEGACY_ORDER")
         api = api_factory(regional, config)
         ca = ca_factory(regional, config)
         if initial:
@@ -199,7 +203,8 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
         # Once the renewal journal exists, do not run the A writer: a
         # pending TXT operation must resume under its original ACME order.
         result = tick(api, ca, country, fleet_root, intent_root, key, config["nameservers"],
-                      root=renewal_root, writer_root=writer_root)
+                      root=renewal_root, writer_root=writer_root,
+                      legacy_order_root=legacy_order_root)
         if (not isinstance(result, dict) or result.get("environment") != "staging"
                 or any(result.get(flag) is not False for flag in (
                     "published", "production_certificate", "activation_enabled"))):
@@ -214,7 +219,7 @@ def main():
         # Never emit exception strings, CA responses, PEMs or credentials.
         print(json.dumps(run(sys.argv[1]), sort_keys=True))
         return 0
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, ImportError):
+    except Exception:
         print("nodekit_acme_scheduler_blocked=true", file=sys.stderr)
         return 2
 
