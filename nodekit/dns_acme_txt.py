@@ -211,6 +211,9 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
             return report("BLOCKED")
         # Strict comparison on the provider side also protects the entire
         # old RRset from being silently replaced if another writer raced us.
+        if len(json.dumps(dict(context, operation_id='x' * 128), sort_keys=True,
+                          separators=(',', ':')).encode()) > 8192:
+            return report('BLOCKED')
         w.arm(directory)
         try:
             operation = api._request(":updateRecordSets",
