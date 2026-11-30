@@ -232,3 +232,32 @@ production chain validation + atomic deploy gate. Never install a staging
 certificate on a public service. The production CA is not enabled here.
 Refs: https://letsencrypt.org/docs/staging-environment/ and
 https://acme-python.readthedocs.io/en/stable/api/client.html .
+
+## Stage 8: VPS-local private key and CSR
+
+acme_local_csr.py runs on the target VPS under root using the existing
+reviewed Nodekit spec and matching inactive testing manifest. It generates
+an ECDSA P-256 key and signed CSR for exactly <cc>.mnebyvpn.site and
+*.<cc>.mnebyvpn.site, using the distro OpenSSL binary. The candidate is
+committed as a new private directory with atomic no-replace semantics and
+fsync. Reentry verifies key correspondence, signature, subject, SAN and
+manifest digests and returns the same CSR. An incomplete or conflicting
+candidate is never overwritten. The CLI outputs only the public CSR and
+identity/fingerprints, not private key material. There is no dependency
+on working public DNS for local generation.
+
+Example on an already approved, unpublished node, with its root-owned
+private spec file (not executed automatically):
+```sh
+/usr/bin/python3 /opt/mnebyvpn-nodekit/acme_local_csr.py --spec /root/nodekit-spec.json
+```
+
+The future controller must authenticate the receipt using the existing
+pinned SSH/Nodekit identity and verify that the returned public CSR and
+fingerprint match its reviewed spec before run_step. No private key,
+provider token or CA account key is transferred to the opposite side.
+The existing HTTP-01 flow, live TLS paths and listeners remain unchanged.
+The tests generate real throwaway local OpenSSL keys/CSRs without network
+access. This is the initial candidate only: authenticated remote exchange,
+production certificate verification/atomic activation, rotation/renewal
+journal retirement and a real isolated end-to-end issuance remain pending.
