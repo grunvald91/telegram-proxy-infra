@@ -142,7 +142,7 @@ def validate_public_csr(csr, host):
     # P-256 SubjectPublicKeyInfo is fixed at 91 bytes and starts with
     # id-ecPublicKey + prime256v1, rejecting other algorithms and curves.
     if (len(public_csr) != 91 or not public_csr.startswith(bytes.fromhex(
-            "3059301306072a8648ce3d020106082a8648ce3d03010703420004")):
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004"))):
         raise LocalCSRError("Unexpected CSR algorithm")
     return sha(public_csr)
 
