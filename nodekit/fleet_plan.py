@@ -41,7 +41,16 @@ def inventory(root: Path, country: str) -> tuple[dict, dict]:
     source = root / (country + ".json")
     if source.is_symlink() or not source.is_file() or source.stat().st_size > 4096:
         raise FleetError("Reviewed fleet entry is unavailable or too large")
-    config = json.loads(source.read_text(encoding="utf-8"))
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise FleetError("Duplicate inventory JSON field")
+            result[key] = value
+        return result
+
+    config = json.loads(source.read_text(encoding="utf-8"),
+                        object_pairs_hook=unique_fields)
     fields = {
         "schema_version", "country_code", "node_id", "advertise_host",
         "ssh_ipv4", "role", "services", "listeners", "status",
@@ -50,7 +59,7 @@ def inventory(root: Path, country: str) -> tuple[dict, dict]:
     }
     if not isinstance(config, dict) or set(config) != fields:
         raise FleetError("Fleet entry has unknown or missing fields")
-    if config["schema_version"] != 1 or config["country_code"] != country.upper():
+    if type(config["schema_version"]) is not int or config["schema_version"] != 1 or config["country_code"] != country.upper():
         raise FleetError("Invalid country or inventory version")
     name = config["node_id"]
     if not isinstance(name, str) or not NODE.fullmatch(name) or name.endswith("-"):
@@ -65,7 +74,7 @@ def inventory(root: Path, country: str) -> tuple[dict, dict]:
         parsed = ipaddress.IPv4Address(addr)
     except ipaddress.AddressValueError as exc:
         raise FleetError("Invalid public VPS IPv4") from exc
-    if str(parsed) != addr or not parsed.is_global or addr in PROTECTED:
+    if str(parsed) != addr or not parsed.is_global or parsed.is_multicast or addr in PROTECTED:
         raise FleetError("Private, protected or noncanonical target forbidden")
     if config["status"] not in ("testing", "approved"):
         raise FleetError("No automatic bootstrap for active, revoked or planned nodes")
@@ -74,7 +83,8 @@ def inventory(root: Path, country: str) -> tuple[dict, dict]:
     if config["subscriber_publication_allowed"] is not False:
         raise FleetError("Bootstrap must never publish subscriber credentials")
     if (config["role"] != "combined" or config["services"] != SERVICES or
-            config["listeners"] != LISTENERS):
+            config["listeners"] != LISTENERS or
+            any(type(value) is not int for value in config["listeners"].values())):
         raise FleetError("Unexpected ports or roles: separate release required")
     identity = config["expected_identity_public_sha256"]
     if identity is not None and (not isinstance(identity, str) or

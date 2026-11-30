@@ -54,6 +54,10 @@ class TestFleetInventory(unittest.TestCase):
             {"ssh_ipv4": "89.125.90.101"},
             {"ssh_ipv4": "188.120.254.223"},
             {"ssh_ipv4": "127.0.0.1"},
+            {"ssh_ipv4": "224.0.0.1"},
+            {"schema_version": True},
+            {"schema_version": 1.0},
+            {"listeners": dict(m.LISTENERS, dot_tcp=853.0)},
             {"ssh_ipv4": "192.168.1.1"},
             {"ssh_ipv4": "217.11.167.91;rm -rf /"},
             {"ssh_ipv4": "217.11.167.091"},
@@ -69,6 +73,14 @@ class TestFleetInventory(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change), self.assertRaises(m.FleetError):
                 self.check(dict(self.fi, **change))
+
+    def test_duplicate_inventory_key_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw = json.dumps(self.fi)
+            (root / "fi.json").write_text(raw[:-1] + ', "ssh_ipv4":"217.11.167.91"}')
+            with self.assertRaises(m.FleetError):
+                m.inventory(root, "fi")
 
     def test_no_remote_plan_lookup_from_untrusted_path(self):
         for country in ("../fi", "Fi", "fi;cmd", "", "fii", "de/../../x"):

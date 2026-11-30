@@ -172,3 +172,26 @@ delegation fixture continues to cover shared discovery. DNSSEC and
 IPv6-only nameserver endpoints remain outside the current verification
 scope. Next: connect ACME order lifecycle, staging issuance and renewal
 without placing the DNS API token on the VPS.
+
+## Cross-stage review: fail-closed corrections before certificate integration
+
+- A saved baseline/intent receipt alone is not proof of an owned TXT write.
+  A separate private confirmation is durably saved only after successful
+  identified provider operation and matching readback, before clearing the
+  pending fence. Proof and cleanup require that confirmation. External
+  removal of a confirmed challenge does not permit automatic recreation.
+  A crash leaving incomplete ownership files remains blocked or requires
+  reviewed recovery; do not treat a matching snapshot as ownership.
+- Require valid operation IDs for A and TXT mutations, even for an
+  immediately successful response. Disable implicit environment HTTP
+  proxies for the default token-bearing provider client.
+- Verify dig header section counts against parsed records; reject
+  incomplete answers instead of treating absent parsed records as NODATA.
+- Reject duplicate inventory JSON fields, boolean/float schema versions,
+  noninteger listeners and multicast SSH addresses.
+- Official Yandex API docs confirm strict old TTL/value/description checks
+  and operation-status semantics. TXT provider representation and behavior
+  still require a real isolated validation. No DNS provider was selected
+  for production, no credentials or deployment changes were made. Live
+  ACME orchestration, renewal, actual issuance, independent external tests
+  and the final main integration are not complete.

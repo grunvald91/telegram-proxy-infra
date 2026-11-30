@@ -40,7 +40,9 @@ class YandexDNS:
             raise ProviderError("Invalid IAM token")
         self._zone_id = zone_id
         self._token = token
-        self._opener = opener or urllib.request.build_opener(NoRedirect())
+        # Do not route bearer credentials via implicit environment proxies.
+        self._opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect())
 
     def _request(self, suffix="", payload=None):
         return self._request_url(BASE + self._zone_id + suffix, payload)
@@ -149,8 +151,9 @@ class YandexDNS:
             operation = self._request(":updateRecordSets",
                                       {"additions": additions, "deletions": []})
             operation_id = operation.get("id")
-            if isinstance(operation_id, str) and IDENT.fullmatch(operation_id):
-                remember_operation(self._operation_context(country, latest, operation_id))
+            if not isinstance(operation_id, str) or not IDENT.fullmatch(operation_id):
+                return _report("WAIT_PROVIDER", latest, True)
+            remember_operation(self._operation_context(country, latest, operation_id))
             # HTTP success does not prove the asynchronous operation succeeded.
             if (operation.get("done") is not True or "error" in operation
                     or not isinstance(operation.get("response"), dict)):

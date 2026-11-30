@@ -140,6 +140,7 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
     tokens = sorted(tokens)
     name = "_acme-challenge." + intent["host"] + "."
     filename = country + ".acme-txt.json"
+    confirmed_file = country + ".acme-txt-confirmed.json"
     identity = {"schema_version": 1, "provider": "yandex", "zone_id": api._zone_id,
                 "node_id": intent["node_id"], "name": name,
                 "order_id": order_id, "tokens": tokens}
@@ -152,6 +153,9 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
         if not pending and journal is not None:
             raise w.WriterError("Operation journal without pending marker")
         receipt = read_receipt(directory, filename)
+        confirmed = read_receipt(directory, confirmed_file)
+        if confirmed is not None and (receipt is None or confirmed != identity):
+            return report("BLOCKED")
         if receipt is None:
             if pending:
                 return report("WAIT_PROVIDER")
@@ -175,12 +179,24 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
             if not equal(owned, augmented(base, name, tokens)):
                 raise w.WriterError("Invalid ownership receipt")
 
+        if action == "cleanup" and confirmed is None:
+            # An unresolved present operation may still establish ownership.
+            # Never initiate cleanup; preserve the retryable pending status.
+            return report("WAIT_PROVIDER" if pending else "NO_OWNERSHIP")
         before, after = (base, owned) if action == "present" else (owned, base)
         context = dict(identity, kind="acme-txt", action=action,
                        before=canonical(before), after=canonical(after))
 
+        def confirm_present():
+            if action == "present" and confirmed is None:
+                save_receipt(directory, confirmed_file, identity)
+
         def finish(attempted=False):
             if action == "cleanup":
+                # Removing the confirmation first is fail-closed after a crash:
+                # the remaining receipt cannot authorize deletion.
+                os.unlink(confirmed_file, dir_fd=directory)
+                os.fsync(directory)
                 os.unlink(filename, dir_fd=directory)
                 os.fsync(directory)
             return report("API_MATCHED", attempted)
@@ -203,12 +219,20 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
                     return report("WAIT_PROVIDER")
             except ProviderError:
                 return report("WAIT_PROVIDER")
+            confirm_present()
             w.clear(directory)
             return finish()
 
         current = read_txt(api, name)
         if equal(current, after):
+            if action == "present" and confirmed is None:
+                # A baseline receipt alone is not proof that we created TXT.
+                return report("BLOCKED")
             return finish()
+        if action == "present" and confirmed is not None:
+            # Previously confirmed records disappearing is an external
+            # change, not authorization for a second write on this order.
+            return report("BLOCKED")
         if not equal(current, before):
             return report("BLOCKED")
         # Strict comparison on the provider side also protects the entire
@@ -222,8 +246,9 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
                                      {"deletions": [] if current is None else [current],
                                       "additions": [] if after is None else [after]})
             op_id = operation.get("id")
-            if isinstance(op_id, str) and IDENT.fullmatch(op_id):
-                w.save_operation(directory, dict(context, operation_id=op_id))
+            if not isinstance(op_id, str) or not IDENT.fullmatch(op_id):
+                return report("WAIT_PROVIDER", True)
+            w.save_operation(directory, dict(context, operation_id=op_id))
             if operation.get("done") is not True:
                 return report("WAIT_PROVIDER", True)
             if "error" in operation:
@@ -232,6 +257,7 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
                 return report("WAIT_PROVIDER", True)
         except ProviderError:
             return report("WAIT_PROVIDER", True)
+        confirm_present()
         w.clear(directory)
         return finish(True)
 
@@ -270,8 +296,11 @@ def verify_propagation(api, country, fleet_root, intent_root, order_id, tokens,
         if w.read_operation(directory) is not None:
             raise w.WriterError("Operation journal without pending marker")
         receipt = read_receipt(directory, country + ".acme-txt.json")
-        if receipt is None:
+        confirmed = read_receipt(directory, country + ".acme-txt-confirmed.json")
+        if receipt is None or confirmed is None:
             return result("NO_OWNERSHIP")
+        if confirmed != identity:
+            return result("BLOCKED")
         if set(receipt) != set(identity) | {"base", "owned"} or any(
                 receipt.get(key) != value for key, value in identity.items()):
             return result("BLOCKED")
