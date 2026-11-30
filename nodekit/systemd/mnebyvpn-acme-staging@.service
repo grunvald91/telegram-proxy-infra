@@ -1,0 +1,19 @@
+[Unit]
+Description=MNEBYVPN Nodekit staging ACME tick (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /opt/mnebyvpn-nodekit/acme-runtime/acme_scheduler.py %i
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/mnebyvpn-controller/acme-scheduler /root/mnebyvpn-controller/acme-renewal /root/mnebyvpn-controller/dns-writer
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
