@@ -121,6 +121,15 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(again["generation"], first["generation"])
         self.assertEqual(len(self.issue_calls), 1)
 
+    def test_unknown_issuance_status_blocks_renewal(self):
+        self.failure = "UNEXPECTED_STATUS"
+        result = self.tick()
+        self.assertEqual(result["status"], "BLOCKED_ISSUANCE_RESULT")
+        self.now += m.RETRY
+        self.failure = None
+        self.assertEqual(self.tick()["status"], "REVIEW_REQUIRED")
+        self.assertEqual(len(self.issue_calls), 1)
+
     def test_dns_fence_prevents_new_order(self):
         with writer.locked(self.dns) as directory:
             writer.arm(directory)

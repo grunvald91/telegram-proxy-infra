@@ -7,7 +7,6 @@ or migrate an existing order automatically.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import secrets
 import time
@@ -164,13 +163,24 @@ def tick(api, ca, country, fleet_root, intent_root, private_key, expected_ns,
 
             outcome = issue(api, ca, country, fleet_root, intent_root, csr, expected_ns,
                             order_root=order_root, writer_root=writer_root)
-            status = outcome["status"]
+            if (not isinstance(outcome, dict) or outcome.get("environment") != "staging"
+                    or any(outcome.get(flag) is not False for flag in (
+                        "production_certificate", "published", "activation_enabled"))):
+                state["blocked"] = True
+                issuance.save_state(directory, state)
+                return report("BLOCKED_ISSUANCE_RESULT", state)
+            status = outcome.get("status")
             if status in ("CA_FAILED", "WAIT_ORDER_ID", "BLOCKED", "PROVIDER_FAILED"):
                 state["blocked"] = True
                 issuance.save_state(directory, state)
                 return report(status, state)
-            if status != "STAGING_CERTIFICATE_READY":
+            if status in ("WAIT_CA", "WAIT_CLEANUP", "WAIT_DNS", "WAIT_LOCK",
+                          "WAIT_ORDER_LOCK", "WAIT_PROVIDER"):
                 return report(status, state)
+            if status != "STAGING_CERTIFICATE_READY":
+                state["blocked"] = True
+                issuance.save_state(directory, state)
+                return report("BLOCKED_ISSUANCE_RESULT", state)
             pem = outcome["certificate_pem"]
             start, end = exchange.certificate_times(pem)
             last = state["last"]

@@ -329,3 +329,58 @@ actual CA request, real SSH, DNS mutation or public listener activation
 is performed. Production CA trust, atomic activation/rollback of the
 certificate and private key, service reload, external checks, active
 node authorization and live end-to-end testing are still required.
+
+## Stage 11: trusted TLS bundle preparation and transactional selection
+
+acme_tls_install.prepare accepts only an identical unpublished Nodekit
+specification and independently pinned node identity. It reuses the local
+CSR and key checks, requires the exact two regional DNS SANs, a matching
+key, sufficient remaining validity and a complete CA chain. OpenSSL
+verifies the chain for sslserver purpose and the base and one-label
+personal DNS hostname against the system CA bundle, without accepting
+a CA trust anchor from the input. The system trust store must not contain
+staging roots. The caller must be a future authenticated production CA
+delivery path; the current staging exchange never invokes this module.
+
+The complete verified certificate/key pair is stored privately under
+wildcard-tls/generations/<certificate SHA-256> and never overwritten.
+activate rechecks the approved local CSR, validity and trust chain,
+refuses non-extending replacements, serializes selection under a lock,
+and writes a durable switch journal before atomically replacing the
+current symlink. The integration callback receives a fixed immutable
+generation directory, not two separately resolved mutable paths. Only
+an explicit true service reload and health acknowledgement commits the
+switch. Failure or an interrupted transaction restores the previous
+selection and requests rollback health verification. A failed rollback
+retains the journal and blocks further activation until reconciled.
+
+No existing node/tls files, Certbot hooks, CoreDNS configs or services
+are changed by this PR. No systemd callback is installed. Actual service
+integration must pin both certificate and key to the same generation,
+validate the exact authorized service config, reload only authorized
+listeners, verify the served leaf fingerprint and application-level
+health, and prove rollback (including no active service on an initial
+failed selection). Existing legacy certificate management remains
+separate. Production CA issuance and authenticated delivery, active-node
+authorization, scheduler and external end-to-end testing are still
+needed. The test CA exists only in disposable offline fixtures; the
+production code defaults to the system trust bundle.
+
+### Review hardening
+
+The order journal now rejects duplicate JSON fields and pins the exact
+certificate SHA-256 before cleanup/delivery. Repeated downloads for the
+same order must have identical bytes; an inconsistent valid order or
+malformed CA response cannot authorize delivery. The journal shape has
+changed: earlier experimental journals without the certificate digest
+field require reviewed reconciliation, never automatic deletion/reissue.
+The renewal coordinator stops on unknown or non-staging results rather
+than cycling indefinitely on an unrecognized status.
+
+TLS bundle preparation fsyncs the candidate directory before atomic
+promotion and the generation parent on reentry. It checks the key again
+before copying. The switch validates the pointer after the service
+callback and re-inspects the selected bundle before clearing the
+journal; drift triggers rollback. These are offline checks only; the
+production CA delivery, actual service reload/probe callback, and
+scheduler remain unimplemented.

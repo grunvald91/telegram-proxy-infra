@@ -42,7 +42,14 @@ def read_state(directory):
         raw = source.read(MAX_STATE + 1)
         if len(raw) != meta.st_size:
             raise writer.WriterError("Changed ACME order journal")
-        state = json.loads(raw)
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise writer.WriterError("Duplicate ACME journal field")
+                obj[key] = value
+            return obj
+        state = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(state, dict):
         raise writer.WriterError("Invalid ACME order journal")
     return state
@@ -78,8 +85,9 @@ def validate_view(view, host, ref=None):
     if (not isinstance(view, dict) or set(view) != {"ref", "status", "identifiers", "challenges"}
             or not isinstance(view["ref"], str) or not 1 <= len(view["ref"]) <= 2048
             or (ref is not None and ref != view["ref"])
-            or view["status"] not in STATUSES
+            or not isinstance(view["status"], str) or view["status"] not in STATUSES
             or not isinstance(view["identifiers"], list)
+            or any(not isinstance(name, str) for name in view["identifiers"])
             or sorted(view["identifiers"]) != sorted([host, "*." + host])
             or not isinstance(view["challenges"], list) or len(view["challenges"]) != 2):
         raise CAError("Unexpected ACME order")
@@ -130,7 +138,7 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
         state = read_state(directory)
         if state is None:
             state = dict(identity, ref=None, tokens=None, order_id=secrets.token_hex(16),
-                         phase="creating")
+                         phase="creating", certificate_sha256=None)
             save_state(directory, state)
             try:
                 view = validate_view(ca.create(csr_pem), host)
@@ -139,11 +147,19 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
             state.update(ref=view["ref"], phase="active")
             save_state(directory, state)
         else:
-            if (set(state) != set(identity) | {"ref", "tokens", "order_id", "phase"}
+            if (set(state) != set(identity) | {"ref", "tokens", "order_id", "phase", "certificate_sha256"}
                     or any(state.get(k) != val for k, val in identity.items())
                     or not isinstance(state["order_id"], str)
                     or not txt.ORDER.fullmatch(state["order_id"])
-                    or state["phase"] not in ("creating", "active", "completed", "failed")):
+                    or state["phase"] not in ("creating", "active", "completed", "failed")
+                    or (state["certificate_sha256"] is not None and
+                        (not isinstance(state["certificate_sha256"], str)
+                         or len(state["certificate_sha256"]) != 64
+                         or any(ch not in "0123456789abcdef" for ch in state["certificate_sha256"])))
+                    or (state["phase"] == "completed" and state["certificate_sha256"] is None)
+                    or (state["phase"] == "creating" and state["ref"] is not None)
+                    or (state["phase"] != "creating" and
+                        (not isinstance(state["ref"], str) or not 1 <= len(state["ref"]) <= 2048))):
                 return result("BLOCKED")
             if state["ref"] is None:
                 return result("WAIT_ORDER_ID")
@@ -163,13 +179,12 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                               state["order_id"], tokens, action, root=writer_root)["status"]
 
         def cleanup_terminal():
-            if tokens is None:
-                return True
-            status = dns_action("cleanup")
-            if status == "API_MATCHED":
-                return True
-            if status != "NO_OWNERSHIP":
-                return False
+            if tokens is not None:
+                status = dns_action("cleanup")
+                if status == "API_MATCHED":
+                    return True
+                if status != "NO_OWNERSHIP":
+                    return False
             # NO_OWNERSHIP alone is ambiguous: an unconfirmed receipt
             # may remain. Only absence of both files and fence is clean.
             with writer.locked(writer_root) as dns_dir:
@@ -196,15 +211,31 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                 save_state(directory, state)
                 return result("CA_FAILED")
             if view["status"] == "valid":
+                if any(ch["status"] != "valid" for ch in view["challenges"]):
+                    return result("WAIT_CA")
                 pem = ca.certificate(view["ref"])
-                check_certificate(csr_pem, pem, host)
+                if not isinstance(pem, bytes) or not 1 <= len(pem) <= 50000:
+                    return result("BLOCKED")
+                fingerprint = hashlib.sha256(pem).hexdigest()
+                if state["certificate_sha256"] not in (None, fingerprint):
+                    return result("BLOCKED")
+                try:
+                    check_certificate(csr_pem, pem, host)
+                except (ValueError, TypeError):
+                    # An invalid candidate must not be delivered or treated
+                    # as success. Terminal TXT ownership can be cleaned only
+                    # by reviewed recovery; retain the order for inspection.
+                    return result("BLOCKED")
+                if state["certificate_sha256"] is None:
+                    state["certificate_sha256"] = fingerprint
+                    save_state(directory, state)
                 if state["phase"] != "completed":
                     if not cleanup_terminal():
                         return result("WAIT_CLEANUP")
                     state["phase"] = "completed"
                     save_state(directory, state)
                 return result("STAGING_CERTIFICATE_READY", certificate_pem=pem,
-                              certificate_sha256=hashlib.sha256(pem).hexdigest())
+                              certificate_sha256=fingerprint)
             if view["status"] == "processing":
                 return result("WAIT_CA")
             if view["status"] == "ready":
