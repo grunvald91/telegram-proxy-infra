@@ -195,3 +195,40 @@ without placing the DNS API token on the VPS.
   for production, no credentials or deployment changes were made. Live
   ACME orchestration, renewal, actual issuance, independent external tests
   and the final main integration are not complete.
+
+## Stage 7: resumable wildcard ACME staging issuance
+
+acme_issuance.run_step binds the approved country/node, staging account,
+provider zone and exact CSR SHA-256 to a durable private per-country
+journal. It creates at most one known CA order per journal. The order
+creation fence is persisted before newOrder, so a lost response does not
+create a second order. An unknown order ID requires reviewed recovery.
+The caller supplies the same CSR on each invocation; only the CSR and
+public certificate cross the future controller/VPS boundary, not the
+VPS certificate private key. The lifecycle lock spans TXT proof and
+challenge submission, and is distinct from the DNS writer lock.
+
+For pending authorization the controller presents the digests together,
+requires independently verified propagation, and answers the exact
+challenge. It polls the same order, finalizes only after the CA reports
+all authorizations valid, and obtains the staging certificate before
+cleaning its TXT ownership. An invalid authorization is not enough to
+delete TXT until the order is terminal. A cleanup conflict never reports
+certificate readiness. Reentry with a changed CSR/account fails closed.
+The staging driver uses the python-acme ClientV2 library and an already
+registered staging account. Its CA resource URLs are constrained to the
+Let's Encrypt staging host. Candidate CSR and certificate checks use
+cryptography for signature, exact SANs, key correspondence and validity;
+the minimum remaining life is reused from tls_stage.py. Staging chain
+trust is deliberately not asserted. The legacy HTTP-01 flow is unchanged.
+
+This is library code and mocked integration tests, not an installed
+service. The controller still needs an approved provider, pre-created
+private order directories, registered staging account and trusted
+network client, verified pinned distro acme/cryptography dependencies,
+VPS-local CSR generation and authenticated CSR exchange, real staging
+E2E, scheduler/retry policies, renewal journal retirement, and a separate
+production chain validation + atomic deploy gate. Never install a staging
+certificate on a public service. The production CA is not enabled here.
+Refs: https://letsencrypt.org/docs/staging-environment/ and
+https://acme-python.readthedocs.io/en/stable/api/client.html .
