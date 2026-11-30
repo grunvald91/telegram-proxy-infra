@@ -165,7 +165,18 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
         def cleanup_terminal():
             if tokens is None:
                 return True
-            return dns_action("cleanup") in ("API_MATCHED", "NO_OWNERSHIP")
+            status = dns_action("cleanup")
+            if status == "API_MATCHED":
+                return True
+            if status != "NO_OWNERSHIP":
+                return False
+            # NO_OWNERSHIP alone is ambiguous: an unconfirmed receipt
+            # may remain. Only absence of both files and fence is clean.
+            with writer.locked(writer_root) as dns_dir:
+                return (dns_dir is not None and not writer.fenced(dns_dir)
+                        and writer.read_operation(dns_dir) is None
+                        and txt.read_receipt(dns_dir, country + ".acme-txt.json") is None
+                        and txt.read_receipt(dns_dir, country + ".acme-txt-confirmed.json") is None)
 
         if state["phase"] == "failed":
             return result("CA_FAILED")
