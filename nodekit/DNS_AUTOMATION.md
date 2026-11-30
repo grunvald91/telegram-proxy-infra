@@ -294,3 +294,38 @@ scheduler, and perform real pinned SSH and staging CA end-to-end testing.
 The offline tests use real OpenSSL CSR/Ed25519 signatures and locally
 generated certificate candidates, with the SSH transport replaced by a
 local fixture. Renewal and production trust/atomic activation remain open.
+
+## Stage 10: persistent staging issuance/renewal coordinator
+
+acme_renewal.tick is the single controller entry for new managed regional
+staging issuances. It uses the approved fleet identity and DNS intent,
+pinned SSH exchange and registered staging CA. One private regional
+lifecycle lock serializes the whole collect/issue/deliver step. The
+journal persists a generation ID and retry time before external calls;
+each generation has its own existing ACME order journal. The same CSR
+and local private key are reused, and the original certificate remains
+untouched in an immutable per-generation candidate directory on the VPS.
+Only after a signed, verified delivery receipt does the coordinator
+advance the previous certificate metadata and next renewal time.
+
+The due date is the certificate notAfter minus one third of the actual
+lifetime, capped at 30 days of advance notice. Retryable incomplete work
+is scheduled no earlier than 300 seconds after the preceding attempt.
+A lost delivery receipt repeats the same generation. An unknown newOrder
+ID, terminal provider/CA failure, changed CSR, or non-extending
+certificate requires explicit review rather than silently issuing a new
+order. A pending DNS mutation or outstanding TXT ownership blocks a new
+generation. Legacy direct-order journals must be reconciled before using
+this coordinator; do not run separate direct issuance callers concurrently.
+State, orders and staging candidates are deliberately retained for
+inspection; automated retention/rotation is not implemented.
+
+This is a callable coordinator, not an installed timer or production
+renewal mechanism. It must be invoked by a reviewed RU188 scheduler,
+with the private controller directories and SSH/CA/DNS credentials
+already configured. Its tests use real local OpenSSL/Ed25519 exchange,
+a fake CA issuance result and disposable controller directories. No
+actual CA request, real SSH, DNS mutation or public listener activation
+is performed. Production CA trust, atomic activation/rollback of the
+certificate and private key, service reload, external checks, active
+node authorization and live end-to-end testing are still required.
