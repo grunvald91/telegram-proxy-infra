@@ -98,6 +98,11 @@ class YandexDNS:
                     # Do not silently assume wildcard coverage across an
                     # existing descendant or delegated region. A future
                     # authoritative checker can handle explicit exceptions.
+                    if name == "_acme-challenge." + host and row.get("type") == "TXT":
+                        # The exact reserved ACME challenge name is managed
+                        # by the shared writer; it does not shadow personal
+                        # one-label customer hostnames.
+                        continue
                     if name.endswith("." + host):
                         raise ProviderError("Existing descendant requires review")
                     continue
