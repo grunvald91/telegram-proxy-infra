@@ -261,3 +261,36 @@ The tests generate real throwaway local OpenSSL keys/CSRs without network
 access. This is the initial candidate only: authenticated remote exchange,
 production certificate verification/atomic activation, rotation/renewal
 journal retirement and a real isolated end-to-end issuance remain pending.
+
+## Stage 9: authenticated public CSR and staging certificate exchange
+
+acme_exchange.collect and deliver use the reviewed fleet inventory, the
+existing RU188-only host-key registry, strict Ed25519 SSH host-key checking
+and a private key credential already approved for the VPS. No keyscan,
+password fallback, arbitrary shell command, destination path or forwarded
+agent is accepted. The controller must have a separately approved Nodekit
+identity public SPKI hash. The existing node identity signs a domain-separated
+digest of the exact request and receipt, including a fresh controller nonce.
+The controller checks the public SPKI hash and signature before accepting
+either receipt. This is separate from SSH host authentication. The SSH
+registry may have originated from TOFU; independent identity approval is
+therefore mandatory for this exchange.
+
+The VPS reuses the local CSR generator, matching its reviewed staged
+specification. The controller verifies the public CSR signature, exact SANs,
+P-256 public key and fingerprints. Certificate delivery accepts only a
+completed staging issuance result; the VPS checks the same CSR digest,
+SANs, certificate key and validity again, then atomically stores only
+public PEM and a receipt in acme-staging-certificate. The private key
+remains in acme-local-candidate. Existing different candidates are refused.
+No staging trust or production CA trust is asserted, and active TLS paths,
+listeners and subscriber state are untouched.
+
+This module is not installed or invoked on production hosts. A future
+approved deployment must install its fixed root-controlled remote code
+and dependencies, provision restricted SSH credentials and independently
+reviewed node identity pins, connect collect/run_step/deliver to the
+scheduler, and perform real pinned SSH and staging CA end-to-end testing.
+The offline tests use real OpenSSL CSR/Ed25519 signatures and locally
+generated certificate candidates, with the SSH transport replaced by a
+local fixture. Renewal and production trust/atomic activation remain open.
