@@ -213,6 +213,32 @@ class ChallengeTests(unittest.TestCase):
                ';; ANSWER SECTION:\n' + NAME + ' 300 IN TXT "AbC_DeF"\n')
         self.assertEqual(m.v.parse_dig(raw).answer, ((NAME, "TXT", '"AbC_DeF"'),))
 
+    def test_unconfirmed_receipt_does_not_claim_external_txt(self):
+        # Crash after saving intent but before the fence or provider POST.
+        with patch.object(w, "arm", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.change()
+        self.api.record = {"name": NAME, "type": "TXT", "ttl": "300",
+                           "data": ['"' + t + '"' for t in TOKENS]}
+        self.assertEqual(self.change()["status"], "BLOCKED")
+        self.assertEqual(self.proof()["status"], "NO_OWNERSHIP")
+        self.assertEqual(self.change("cleanup")["status"], "NO_OWNERSHIP")
+        self.assertEqual(self.api.writes, [])
+
+    def test_missing_operation_id_never_confirms_ownership(self):
+        self.api.operation = {"done": True, "response": {}}
+        self.assertEqual(self.change()["status"], "WAIT_PROVIDER")
+        self.assertFalse((self.writer / "nl.acme-txt-confirmed.json").exists())
+        self.assertEqual(self.proof()["status"], "WAIT_PROVIDER")
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_incomplete_dns_header_rejected(self):
+        raw = (';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 42\n'
+               ';; flags: qr aa; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 0\n'
+               ';; ANSWER SECTION:\n' + NAME + ' 300 IN TXT "AbC_DeF"\n')
+        with self.assertRaises(m.v.DNSWait):
+            m.v.parse_dig(raw)
+
     def test_invalid_digest_or_order_rejected(self):
         for order, tokens in (("../bad", TOKENS), ("ok", ["bad"]), ("ok", [TOKENS[0]] * 2)):
             with self.subTest(order=order), self.assertRaises(ValueError):
