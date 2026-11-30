@@ -44,13 +44,27 @@ class GooglePersonalRefreshTests(unittest.TestCase):
         with (patch.object(fi, 'command', return_value=b'enabled\n') as command,
               patch.object(fi, 'active', return_value=True),
               patch.object(fi, 'wire_query', return_value=(0, 1, [fi.FI])),
+              patch.object(fi, 'verify_public_dot') as public_tls,
               patch.object(fi, 'healthy', return_value=True)):
             fi.restore_existing_runtime()
+        public_tls.assert_called_once_with()
         self.assertEqual([c.args for c in command.call_args_list[-3:]], [
             ('systemctl', 'start', fi.DNS),
             ('systemctl', 'start', fi.SNI),
             ('systemctl', 'start', *fi.SOCKETS),
         ])
+
+    def test_fi_recovers_previously_served_routes_without_a_second_cutover(self):
+        with (patch.object(fi, 'read', return_value=b'{"hosts":["flow-content.google","flow.google"]}'),
+              patch.object(fi, 'generate', return_value=(None, ['flow-content.google'])),
+              patch.object(fi, 'healthy', return_value=False),
+              patch.object(fi, 'restore_existing_runtime') as restore,
+              patch.object(fi, 'verify', return_value=[]) as verify,
+              patch.object(fi, 'apply') as apply):
+            fi.refresh(Path('/synthetic'))
+        restore.assert_called_once_with()
+        verify.assert_called_once_with(['flow.google'])
+        apply.assert_not_called()
 
     def test_docker_mount_order_is_not_configuration_drift(self):
         a = {'Destination': '/one', 'Source': '/existing', 'RW': False}

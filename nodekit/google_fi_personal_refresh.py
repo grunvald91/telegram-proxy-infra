@@ -86,10 +86,14 @@ def restore_public_dot():
             'fi_public_dot_not_enabled')
     command('systemctl', 'start', socket_unit, timeout=25)
     require(active(socket_unit), 'fi_public_dot_restart_failed')
+    verify_public_dot()
+    print('GOOGLE_555_FI_PUBLIC_DOT_RESTORED=true', flush=True)
+
+
+def verify_public_dot():
     with socket.create_connection((FI, 853), timeout=5) as raw:
         with ssl.create_default_context().wrap_socket(raw, server_hostname=CONNECTION[2]):
             pass
-    print('GOOGLE_555_FI_PUBLIC_DOT_RESTORED=true', flush=True)
 
 
 def start():
@@ -129,6 +133,7 @@ def restore_existing_runtime():
     wait_for_dns()
     command('systemctl', 'start', SNI, timeout=45)
     open_public_sockets()
+    verify_public_dot()
     print('GOOGLE_555_FI_EXISTING_RUNTIME_RESTORED=true', flush=True)
 
 
@@ -226,6 +231,13 @@ def refresh(work):
     after, added = generate(before, private_core, source)
     if not healthy():
         restore_existing_runtime()
+        # Restore the previously verified regional service before any new
+        # cutover. Restarting it in the same recovery run would repeat the
+        # outage if the runtime or its controller channel is still unstable.
+        existing = [name for name in source['hosts'] if name not in added]
+        require(not verify(existing), 'fi_recovered_route_verification_failed')
+        print(f'GOOGLE_555_FI_RECOVERY_ONLY=true pending={len(added)}', flush=True)
+        return
     if not added:
         require(not verify(source['hosts']), 'fi_public_google_verification_failed')
         print('GOOGLE_555_FI_LIVE=true added=0', flush=True)
