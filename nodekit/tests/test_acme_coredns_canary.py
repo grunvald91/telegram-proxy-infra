@@ -60,7 +60,7 @@ class ServiceTests(unittest.TestCase):
         self.events = []
         self.state = "stopped"
 
-    def run(self, action, name):
+    def fake_systemctl(self, action, name):
         self.events.append((action, name))
         self.state = "stopped" if action == "stop" else "running"
 
@@ -71,7 +71,7 @@ class ServiceTests(unittest.TestCase):
         self.events.append((host, ip, leaf))
 
     def callback(self, health=None):
-        return m.callback(self.node, self.identity, IP, "9.9.9.9", run=self.run,
+        return m.callback(self.node, self.identity, IP, "9.9.9.9", run=self.fake_systemctl,
                           health=health or self.health, port_check=lambda: self.events.append("free"),
                           pause=lambda seconds: None)
 
