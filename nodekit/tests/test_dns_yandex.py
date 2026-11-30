@@ -56,6 +56,8 @@ class CandidateTests(unittest.TestCase):
         root = Path(tmp.name)
         self.fleet = root / "fleet"
         self.intent = root / "intent"
+        self.writer = root / "writer"
+        self.writer.mkdir(mode=0o700)
         self.fleet.mkdir()
         self.intent.mkdir()
         (self.fleet / "nl.json").write_text(json.dumps({
@@ -74,7 +76,7 @@ class CandidateTests(unittest.TestCase):
         self.api = FakeYandex()
 
     def run_add(self):
-        return self.api.add_from_inventory("nl", self.fleet, self.intent)
+        return self.api.add_from_inventory("nl", self.fleet, self.intent, writer_root=self.writer)
 
     @staticmethod
     def rr(name="nl.mnebyvpn.site.", kind="A", value="8.8.8.8"):
@@ -101,13 +103,15 @@ class CandidateTests(unittest.TestCase):
         for mode in ("error", "pending", "timeout_after_write"):
             with self.subTest(mode=mode):
                 self.api = FakeYandex()
+                self.writer = self.writer.parent / mode
+                self.writer.mkdir(mode=0o700)
                 self.api.mode = mode
                 result = self.run_add()
                 self.assertEqual(result["status"], "WAIT_PROVIDER")
                 self.assertEqual(len(self.api.writes), 1)
                 self.assertIs(result["authoritative_verified"], False)
                 if mode == "timeout_after_write":
-                    self.assertEqual(self.run_add()["status"], "API_MATCHED")
+                    self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
                     self.assertEqual(len(self.api.writes), 1)
 
     def test_zone_scope_checked(self):
