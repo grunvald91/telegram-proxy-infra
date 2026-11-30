@@ -227,6 +227,10 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
                 # A baseline receipt alone is not proof that we created TXT.
                 return report("BLOCKED")
             return finish()
+        if action == "present" and confirmed is not None:
+            # Previously confirmed records disappearing is an external
+            # change, not authorization for a second write on this order.
+            return report("BLOCKED")
         if not equal(current, before):
             return report("BLOCKED")
         # Strict comparison on the provider side also protects the entire
