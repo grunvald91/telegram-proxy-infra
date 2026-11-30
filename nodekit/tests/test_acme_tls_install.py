@@ -143,6 +143,33 @@ class AtomicTLSTests(unittest.TestCase):
             self.activate(generation)
         self.assertEqual(self.reloads, [])
 
+    def test_callback_success_does_not_commit_damaged_bundle(self):
+        old = self.prepare(self.signed())
+        self.activate(old)
+        new = self.prepare(self.signed(days=60))
+        def damage(path, record):
+            if path.name == new:
+                pem = path / "fullchain.pem"
+                pem.write_bytes(pem.read_bytes() + b"\n")
+            return True
+        self.assertEqual(self.activate(new, damage)["status"], "ROLLED_BACK")
+        self.assertEqual(m.current_generation(self.store), old)
+        self.assertFalse((self.store / m.PENDING).exists())
+
+    def test_candidate_directory_fsynced_before_promotion(self):
+        events = []
+        original_sync = local.fsync_dir
+        original_promote = m.nodekit._promote_stage_noreplace
+        def sync(path):
+            events.append(("sync", path))
+            return original_sync(path)
+        def promote(source, dest):
+            self.assertIn(("sync", source), events)
+            return original_promote(source, dest)
+        with patch.object(local, "fsync_dir", side_effect=sync), patch.object(
+                m.nodekit, "_promote_stage_noreplace", side_effect=promote):
+            self.prepare(self.signed())
+
     def test_existing_legacy_tls_not_modified(self):
         legacy = self.node / "tls"
         legacy.mkdir(mode=0o700)
