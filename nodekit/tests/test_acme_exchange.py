@@ -25,7 +25,10 @@ class ExchangeTests(unittest.TestCase):
         self.fleet.mkdir(mode=0o700)
         identity = self.node / "identity"
         identity.mkdir(mode=0o700)
-        pub = bytes.fromhex("302a300506032b6570032100") + bytes(range(32))
+        private = identity / "node-private.pk8"
+        local.write_new(private, local.command("genpkey", "-algorithm", "ED25519", "-outform", "DER").stdout)
+        pub = local.command("pkey", "-inform", "DER", "-in", str(private),
+                            "-pubout", "-outform", "DER").stdout
         local.write_new(identity / "node-public.spki", pub)
         self.pin = local.sha(pub)
         self.entry = {
@@ -124,7 +127,8 @@ class ExchangeTests(unittest.TestCase):
     def test_stage_rejects_mismatched_csr_digest_and_unknown_fields(self):
         receipt = self.collect()
         request = {"action": "stage", "spec": self.spec, "node_identity_sha256": self.pin,
-                   "csr_sha256": "0"*64, "certificate_pem": self.cert().decode("ascii")}
+                   "csr_sha256": "0"*64, "certificate_pem": self.cert().decode("ascii"),
+                   "nonce": "1"*64}
         with patch.object(local, "require_root"), self.assertRaises(m.ExchangeError):
             m.remote(request, self.root)
         request["csr_sha256"] = receipt["csr_sha256"]
@@ -147,6 +151,17 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(m.ExchangeError):
             m.deliver("nl", self.fleet, None, receipt, issuance, exchange=self.exchange)
         self.assertEqual(len(self.calls), 1)
+
+    def test_signed_receipt_rejects_replay_and_tampering(self):
+        request = {"action": "csr", "spec": self.spec,
+                   "node_identity_sha256": self.pin, "nonce": "1"*64}
+        envelope = self.exchange(self.entry, None, request)
+        self.assertEqual(m.verify_envelope(envelope, request, self.pin)["status"], "CSR_READY")
+        with self.assertRaises((m.ExchangeError, local.LocalCSRError)):
+            m.verify_envelope(envelope, dict(request, nonce="2"*64), self.pin)
+        tampered = dict(envelope, receipt=dict(envelope["receipt"], published=True))
+        with self.assertRaises((m.ExchangeError, local.LocalCSRError)):
+            m.verify_envelope(tampered, request, self.pin)
 
     def test_duplicate_and_oversized_messages_rejected(self):
         for raw in (b'{"action":"csr","action":"stage"}', b"x"*(m.MAX_MESSAGE+1)):
