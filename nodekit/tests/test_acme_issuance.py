@@ -121,6 +121,35 @@ class IssuanceTests(unittest.TestCase):
         self.assertEqual(self.ca.creates, 1)
         self.assertEqual(len(self.api.writes), 2)
 
+    def test_completed_order_rejects_changed_certificate_bytes(self):
+        self.step()
+        self.ca.status, self.ca.auth = "valid", ["valid", "valid"]
+        self.assertEqual(self.step()["status"], "STAGING_CERTIFICATE_READY")
+        self.ca.certificate = lambda ref: b"different certificate"
+        self.assertEqual(self.step()["status"], "BLOCKED")
+        self.assertEqual(self.ca.creates, 1)
+        self.assertEqual(len(self.api.writes), 2)
+
+    def test_valid_order_requires_valid_authorizations(self):
+        self.step()
+        self.ca.status = "valid"
+        self.assertEqual(self.step()["status"], "WAIT_CA")
+        self.assertIsNotNone(self.api.record)
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_malformed_ca_view_is_rejected(self):
+        for changed in ({"status": []}, {"identifiers": [HOST, None]}):
+            with self.subTest(changed=changed), self.assertRaises(m.CAError):
+                m.validate_view(dict(self.ca.view(), **changed), HOST)
+
+    def test_duplicate_order_journal_fields_refused(self):
+        journal = self.orders / "nl" / m.STATE
+        journal.write_text('{"phase":"active","phase":"completed"}')
+        journal.chmod(0o600)
+        with writer.locked(self.orders / "nl") as directory:
+            with self.assertRaises(writer.WriterError):
+                m.read_state(directory)
+
     def test_no_answer_until_proof(self):
         self.proof = {"status": "WAIT_DNS", "acme_txt_verified": False}
         self.assertEqual(self.step()["status"], "WAIT_DNS")
