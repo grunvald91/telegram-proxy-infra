@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 
 import dns_plan
+import dns_writer
 
 BASE = "https://dns.api.cloud.yandex.net/dns/v1/zones/"
 IDENT = re.compile(r"[a-zA-Z0-9_-]{1,128}\Z")
@@ -110,7 +111,10 @@ class YandexDNS:
             seen.add(token)
         raise ProviderError("Incomplete DNS snapshot")
 
-    def add_from_inventory(self, country, fleet_root, intent_root):
+    def add_from_inventory(self, country, fleet_root, intent_root, *, writer_root=dns_writer.ROOT):
+        return dns_writer.guarded_add(self, country, fleet_root, intent_root, root=writer_root)
+
+    def _add_from_inventory(self, country, fleet_root, intent_root, *, before_write):
         # Recompute from provider data and approved local inventory; never
         # accept a caller-provided list of arbitrary names or operations.
         intent = dns_plan.load_intent(country, fleet_root, intent_root)
@@ -122,7 +126,7 @@ class YandexDNS:
             return _report("API_MATCHED", plan, False)
         # Recheck both names immediately before mutation. Same-type races
         # are rejected by strict updateRecordSets; other concurrent writers
-        # must be excluded by the controller's zone lock (not included here).
+        # must be excluded by the controller's zone lock.
         latest = dns_plan.plan(country, fleet_root, intent_root, self.snapshot(intent["host"]))
         if latest["status"] == "BLOCKED":
             return _report("BLOCKED", latest, False)
@@ -132,6 +136,7 @@ class YandexDNS:
                       "ttl": str(row["ttl"]), "data": [row["value"]]}
                      for row in candidates]
         self._check_zone()
+        before_write()
         try:
             operation = self._request(":updateRecordSets",
                                       {"additions": additions, "deletions": []})
