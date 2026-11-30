@@ -42,6 +42,7 @@ import dns_writer as writer
 import dns_yandex
 import fleet_host_trust as trust
 import fleet_plan
+import provision_node
 
 ROOT = Path("/root/mnebyvpn-controller/acme-scheduler")
 PACKAGES = ("acme", "josepy", "cryptography", "requests")
@@ -166,7 +167,7 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
     for path in (fleet_root / (country + ".json"), intent_root / (country + ".json")):
         local.private_read(path, 4096)
     entry, spec = fleet_plan.inventory(fleet_root, country)
-    dns_plan.load_intent(country, fleet_root, intent_root)
+    intent = dns_plan.load_intent(country, fleet_root, intent_root)
     if not exchange.hex_digest(entry["expected_identity_public_sha256"]):
         raise SchedulerError("Independent node identity approval required")
     key = regional / "node-ssh.key"
@@ -179,6 +180,27 @@ def run(country, *, root=ROOT, renewal_root=renewal.ROOT, writer_root=writer.ROO
         if state_dir.exists() or state_dir.is_symlink():
             local.private_dir(state_dir)
         initial = not (state_file.exists() or state_file.is_symlink())
+        if not initial:
+            # Check the durable schedule without opening an ACME session or
+            # reading short-lived IAM credentials on every idle timer tick.
+            identity = {"schema_version": 1, "environment": "staging",
+                        "node_id": entry["node_id"], "spec_sha256": provision_node.spec_digest(spec),
+                        "pin": entry["expected_identity_public_sha256"], "ssh_ipv4": entry["ssh_ipv4"],
+                        "intent": intent, "account_id": config["account_uri"], "zone_id": config["zone_id"],
+                        "expected_ns": sorted(config["nameservers"])}
+            with writer.locked(state_dir) as state_lock:
+                if state_lock is None:
+                    return safe_report(country, "WAIT_RENEWAL_LOCK")
+                state = issuance.read_state(state_lock)
+                if state is None:
+                    raise SchedulerError("Renewal journal disappeared")
+                renewal.verify_state(state, identity)
+                if state["blocked"]:
+                    return safe_report(country, "REVIEW_REQUIRED")
+                if int(time.time()) < state["retry_at"]:
+                    return safe_report(country, "WAIT_SCHEDULE")
+                if state["pending"] is None and int(time.time()) < state["last"]["renew_at"]:
+                    return safe_report(country, "NOT_DUE")
         legacy = Path(legacy_order_root) / country / issuance.STATE
         if initial and (legacy.exists() or legacy.is_symlink()):
             return safe_report(country, "BLOCKED_LEGACY_ORDER")
