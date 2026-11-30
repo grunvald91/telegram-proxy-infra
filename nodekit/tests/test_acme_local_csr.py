@@ -1,4 +1,6 @@
+import base64
 import json
+import textwrap
 import os
 from pathlib import Path
 import tempfile
@@ -69,6 +71,25 @@ class LocalCSRTests(unittest.TestCase):
         with self.assertRaises(m.LocalCSRError):
             self.prepare()
         self.assertEqual((self.destination / m.KEY).read_bytes(), other)
+
+    def test_invalid_signature_rejected_even_with_zero_exit(self):
+        self.prepare()
+        key = (self.destination / m.KEY).read_bytes()
+        csr = (self.destination / m.CSR).read_bytes()
+        der = bytearray(base64.b64decode(b"".join(csr.splitlines()[1:-1])))
+        der[-1] ^= 1
+        tampered = ("-----BEGIN CERTIFICATE REQUEST-----\n"
+                    + "\n".join(textwrap.wrap(base64.b64encode(der).decode(), 64))
+                    + "\n-----END CERTIFICATE REQUEST-----\n").encode()
+        with self.assertRaises(m.LocalCSRError):
+            m.validate_pair(key, tampered, self.spec["advertise_host"])
+
+    def test_duplicate_private_json_rejected(self):
+        raw = self.spec_path.read_text()
+        self.spec_path.write_text(raw[:-1] + ', "schema_version":1}')
+        with self.assertRaises(m.LocalCSRError):
+            self.prepare()
+        self.assertFalse(self.destination.exists())
 
     def test_wrong_san_refused(self):
         self.prepare()
