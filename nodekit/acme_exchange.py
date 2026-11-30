@@ -49,6 +49,7 @@ REMOTE = "/usr/bin/python3 -I /opt/mnebyvpn-nodekit/acme_exchange.py --remote"
 MAX_MESSAGE = 100000
 DEST = "acme-staging-certificate"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
+GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 
 
 class ExchangeError(ValueError):
@@ -148,36 +149,57 @@ def verify_certificate(pem, receipt, spec, pin):
     if local.sha(public_der) != receipt["public_key_sha256"]:
         raise ExchangeError("Certificate key differs from local CSR")
     local.command("x509", "-noout", "-checkend", str(tls_stage.MIN_REMAINING_SECONDS), data=leaf)
-    start = local.command("x509", "-noout", "-startdate", data=leaf).stdout.decode("ascii").strip()
-    if not start.startswith("notBefore=") or not start.endswith(" GMT"):
-        raise ExchangeError("Unexpected certificate validity")
-    # OpenSSL command forces C locale; parse English months without relying
-    # on the controller's process locale.
-    match = re.fullmatch(r"notBefore=([A-Z][a-z]{2})\s+(\d{1,2}) (\d\d):(\d\d):(\d\d) (\d{4}) GMT", start)
-    if match is None:
-        raise ExchangeError("Unexpected certificate validity")
-    month, day, hour, minute, second, year = match.groups()
-    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-    if month not in months:
-        raise ExchangeError("Unexpected certificate month")
-    earliest = datetime(int(year), months.index(month)+1, int(day), int(hour),
-                        int(minute), int(second), tzinfo=timezone.utc)
-    if earliest > datetime.now(timezone.utc):
+    earliest, _ = certificate_times(leaf)
+    if earliest > int(datetime.now(timezone.utc).timestamp()):
         raise ExchangeError("Certificate is not yet valid")
     return local.sha(pem)
 
 
-def certificate_receipt(spec, pin, csr_receipt, pem):
+def certificate_times(pem):
+    """Return exact UTC notBefore/notAfter seconds, not a CA trust check."""
+    from datetime import datetime, timezone
+    lines = local.command("x509", "-noout", "-dates", data=pem).stdout.decode("ascii").splitlines()
+    if len(lines) != 2:
+        raise ExchangeError("Unexpected certificate validity")
+    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    times = []
+    for line, prefix in zip(lines, ("notBefore", "notAfter")):
+        match = re.fullmatch(prefix + r"=([A-Z][a-z]{2})\s+(\d{1,2}) (\d\d):(\d\d):(\d\d) (\d{4}) GMT", line)
+        if match is None:
+            raise ExchangeError("Unexpected certificate validity")
+        month, day, hour, minute, second, year = match.groups()
+        if month not in months:
+            raise ExchangeError("Unexpected certificate month")
+        times.append(int(datetime(int(year), months.index(month)+1, int(day), int(hour),
+                                  int(minute), int(second), tzinfo=timezone.utc).timestamp()))
+    if times[1] <= times[0]:
+        raise ExchangeError("Invalid certificate validity interval")
+    return tuple(times)
+
+
+def generation_path(node, generation):
+    if generation is None:
+        return node / DEST
+    if not isinstance(generation, str) or not GENERATION.fullmatch(generation):
+        raise ExchangeError("Invalid staging generation")
+    return node / (DEST + "-" + generation)
+
+
+def certificate_receipt(spec, pin, csr_receipt, pem, generation=None):
+    generation_path(Path("."), generation)
     fingerprint = verify_certificate(pem, csr_receipt, spec, pin)
-    return dict(identity_for(spec, pin), schema_version=1,
+    report = dict(identity_for(spec, pin), schema_version=1,
                 csr_sha256=csr_receipt["csr_sha256"], certificate_sha256=fingerprint,
                 status="STAGING_CERTIFICATE_STORED", environment="staging",
                 production_certificate=False, activation_enabled=False, published=False)
+    if generation is not None:
+        report["generation"] = generation
+    return report
 
 
-def store_candidate(node, spec, pin, csr_receipt, pem):
-    expected = certificate_receipt(spec, pin, csr_receipt, pem)
-    dest = node / DEST
+def store_candidate(node, spec, pin, csr_receipt, pem, generation=None):
+    expected = certificate_receipt(spec, pin, csr_receipt, pem, generation)
+    dest = generation_path(node, generation)
     def inspect():
         local.private_dir(dest)
         if set(p.name for p in dest.iterdir()) != {"fullchain.pem", "manifest.json"}:
@@ -262,6 +284,11 @@ def remote(request, root=local.ROOT):
     fields = {"action", "spec", "node_identity_sha256", "nonce"}
     if action == "stage":
         fields |= {"csr_sha256", "certificate_pem"}
+        if "generation" in request:
+            fields.add("generation")
+            if request["generation"] is None:
+                raise ExchangeError("Missing staging generation")
+            generation_path(Path("."), request["generation"])
     if set(request) != fields or not hex_digest(request["nonce"]):
         raise ExchangeError("Unexpected exchange request")
     spec = nodekit.validate_spec(request["spec"])
@@ -280,7 +307,8 @@ def remote(request, root=local.ROOT):
         return sign_receipt(node, request, receipt)
     if request["csr_sha256"] != receipt["csr_sha256"] or not isinstance(request["certificate_pem"], str):
         raise ExchangeError("Certificate does not address the current CSR")
-    stored = store_candidate(node, spec, pin, receipt, request["certificate_pem"].encode("ascii"))
+    stored = store_candidate(node, spec, pin, receipt, request["certificate_pem"].encode("ascii"),
+                             request.get("generation"))
     return sign_receipt(node, request, stored)
 
 
@@ -333,7 +361,8 @@ def collect(country, fleet_root, private_key, *, exchange=ssh_exchange):
     return reply
 
 
-def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh_exchange):
+def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh_exchange,
+            generation=None):
     entry, spec = fleet_plan.inventory(fleet_root, country)
     pin = entry["expected_identity_public_sha256"]
     verify_csr_receipt(receipt, spec, pin)
@@ -342,12 +371,14 @@ def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh
             or issuance.get("published") is not False or issuance.get("activation_enabled") is not False):
         raise ExchangeError("Only completed staging issuance may be exchanged")
     pem = issuance.get("certificate_pem")
-    expected = certificate_receipt(spec, pin, receipt, pem)
+    expected = certificate_receipt(spec, pin, receipt, pem, generation)
     if issuance.get("certificate_sha256") != expected["certificate_sha256"]:
         raise ExchangeError("Issuance certificate digest mismatch")
     request = {"action": "stage", "spec": spec,
                "node_identity_sha256": pin, "csr_sha256": receipt["csr_sha256"],
                "certificate_pem": pem.decode("ascii"), "nonce": secrets.token_hex(32)}
+    if generation is not None:
+        request["generation"] = generation
     reply = verify_envelope(exchange(entry, private_key, request), request, pin)
     if reply != expected:
         raise ExchangeError("Unexpected remote certificate receipt")
