@@ -95,21 +95,57 @@ def restore_public_dot():
 def start():
     require(active(GUARD), 'fi_egress_guard_inactive')
     command('systemctl', 'stop', *SOCKETS, timeout=25)
-    command('systemctl', 'restart', SNI, DNS, timeout=45)
-    for _ in range(28):
-        if active(DNS) and active(SNI):
+    command('systemctl', 'restart', DNS, timeout=45)
+    wait_for_dns()
+    command('systemctl', 'restart', SNI, timeout=45)
+    open_public_sockets()
+
+
+def wait_for_dns():
+    for _ in range(45):
+        if active(DNS):
             try:
                 if wire_query('flow.google.com', 1, *CONNECTION) == (0, 1, [FI]):
-                    break
+                    return
             except (OSError, ValueError, EOFError):
                 pass
         time.sleep(1)
-    else:
-        raise RuntimeError('fi_runtime_not_ready')
+    raise RuntimeError('fi_runtime_not_ready')
+
+
+def open_public_sockets():
+    require(active(SNI) and active(GUARD), 'fi_https_guard_unavailable')
     command('systemctl', 'start', *SOCKETS, timeout=25)
     if not active(SOCKETS[0]):
         restore_public_dot()
     require(healthy(), 'fi_public_sockets_not_ready')
+
+
+def restore_existing_runtime():
+    require(active(GUARD), 'fi_egress_guard_inactive')
+    for unit in (DNS, SNI, *SOCKETS):
+        require(command('systemctl', 'is-enabled', unit).strip() == b'enabled', 'fi_recovery_unit_not_enabled')
+    command('systemctl', 'start', DNS, timeout=45)
+    wait_for_dns()
+    command('systemctl', 'start', SNI, timeout=45)
+    open_public_sockets()
+    print('GOOGLE_555_FI_EXISTING_RUNTIME_RESTORED=true', flush=True)
+
+
+def report_runtime():
+    for unit in (DNS, SNI, GUARD, *SOCKETS):
+        state = subprocess.run(['systemctl', 'is-active', unit], capture_output=True, timeout=7).stdout.strip()
+        states = (b'active', b'inactive', b'failed', b'activating', b'deactivating')
+        print('GOOGLE_555_FI_RUNTIME', unit, state.decode() if state in states else 'unknown', flush=True)
+    for unit, markers in ((DNS, {'FI_ROUTED_DATAPLANE_STOPPED': 'dns_startup_stopped',
+                                'FI_ROUTED_DATAPLANE_READY': 'dns_startup_ready',
+                                'FI_PRIVATE_SNAPSHOT_REFRESH_FAILED': 'dns_snapshot_refresh_failed'}),
+                          (SNI, {'[emerg]': 'nginx_emergency', 'start request repeated too quickly': 'nginx_start_limit'})):
+        journal = subprocess.run(['journalctl', '-q', '-u', unit, '--since=-10min', '-n', '35', '--no-pager'],
+                                 capture_output=True, text=True, timeout=7)
+        for marker, label in markers.items():
+            if journal.returncode == 0 and marker.lower() in journal.stdout.lower():
+                print('GOOGLE_555_FI_RUNTIME_EVENT=' + label, flush=True)
 
 
 def snapshot(folder, values):
@@ -184,12 +220,12 @@ def apply(work, before, after, source):
 
 
 def refresh(work):
-    restore_public_dot()
-    require(healthy(), 'existing_fi_service_unhealthy')
     source = json.loads(read(work / 'source.json', 16000))
     before = tuple(read(x, 500000) for x in FILES)
     private_core = read(STATE / 'PrivateCorefile', 120000).decode('ascii')
     after, added = generate(before, private_core, source)
+    if not healthy():
+        restore_existing_runtime()
     if not added:
         require(not verify(source['hosts']), 'fi_public_google_verification_failed')
         print('GOOGLE_555_FI_LIVE=true added=0', flush=True)
@@ -224,4 +260,10 @@ if __name__ == '__main__':
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
         label = str(exc) if re.fullmatch(r'[a-z0-9_]+', str(exc)) else type(exc).__name__
         print('GOOGLE_555_FI_BLOCKED=' + label, file=sys.stderr)
+        if label in {'fi_runtime_not_ready', 'fi_https_guard_unavailable', 'fi_public_sockets_not_ready',
+                     'private_channel_command_failed', 'fi_recovery_unit_not_enabled'}:
+            try:
+                report_runtime()
+            except (OSError, subprocess.SubprocessError):
+                print('GOOGLE_555_FI_RUNTIME_DIAGNOSTICS_UNAVAILABLE=true', flush=True)
         raise SystemExit(2) from None
