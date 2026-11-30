@@ -180,7 +180,9 @@ def change(api, country, fleet_root, intent_root, order_id, tokens, action, *, r
                 raise w.WriterError("Invalid ownership receipt")
 
         if action == "cleanup" and confirmed is None:
-            return report("NO_OWNERSHIP")
+            # An unresolved present operation may still establish ownership.
+            # Never initiate cleanup; preserve the retryable pending status.
+            return report("WAIT_PROVIDER" if pending else "NO_OWNERSHIP")
         before, after = (base, owned) if action == "present" else (owned, base)
         context = dict(identity, kind="acme-txt", action=action,
                        before=canonical(before), after=canonical(after))
