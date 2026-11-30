@@ -11,7 +11,7 @@ on:
         required: true
         default: auto
         type: choice
-        options: [auto, bootstrap, certificate, canary, inspect, controller-audit, service-audit, awg-netns-canary, telemt-stage]
+        options: [auto, bootstrap, certificate, canary, inspect, controller-audit, service-audit, awg-netns-canary, telemt-stage, acme-runtime]
   repository_dispatch:
     types: [nodekit-bootstrap-approved]
   push:
@@ -83,7 +83,7 @@ jobs:
               if not re.fullmatch(r"[a-z]{2}",country or ""):
                   raise SystemExit("Invalid immutable fleet country")
               if phase not in ("auto","bootstrap","certificate","canary","inspect",
-                  "controller-audit","service-audit","awg-netns-canary","telemt-stage"):
+                  "controller-audit","service-audit","awg-netns-canary","telemt-stage","acme-runtime"):
                   raise SystemExit("Invalid fleet phase")
               subprocess.run(["python3","nodekit/fleet_plan.py","--country",country],
                   check=True,stdout=subprocess.DEVNULL)
@@ -123,7 +123,7 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_COUNTRY" =~ ^[a-z]{2}$ ]] || exit 2
-          [[ "$NODE_PHASE" =~ ^(auto|bootstrap|certificate|canary|inspect|controller-audit|service-audit|awg-netns-canary|telemt-stage)$ ]] || exit 2
+          [[ "$NODE_PHASE" =~ ^(auto|bootstrap|certificate|canary|inspect|controller-audit|service-audit|awg-netns-canary|telemt-stage|acme-runtime)$ ]] || exit 2
           python3 nodekit/fleet_plan.py --country "$NODE_COUNTRY" --write-spec "$RUNNER_TEMP/nodekit-spec.json" > "$RUNNER_TEMP/nodekit-reviewed.json"
           python3 - <<'PY'
           import json,os,pathlib
@@ -175,6 +175,9 @@ jobs:
           target="$TARGET_IP"
           known="$RUNNER_TEMP/nodekit_known_hosts"
           : > "$known"; chmod 0600 "$known"
+          if [[ "$NODE_PHASE" == acme-runtime && ! "$EXPECTED_IDENTITY_SHA" =~ ^[a-f0-9]{64}$ ]]; then
+            echo '::error::ACME runtime requires independently approved node identity'; exit 2
+          fi
           # Persist the first SSH host key on existing RU188 before ANY node password is sent.
           # First contact is TOFU (not independent attestation); every later run is strictly pinned.
           [[ -n "$RU188_SSH_PASSWORD" ]] || { echo "::error::Missing RU188 transport secret"; exit 2; }
@@ -236,6 +239,13 @@ jobs:
             nodekit/vpn_stage.py nodekit/provision_node.py nodekit/dns_proxy_stage.py nodekit/telemt_stage.py
             nodekit/amneziawg_artifacts.py nodekit/amneziawg_stage.py
             nodekit/awg_lifecycle.py nodekit/awg_upgrade.py nodekit/awg_netns_canary.py nodekit/awg_egress.py nodekit/awg_controller_readiness.py nodekit/service_readiness.py nodekit/awg_peer_grants.py nodekit/install_awg_watchdog.py nodekit/tls_stage.py nodekit/dot_local_canary.py)
+          if [[ "$NODE_PHASE" == acme-runtime ]]; then
+            scripts+=(nodekit/acme_runtime_install.py nodekit/fleet_plan.py nodekit/fleet_host_trust.py
+              nodekit/dns_plan.py nodekit/dns_verify.py nodekit/dns_writer.py nodekit/dns_yandex.py
+              nodekit/dns_acme_txt.py nodekit/acme_local_csr.py nodekit/acme_exchange.py
+              nodekit/acme_issuance.py nodekit/acme_staging_driver.py nodekit/acme_renewal.py
+              nodekit/acme_tls_install.py nodekit/acme_scheduler.py)
+          fi
           remote_scp "${scripts[@]}" "$RUNNER_TEMP/nodekit-spec.json" "${user}@${target}:$remote_dir/"
           # Filenames are fixed and node_id/ip/host all come from reviewed inventory.
           if [[ "$NODE_PHASE" == bootstrap || "$NODE_PHASE" == auto ]]; then
@@ -269,6 +279,8 @@ jobs:
               remote_ssh "python3 '$remote_dir/tls_stage.py' --node-id '$NODE_ID' --host '$NODE_HOST' --expected-ipv4 '$TARGET_IP' --mode verify"
               echo 'FLEET_AUTO_STAGED_AND_CANARY_CHECKED=true'
             fi
+          elif [[ "$NODE_PHASE" == acme-runtime ]]; then
+            remote_ssh "/usr/bin/python3 -B '$remote_dir/acme_runtime_install.py' --role node --source-dir '$remote_dir' --spec '$remote_dir/nodekit-spec.json' --identity-sha '$EXPECTED_IDENTITY_SHA'"
           elif [[ "$NODE_PHASE" == telemt-stage ]]; then
             # Standalone safe component stage, for an already-working FI AWG node.
             # Never touches AWG, CoreDNS, public listeners, bot or subscriptions.
