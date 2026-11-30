@@ -38,3 +38,26 @@ Next stages: provider adapter with conditional/serialized mutations and
 authoritative verification; DNS-01 exact TXT lifecycle and renew; integrate
 after inventory admission and before certificate/bootstrap gates. Selection
 and one-time authorization of the DNS provider remain prerequisites.
+
+## Candidate API adapter (stage 2)
+
+Yandex Cloud DNS is a candidate, not an approved migration. Its documented
+[UpdateRecordSets](https://yandex.cloud/en/docs/dns/api-ref/DnsZone/updateRecordSets)
+rejects an addition of an existing name/type. The adapter intentionally uses
+that method with additions only, never UpsertRecordSets. It verifies zone ID,
+public-only suffix, complete paginated [ListRecordSets](https://yandex.cloud/en/docs/dns/api-ref/DnsZone/listRecordSets),
+replans from approved inventory immediately before a write, and reads back
+provider data after a completed operation. Existing descendants require
+review; this conservative initial implementation does not yet coexist with
+ACME challenge descendants. No automatic deletes or retry after ambiguous
+write; pending/unknown operations return WAIT_PROVIDER.
+
+There is no CLI or deployed caller. Before any live integration the selected
+provider and zone must be approved, a limited IAM credential provisioned
+centrally, and a zone-wide exclusive writer lock plus persistent operation
+reconciliation implemented. No manual/other writer may bypass the lock.
+Provider readback/API_MATCHED is **not** an authoritative DNS proof. Next
+implement verification of actual delegation, all authoritative NS,
+wildcard A, independent resolvers, then DNS-01 TXT and renewal. Do not
+open publication or wire this into the existing Fleet workflow beforehand.
+No production DNS record or NS delegation was changed by this PR.
