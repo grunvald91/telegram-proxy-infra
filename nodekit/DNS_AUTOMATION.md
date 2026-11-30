@@ -119,3 +119,32 @@ POST retry or timeout-based fence release. Future orchestration should
 schedule bounded read-only rechecks and surface unresolved cases to the
 owner. No production caller, scheduler, DNS changes or credential setup is
 introduced by this PR. The next stage is ACME TXT challenge lifecycle.
+
+## Stage 5: ACME TXT ownership and lifecycle
+
+dns_acme_txt.change is a controller-only library entry, not an installed
+ACME hook. It derives _acme-challenge.<cc>.mnebyvpn.site from approved
+inventory and accepts one or two 43-character DNS-01 digests from one
+trusted order. It uses the existing zone-wide lock and persistent operation
+fence, and saves a private receipt containing the baseline and augmented
+RRset before mutation. It never claims ownership of a preexisting digest.
+Only the same order can resume or clean up. It preserves baseline values,
+TTL and description, restores the exact baseline during cleanup, and
+refuses to overwrite concurrent changes. The provider strict UpdateRecordSets
+method compares the old RRset and adds the new one in the same request.
+Provider errors or unknown operations retain the fence. A pending operation
+with a recorded ID is polled on reentry and requires exact readback.
+The A-record snapshot permits only the exact regional ACME TXT descendant.
+
+This implementation is deliberately conservative: one active order per
+country, one or two digests submitted together (not sequential hooks),
+no automatic cleanup if the RRset was externally modified, no automatic
+release of unknown operations, and bounded receipt/journal sizes.
+The controller must keep order identity stable and must never call cleanup
+before ACME has completed or abandoned that order. Actual TXT presentation
+format normalization and strict API behavior must be validated in an
+approved isolated provider test. API_MATCHED does not prove TXT propagation.
+Next implement authoritative exact TXT verification, connect ACME staging
+and renewal hooks, and exercise issuance/cleanup on an approved test zone.
+No certificate issuance, credentials, DNS mutation, NS migration, or
+production workflow changes are performed by this PR.
