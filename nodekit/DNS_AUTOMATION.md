@@ -96,3 +96,26 @@ provider and DNS responses, not live domains.
 Next: terminal provider-operation journal/recovery, approved provider and
 credentials, ACME TXT challenge lifecycle under the same zone lock, renewal
 and end-to-end integration. No live DNS change or new workflow activation.
+
+## Stage 4: recover known asynchronous operations
+
+The pending fence still exists before any POST. If the provider returns a
+valid operation ID, a separate mode-0600 journal is created and fsynced
+under the same zone-wide lock. It binds that ID to provider, zone ID,
+country, node identity and the exact approved desired RRsets. No secrets
+or raw provider errors are stored. Reentry uses the same add_from_inventory
+method, but with a pending journal it executes only GET/readback calls:
+[Yandex Operation.Get](https://yandex.cloud/en/docs/dns/api-ref/Operation/get)
+and the existing validated zone snapshot. A pending or unavailable operation
+returns WAIT_PROVIDER; a terminal success must have the same operation ID,
+unchanged approved desired records and matching provider readback before
+the fence is cleared. It does not establish authoritative propagation.
+A terminal error returns PROVIDER_FAILED and retains the fence; conflicting
+or changed inventory also stops. A crash before the operation ID is durably
+recorded, a lost POST response, or a corrupt journal requires separately
+reviewed reconciliation; a matching DNS snapshot alone cannot establish
+that an unknown operation has stopped. There is deliberately no automatic
+POST retry or timeout-based fence release. Future orchestration should
+schedule bounded read-only rechecks and surface unresolved cases to the
+owner. No production caller, scheduler, DNS changes or credential setup is
+introduced by this PR. The next stage is ACME TXT challenge lifecycle.
