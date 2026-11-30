@@ -109,12 +109,12 @@ def read_json(path, limit):
     return value
 
 
-def validate_pair(key, csr, host):
-    if (not re.fullmatch(rb"-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+"
-                         rb"-----END PRIVATE KEY-----\r?\n?", key)
+def validate_public_csr(csr, host):
+    if (not isinstance(csr, bytes) or not 1 <= len(csr) <= 32768
+            or not tls_stage.COUNTRY_HOST.fullmatch(host)
             or not re.fullmatch(rb"-----BEGIN CERTIFICATE REQUEST-----\r?\n[A-Za-z0-9+/=\r\n]+"
                                 rb"-----END CERTIFICATE REQUEST-----\r?\n?", csr)):
-        raise LocalCSRError("Unexpected key or CSR encoding")
+        raise LocalCSRError("Unexpected CSR encoding or hostname")
     verified = command("req", "-verify", "-noout", data=csr)
     # OpenSSL versions differ in message wording and output stream.
     # Older req -verify may return zero for an invalid signature, so
@@ -137,16 +137,26 @@ def validate_pair(key, csr, host):
     if subject not in (("subject=CN=" + host).encode(),
                         ("subject= CN=" + host).encode()):
         raise LocalCSRError("CSR subject mismatch")
-    public_key = command("pkey", "-pubout", "-outform", "DER", data=key).stdout
     public_csr_pem = command("req", "-pubkey", "-noout", data=csr).stdout
     public_csr = command("pkey", "-pubin", "-outform", "DER", data=public_csr_pem).stdout
     # P-256 SubjectPublicKeyInfo is fixed at 91 bytes and starts with
     # id-ecPublicKey + prime256v1, rejecting other algorithms and curves.
-    if (len(public_key) != 91 or not public_key.startswith(bytes.fromhex(
-            "3059301306072a8648ce3d020106082a8648ce3d03010703420004"))
-            or not hmac.compare_digest(public_key, public_csr)):
-        raise LocalCSRError("CSR key mismatch or unexpected algorithm")
-    return sha(public_key)
+    if (len(public_csr) != 91 or not public_csr.startswith(bytes.fromhex(
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004"))):
+        raise LocalCSRError("Unexpected CSR algorithm")
+    return sha(public_csr)
+
+
+def validate_pair(key, csr, host):
+    if not re.fullmatch(rb"-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+"
+                        rb"-----END PRIVATE KEY-----\r?\n?", key):
+        raise LocalCSRError("Unexpected key encoding")
+    fingerprint = validate_public_csr(csr, host)
+    command("pkey", "-check", "-noout", data=key)
+    public_key = command("pkey", "-pubout", "-outform", "DER", data=key).stdout
+    if not hmac.compare_digest(sha(public_key), fingerprint):
+        raise LocalCSRError("CSR key mismatch")
+    return fingerprint
 
 
 def inspect(destination, identity):
