@@ -20,6 +20,12 @@ class FakeYandex(m.YandexDNS):
         self.pages = None
         self.on_list = None
         self.reads = 0
+        self.operation = {"id": "op-test", "done": False}
+        self.polls = 0
+
+    def _get_operation(self, operation_id):
+        self.polls += 1
+        return self.operation
 
     def _request(self, suffix="", payload=None):
         self.calls.append((suffix, payload))
@@ -41,8 +47,8 @@ class FakeYandex(m.YandexDNS):
         if self.mode == "timeout_after_write":
             raise m.ProviderError("uncertain")
         if self.mode == "pending":
-            return {"done": False}
-        return {"done": True, "response": {}}
+            return {"id": "op-test", "done": False}
+        return {"id": "op-test", "done": True, "response": {}}
 
     @property
     def writes(self):
@@ -113,6 +119,69 @@ class CandidateTests(unittest.TestCase):
                 if mode == "timeout_after_write":
                     self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
                     self.assertEqual(len(self.api.writes), 1)
+
+    def test_pending_operation_recovers_without_second_post(self):
+        self.api.mode = "pending"
+        self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
+        self.assertTrue((self.writer / m.dns_writer.OPERATION).is_file())
+        self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
+        self.api.operation = {"id": "op-test", "done": True, "response": {}}
+        report = self.run_add()
+        self.assertEqual(report["status"], "API_MATCHED")
+        self.assertFalse(report["write_attempted"])
+        self.assertFalse(report["authoritative_verified"])
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertFalse((self.writer / m.dns_writer.PENDING).exists())
+        self.assertFalse((self.writer / m.dns_writer.OPERATION).exists())
+
+    def test_terminal_error_never_unfences(self):
+        self.api.mode = "pending"
+        self.run_add()
+        self.api.operation = {"id": "op-test", "done": True, "error": {"code": 3}}
+        self.assertEqual(self.run_add()["status"], "PROVIDER_FAILED")
+        self.assertTrue((self.writer / m.dns_writer.PENDING).exists())
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_terminal_success_requires_readback_and_matching_operation(self):
+        self.api.mode = "pending"
+        self.run_add()
+        self.api.operation = {"id": "wrong", "done": True, "response": {}}
+        self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
+        self.api.operation["id"] = "op-test"
+        self.api.records = []
+        self.assertEqual(self.run_add()["status"], "WAIT_PROVIDER")
+        self.api.records = [self.rr(value="1.1.1.1")]
+        self.assertEqual(self.run_add()["status"], "BLOCKED")
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_changed_intent_cannot_resolve_original_operation(self):
+        self.api.mode = "pending"
+        self.run_add()
+        path = self.intent / "nl.json"
+        value = json.loads(path.read_text())
+        value["ttl"] = 600
+        path.write_text(json.dumps(value))
+        self.api.operation = {"id": "op-test", "done": True, "response": {}}
+        self.assertEqual(self.run_add()["status"], "REPLAN_REQUIRED")
+        self.assertEqual(self.api.polls, 0)
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_other_country_cannot_recover(self):
+        self.api.mode = "pending"
+        self.run_add()
+        result = self.api.add_from_inventory("se", self.fleet, self.intent, writer_root=self.writer)
+        self.assertEqual(result["status"], "WAIT_PROVIDER")
+        self.assertEqual(self.api.polls, 0)
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_corrupt_journal_blocks_without_network(self):
+        self.api.mode = "pending"
+        self.run_add()
+        (self.writer / m.dns_writer.OPERATION).write_text("{")
+        calls = len(self.api.calls)
+        with self.assertRaises(m.dns_writer.WriterError):
+            self.run_add()
+        self.assertEqual(len(self.api.calls), calls)
 
     def test_zone_scope_checked(self):
         for changes in ({"zone": "other.example."}, {"id": "wrong"},
