@@ -19,6 +19,7 @@ jobs:
           "$py" - <<'PY'
           import asyncio, os, socket, ssl, struct
           import dns.message, dns.query, dns.rcode
+          import concurrent.futures, collections, re, urllib.request
           from aioquic.asyncio.client import connect
           from aioquic.quic.configuration import QuicConfiguration
 
@@ -80,7 +81,28 @@ jobs:
                   return "RU188"
               if values == {"89.125.90.101"}:
                   return "DE89"
+              if values & {INGRESS, "89.125.90.101"}:
+                  return "mixed_A"
               return "other_A" if values else "empty"
+
+          def audit_google_search_domains():
+              with urllib.request.urlopen("https://www.google.com/supported_domains", timeout=10) as response:
+                  roots = sorted(set(response.read(65536).decode("ascii").split()))
+              if not 100 <= len(roots) <= 400 or not all(re.fullmatch(r"\.google(?:\.[a-z]{2,4}){1,2}", r) for r in roots):
+                  raise ValueError("unexpected format of Google's published search domains")
+              def observe(root):
+                  host = "www" + root
+                  for attempt in range(2):
+                      try:
+                          return host, dns_answer(host)
+                      except Exception as exc:
+                          if attempt == 1:
+                              return host, type(exc).__name__
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                  observations = list(pool.map(observe, roots))
+              for host, result in observations:
+                  print("regional_search", host, result)
+              print("regional_totals", len(roots), dict(collections.Counter(result for _, result in observations)))
 
           async def main():
               tasks = []
@@ -94,4 +116,5 @@ jobs:
                       tasks.append(sample(f"{path} STUN {port}", asyncio.to_thread(stun, port, path)))
               await asyncio.gather(*tasks)
           asyncio.run(main())
+          audit_google_search_domains()
           PY
