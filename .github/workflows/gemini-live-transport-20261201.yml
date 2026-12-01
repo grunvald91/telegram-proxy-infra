@@ -15,9 +15,10 @@ jobs:
           set -eu
           python3 -m venv "$RUNNER_TEMP/gemini-probe"
           py="$RUNNER_TEMP/gemini-probe/bin/python"
-          "$py" -m pip -q install --only-binary=:all: aioquic==1.2.0
+          "$py" -m pip -q install --only-binary=:all: aioquic==1.2.0 dnspython==2.7.0
           "$py" - <<'PY'
           import asyncio, os, socket, ssl, struct
+          import dns.message, dns.query, dns.rcode
           from aioquic.asyncio.client import connect
           from aioquic.quic.configuration import QuicConfiguration
 
@@ -25,7 +26,11 @@ jobs:
           ORIGIN = "stun.l.google.com"
 
           def target(host, path):
-              return INGRESS if path == "via_RU188" else socket.gethostbyname(host)
+              if path == "via_RU188":
+                  return INGRESS
+              if path == "via_DE89":
+                  return "89.125.90.101"
+              return socket.gethostbyname(host)
 
           def tcp(host, path):
               with socket.create_connection((target(host, path), 443), timeout=6) as sock:
@@ -65,9 +70,23 @@ jobs:
                   result = type(exc).__name__
               print(name, result, flush=True)
 
+          def dns_answer(host):
+              msg = dns.message.make_query(host, "A")
+              reply = dns.query.tls(msg, INGRESS, server_hostname="dns.mnebyvpn.site", timeout=6)
+              values = {item.address for rr in reply.answer if rr.rdtype == 1 for item in rr}
+              if reply.rcode() != 0:
+                  return dns.rcode.to_text(reply.rcode())
+              if values == {INGRESS}:
+                  return "RU188"
+              if values == {"89.125.90.101"}:
+                  return "DE89"
+              return "other_A" if values else "empty"
+
           async def main():
               tasks = []
-              for path in ("direct_control", "via_RU188"):
+              for host in ("gemini.google.com", "generativelanguage.googleapis.com", "proactivebackend-pa.googleapis.com", "geller-pa.googleapis.com", "assistant.google.com", "accounts.google.com", "instantmessaging-pa.googleapis.com", "www.gstatic.com", "lh3.googleusercontent.com", "stun.l.google.com", "mtalk.google.com", "flow-content.google", "gemini.google", "meet.google.com", "www.google.co.uk", "www.google.de", "www.google.ge", "www.google.ru", "www.google.fr", "youtubei.googleapis.com", "www.youtube.com", "firebaseinstallations.googleapis.com", "www.googleadservices.com", "edgedl.me.gvt1.com", "example.org"):
+                  tasks.append(sample(f"shared_DoT A {host}", asyncio.to_thread(dns_answer, host)))
+              for path in ("direct_control", "via_RU188", "via_DE89"):
                   for host in ("gemini.google.com", "generativelanguage.googleapis.com"):
                       tasks.append(sample(f"{path} TCP {host}", asyncio.to_thread(tcp, host, path)))
                       tasks.append(sample(f"{path} QUIC {host}", quic(host, path)))
