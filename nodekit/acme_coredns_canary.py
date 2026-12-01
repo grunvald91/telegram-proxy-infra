@@ -35,6 +35,7 @@ if __name__ == "__main__":
 import acme_exchange as ex
 import acme_local_csr as local
 import acme_tls_install as tls
+import dns_writer as writer
 
 PORT = 18853
 BINARY = Path("/opt/coredns/coredns")
@@ -218,7 +219,12 @@ def read_name(packet, start):
             if len(result) > 253:
                 raise CanaryError("Oversized DNS name")
             return result, end if end is not None else pos
-        labels.append(packet[pos:pos+n].decode("ascii"))
+        label = packet[pos:pos+n].decode("ascii")
+        # A wire label containing a literal dot must not be interpreted
+        # as two separate labels by the textual equality check below.
+        if not label.isascii() or not all(c.isalnum() or c == "-" for c in label):
+            raise CanaryError("Unexpected DNS label characters")
+        labels.append(label)
         pos += n
     raise CanaryError("Excessive DNS name depth")
 
@@ -227,7 +233,7 @@ def parse_answer(packet, query_id, host, expected_ip):
     if not 12 <= len(packet) <= 4096:
         raise CanaryError("Invalid DNS response size")
     ident, flags, qd, an, ns, ar = struct.unpack_from(">HHHHHH", packet)
-    if (ident != query_id or not flags & 0x8000 or flags & 0x7a0f
+    if (ident != query_id or flags & 0x8180 != 0x8180 or flags & 0x7a4f
             or qd != 1 or not 1 <= an <= 16 or ns or ar):
         raise CanaryError("Unexpected DNS response header")
     question, offset = read_name(packet, 12)
@@ -250,9 +256,14 @@ def parse_answer(packet, query_id, host, expected_ip):
         raise CanaryError("DNS result differs from approved intent")
 
 
-def receive(sock, size):
+def receive(sock, size, *, deadline=None):
+    deadline = time.monotonic() + 4 if deadline is None else deadline
     data = bytearray()
     while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CanaryError("DNS TLS receive deadline exceeded")
+        sock.settimeout(remaining)
         chunk = sock.recv(size - len(data))
         if not chunk:
             raise CanaryError("Truncated TLS DNS stream")
@@ -271,10 +282,11 @@ def probe(host, ip, leaf_sha):
             if local.sha(stream.getpeercert(binary_form=True)) != leaf_sha:
                 raise CanaryError("Served TLS leaf differs from selected generation")
             stream.sendall(struct.pack(">H", len(wire)) + wire)
-            size = struct.unpack(">H", receive(stream, 2))[0]
+            deadline = time.monotonic() + 4
+            size = struct.unpack(">H", receive(stream, 2, deadline=deadline))[0]
             if not 12 <= size <= 4096:
                 raise CanaryError("Invalid DNS frame length")
-            parse_answer(receive(stream, size), query_id, host, ip)
+            parse_answer(receive(stream, size, deadline=deadline), query_id, host, ip)
 
 
 def callback(node, identity, base_ip, wildcard_ip, *, run=systemctl, health=probe,
@@ -307,7 +319,11 @@ def callback(node, identity, base_ip, wildcard_ip, *, run=systemctl, health=prob
                     raise CanaryError("CoreDNS not running")
                 health(host, base_ip, record["leaf_sha256"])
                 health(secrets.token_hex(6) + "." + host, wildcard_ip, record["leaf_sha256"])
-                return status(node, run=run) == "running"
+                if status(node, run=run) != "running":
+                    raise CanaryError("CoreDNS stopped after DNS probe")
+                if local.private_read(node / tls.STORE / "coredns" / "Corefile", 16384) != corefile(generation):
+                    raise CanaryError("CoreDNS configuration drift after probe")
+                return True
             except (OSError, ValueError, UnicodeError):
                 pause(0.5)
         return False
@@ -327,11 +343,18 @@ def activate(root, spec, pin, generation, base_ip, wildcard_ip):
     expected = dict(identity, schema_version=1, canary_allowed=True,
                     base_ipv4=checked_ip(base_ip), wildcard_ipv4=checked_ip(wildcard_ip),
                     public_listener_allowed=False)
-    if approval != expected or approval.get("canary_allowed") is not True:
+    if (approval != expected or type(approval.get("schema_version")) is not int
+            or approval.get("canary_allowed") is not True
+            or approval.get("public_listener_allowed") is not False):
         raise CanaryError("Explicit local canary authorization required")
-    status(node)
-    return tls.activate(root, spec, pin, generation,
-                        reload_verify=callback(node, identity, base_ip, wildcard_ip))
+    # All regional instances share the same port. Serialize across nodes,
+    # not just per certificate store; never operate on another node's unit.
+    with writer.locked(Path(root)) as lock:
+        if lock is None:
+            return {"status": "WAIT_CANARY_LOCK", "published": False}
+        status(node)
+        return tls.activate(root, spec, pin, generation,
+                            reload_verify=callback(node, identity, base_ip, wildcard_ip))
 
 def main():
     # Fixed local invocation, never exposed in the staging SSH protocol.
