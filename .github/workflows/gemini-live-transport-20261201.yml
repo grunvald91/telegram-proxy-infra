@@ -1,0 +1,78 @@
+name: Gemini public transport comparison
+on:
+  push:
+    branches: [diagnostics/gemini-live-transport-20261201]
+    paths: ['.github/workflows/gemini-live-transport-20261201.yml']
+permissions: {}
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Compare verified QUIC and TCP TLS handshakes and STUN binding replies
+        shell: bash
+        run: |
+          set -eu
+          python3 -m venv "$RUNNER_TEMP/gemini-probe"
+          py="$RUNNER_TEMP/gemini-probe/bin/python"
+          "$py" -m pip -q install --only-binary=:all: aioquic==1.2.0
+          "$py" - <<'PY'
+          import asyncio, os, socket, ssl, struct
+          from aioquic.asyncio.client import connect
+          from aioquic.quic.configuration import QuicConfiguration
+
+          INGRESS = "188.120.254.223"
+          ORIGIN = "stun.l.google.com"
+
+          def target(host, path):
+              return INGRESS if path == "via_RU188" else socket.gethostbyname(host)
+
+          def tcp(host, path):
+              with socket.create_connection((target(host, path), 443), timeout=6) as sock:
+                  with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+                      return tls.version()
+
+          def stun(port, path):
+              cookie = 0x2112A442
+              tid = os.urandom(12)
+              req = struct.pack("!HHI12s", 1, 0, cookie, tid)
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                  sock.settimeout(2)
+                  sock.connect((target(ORIGIN, path), port))
+                  for _ in range(2):
+                      sock.send(req)
+                      try:
+                          data = sock.recv(2048)
+                      except TimeoutError:
+                          continue
+                      if len(data) >= 20:
+                          kind, size, magic, reply_id = struct.unpack("!HHI12s", data[:20])
+                          if (kind, size, magic, reply_id) == (0x101, len(data)-20, cookie, tid):
+                              return "binding_success"
+                      return "unexpected_reply"
+                  return "timeout"
+
+          async def quic(host, path):
+              config = QuicConfiguration(is_client=True, alpn_protocols=["h3"], server_name=host, idle_timeout=5)
+              config.load_verify_locations(cafile=ssl.get_default_verify_paths().cafile)
+              async with connect(target(host, path), 443, configuration=config) as protocol:
+                  return "verified_handshake"
+
+          async def sample(name, operation):
+              try:
+                  result = await asyncio.wait_for(operation, timeout=9)
+              except Exception as exc:
+                  result = type(exc).__name__
+              print(name, result, flush=True)
+
+          async def main():
+              tasks = []
+              for path in ("direct_control", "via_RU188"):
+                  for host in ("gemini.google.com", "generativelanguage.googleapis.com"):
+                      tasks.append(sample(f"{path} TCP {host}", asyncio.to_thread(tcp, host, path)))
+                      tasks.append(sample(f"{path} QUIC {host}", quic(host, path)))
+                  for port in (19302, 3478):
+                      tasks.append(sample(f"{path} STUN {port}", asyncio.to_thread(stun, port, path)))
+              await asyncio.gather(*tasks)
+          asyncio.run(main())
+          PY
