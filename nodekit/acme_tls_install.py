@@ -249,6 +249,12 @@ def rollback(store, journal, identity, callback):
     select(store, old)
     if not reload_and_verify(callback, store, old, previous):
         return {"status": "ROLLBACK_UNCONFIRMED", "published": False}
+    if old is not None:
+        try:
+            if inspect_bundle(store, old, identity) != previous:
+                raise InstallError("Rollback generation changed")
+        except (OSError, ValueError):
+            return {"status": "ROLLBACK_UNCONFIRMED", "published": False}
     (store / PENDING).unlink()
     local.fsync_dir(store)
     return {"status": "ROLLED_BACK", "generation": old, "published": False}
@@ -296,7 +302,11 @@ def activate(root, spec, pin, generation, *, reload_verify):
         previous = None if old is None else inspect_bundle(store, old, identity)
         if old == generation:
             if reload_and_verify(reload_verify, store, generation, new):
-                return {"status": "UNCHANGED_VERIFIED", "generation": generation, "published": False}
+                try:
+                    if inspect_bundle(store, generation, identity) == new:
+                        return {"status": "UNCHANGED_VERIFIED", "generation": generation, "published": False}
+                except (OSError, ValueError):
+                    pass
             return {"status": "HEALTH_UNCONFIRMED", "published": False}
         if previous is not None and new["not_after"] <= previous["not_after"]:
             raise InstallError("Replacement certificate does not extend expiry")
