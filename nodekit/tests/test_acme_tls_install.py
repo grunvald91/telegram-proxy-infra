@@ -170,6 +170,28 @@ class AtomicTLSTests(unittest.TestCase):
                 m.nodekit, "_promote_stage_noreplace", side_effect=promote):
             self.prepare(self.signed())
 
+    def test_rollback_callback_cannot_acknowledge_damaged_old_bundle(self):
+        old = self.prepare(self.signed())
+        self.activate(old)
+        new = self.prepare(self.signed(days=60))
+        def damage_old(path, record):
+            if path.name == new:
+                return False
+            pem = path / "fullchain.pem"
+            pem.write_bytes(pem.read_bytes() + b"\n")
+            return True
+        self.assertEqual(self.activate(new, damage_old)["status"], "ROLLBACK_UNCONFIRMED")
+        self.assertTrue((self.store / m.PENDING).exists())
+
+    def test_unchanged_callback_cannot_acknowledge_damaged_bundle(self):
+        generation = self.prepare(self.signed())
+        self.activate(generation)
+        def damage(path, record):
+            pem = path / "fullchain.pem"
+            pem.write_bytes(pem.read_bytes() + b"\n")
+            return True
+        self.assertEqual(self.activate(generation, damage)["status"], "HEALTH_UNCONFIRMED")
+
     def test_existing_legacy_tls_not_modified(self):
         legacy = self.node / "tls"
         legacy.mkdir(mode=0o700)
