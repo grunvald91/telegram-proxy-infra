@@ -3,6 +3,7 @@ import ssl
 import struct
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from pathlib import Path
@@ -33,6 +34,26 @@ class DNSProofTests(unittest.TestCase):
                      packet()+b"x", packet()[:-1]):
             with self.subTest(data=data), self.assertRaises(m.CanaryError):
                 m.parse_answer(data, ID, HOST, IP)
+
+    def test_wire_label_with_literal_dot_is_not_same_name(self):
+        disguised = bytes([len(HOST)]) + HOST.encode("ascii") + b"\0"
+        with self.assertRaises(m.CanaryError):
+            m.parse_answer(packet(owner=disguised), ID, HOST, IP)
+
+    def test_response_requires_recursion_and_reserved_bit_clear(self):
+        for flags in (0x8100, 0x8080, 0x81c0):
+            with self.subTest(flags=flags), self.assertRaises(m.CanaryError):
+                m.parse_answer(packet(flags=flags), ID, HOST, IP)
+
+    def test_receive_absolute_deadline(self):
+        class SlowStream:
+            def settimeout(self, value):
+                pass
+            def recv(self, size):
+                return b"x"
+        with patch.object(m.time, "monotonic", side_effect=[0, 2, 5]):
+            with self.assertRaises(m.CanaryError):
+                m.receive(SlowStream(), 3)
 
     def test_invalid_compression(self):
         with self.assertRaises(m.CanaryError):
@@ -77,7 +98,8 @@ class ServiceTests(unittest.TestCase):
 
     def test_start_restart_and_rollback_only_managed_unit(self):
         with patch.object(m, "status", side_effect=self.state_of), patch.object(
-                m, "verify_binary"), patch.object(m, "put_corefile") as config:
+                m, "verify_binary"), patch.object(m, "put_corefile") as config, patch.object(
+                local, "private_read", return_value=m.corefile(self.generation)):
             callback = self.callback()
             self.assertTrue(callback(self.generation, self.record))
             self.assertTrue(callback(self.generation, self.record))
@@ -97,6 +119,12 @@ class ServiceTests(unittest.TestCase):
         with patch.object(m, "status", side_effect=self.state_of), patch.object(
                 m, "verify_binary"), patch.object(m, "put_corefile"):
             self.assertFalse(self.callback(fail)(self.generation, self.record))
+
+    def test_config_drift_after_probe_not_acknowledged(self):
+        with patch.object(m, "status", side_effect=self.state_of), patch.object(
+                m, "verify_binary"), patch.object(m, "put_corefile"), patch.object(
+                local, "private_read", return_value=b"changed"):
+            self.assertFalse(self.callback()(self.generation, self.record))
 
     def test_foreign_unit_rejected(self):
         with patch.object(m, "trusted_file", return_value=b"unexpected"):
