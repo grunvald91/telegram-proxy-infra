@@ -93,6 +93,13 @@ def config_for(root, country):
 
 
 def build_ca(regional, config):
+    return build_reviewed_ca(regional, config, issuance.STAGING)
+
+
+def build_reviewed_ca(regional, config, directory_url):
+    if directory_url not in (issuance.STAGING, issuance.PRODUCTION):
+        raise SchedulerError("Unapproved ACME environment")
+    driver.checked_url(config["account_uri"], directory_url)
     for package in PACKAGES:
         if importlib.metadata.version(package) != config["versions"][package]:
             raise SchedulerError("ACME dependency version differs")
@@ -112,7 +119,7 @@ def build_ca(regional, config):
         raise SchedulerError("Reviewed RSA staging account required")
     class StagingNetwork(client.ClientNetwork):
         def _send_request(self, method, url, *args, **kwargs):
-            driver.staging_url(url)
+            driver.checked_url(url, directory_url)
             kwargs["allow_redirects"] = False
             kwargs["verify"] = "/etc/ssl/certs/ca-certificates.crt"
             response = super()._send_request(method, url, *args, **kwargs)
@@ -125,8 +132,9 @@ def build_ca(regional, config):
     # property. Bind it to the OS CA bundle explicitly.
     net.verify_ssl = "/etc/ssl/certs/ca-certificates.crt"
     net.session.trust_env = False
-    directory = client.ClientV2.get_directory(issuance.STAGING, net)
-    return driver.StagingDriver(client.ClientV2(directory, net))
+    directory = client.ClientV2.get_directory(directory_url, net)
+    cls = driver.StagingDriver if directory_url == issuance.STAGING else driver.ProductionDriver
+    return cls(client.ClientV2(directory, net))
 
 
 def build_api(regional, config):
