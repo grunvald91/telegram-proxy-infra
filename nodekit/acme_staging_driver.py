@@ -6,17 +6,24 @@ deployment concerns. No CLI, no production CA, no key transport.
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from acme_issuance import CAError, STAGING
+from acme_issuance import CAError, STAGING, PRODUCTION
 from tls_stage import MIN_REMAINING_SECONDS
 
 HOST = "acme-staging-v02.api.letsencrypt.org"
 
 
 def staging_url(url):
+    return checked_url(url, STAGING)
+
+
+def checked_url(url, directory):
+    if directory not in (STAGING, PRODUCTION):
+        raise CAError("Unapproved ACME origin")
+    host = urlsplit(directory).netloc
     if not isinstance(url, str) or not 1 <= len(url) <= 2048:
         raise CAError("Invalid ACME resource URL")
     parts = urlsplit(url)
-    if (parts.scheme != "https" or parts.netloc != HOST or not parts.path.startswith("/")
+    if (parts.scheme != "https" or parts.netloc != host or not parts.path.startswith("/")
             or parts.query or parts.fragment):
         raise CAError("Unexpected ACME resource origin")
     return url
@@ -65,6 +72,9 @@ def validate_staging_certificate(csr_pem, pem, host):
 class StagingDriver:
     directory_url = STAGING
 
+    def url(self, url):
+        return checked_url(url, self.directory_url)
+
     def __init__(self, client):
         from acme import messages, challenges, errors
         self.client = client
@@ -72,8 +82,8 @@ class StagingDriver:
         self.challenges = challenges
         self.errors = errors
         for key in ("newNonce", "newAccount", "newOrder"):
-            staging_url(client.directory[key])
-        self.account_id = staging_url(client.net.account.uri)
+            self.url(client.directory[key])
+        self.account_id = self.url(client.net.account.uri)
 
     def call(self, operation, *args):
         import requests
@@ -86,13 +96,13 @@ class StagingDriver:
         # ACME POST-as-GET is the protocol read method; no mutation intended.
         # python-acme exposes this as an internal method; pin and test the
         # distro library version before connecting a real account.
-        return self.call(self.client._post_as_get, staging_url(url))
+        return self.call(self.client._post_as_get, self.url(url))
 
     def load(self, ref):
         raw = self.get(ref).json()
         if not isinstance(raw, dict):
             raise CAError("Invalid order response")
-        staging_url(raw.get("finalize"))
+        self.url(raw.get("finalize"))
         refs = raw.get("authorizations")
         if not isinstance(refs, list) or len(refs) != 2 or len(set(refs)) != 2:
             raise CAError("Unexpected authorization count")
@@ -123,7 +133,7 @@ class StagingDriver:
                 if len(matches) != 1:
                     raise CAError("Expected one DNS challenge")
                 raw_ch = matches[0]
-                staging_url(raw_ch["url"])
+                self.url(raw_ch["url"])
                 ch = self.messages.ChallengeBody.from_json(raw_ch)
                 _, digest = ch.chall.response_and_validation(self.client.net.key)
                 status = raw_ch["status"]
@@ -138,7 +148,7 @@ class StagingDriver:
 
     def create(self, csr):
         order = self.call(self.client.new_order, csr)
-        return self.read(staging_url(order.uri))
+        return self.read(self.url(order.uri))
 
     def read(self, ref):
         raw, auths = self.load(ref)
@@ -155,7 +165,7 @@ class StagingDriver:
             if row["status"] != "pending" or row["digest"] != digest or raw["status"] != "pending":
                 raise CAError("Challenge changed before submission")
             raw_ch = next(ch for ch in auth["challenges"] if ch["type"] == "dns-01")
-            staging_url(raw_ch["url"])
+            self.url(raw_ch["url"])
             ch = self.messages.ChallengeBody.from_json(raw_ch)
             response, confirmed_digest = ch.chall.response_and_validation(self.client.net.key)
             if confirmed_digest != digest:
@@ -177,3 +187,7 @@ class StagingDriver:
         if raw["status"] != "valid":
             raise CAError("Order not valid")
         return self.get(raw.get("certificate")).content
+
+
+class ProductionDriver(StagingDriver):
+    directory_url = PRODUCTION
