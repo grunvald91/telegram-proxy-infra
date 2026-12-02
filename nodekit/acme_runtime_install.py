@@ -27,7 +27,7 @@ FILES = (
     "fleet_plan.py", "fleet_host_trust.py", "dns_plan.py", "dns_verify.py",
     "dns_writer.py", "dns_yandex.py", "dns_acme_txt.py", "acme_local_csr.py",
     "acme_exchange.py", "acme_issuance.py", "acme_staging_driver.py",
-    "acme_renewal.py", "acme_tls_install.py", "acme_scheduler.py", "acme_coredns_canary.py",
+    "acme_renewal.py", "acme_tls_install.py", "acme_scheduler.py", "acme_coredns_canary.py", "acme_production.py",
 )
 
 
