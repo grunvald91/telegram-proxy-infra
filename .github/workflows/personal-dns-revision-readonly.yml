@@ -1,0 +1,31 @@
+name: Inspect installed Smart DNS gateway core revisions
+on:
+  push:
+    branches: [diagnostics/gemini-live-transport-20261201]
+    paths: ['.github/workflows/personal-dns-revision-readonly.yml']
+permissions: {contents: read}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compare module fingerprints and identify the installed file source
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -eu
+          command -v sshpass >/dev/null || sudo apt-get -qq install -y sshpass >/dev/null
+          sshpass -e ssh -T -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null root@188.120.254.223 'python3 -B -' <<'PY'
+          import hashlib, json, subprocess
+          path = "/srv/mnebyvpn/packages/dns-policy/src/personal-dot-gateway-core.ts"
+          for name in ("mnebydns-personal-dot-private", "mnebydns-personal-dot"):
+              def docker(*args):
+                  return subprocess.check_output(["docker", *args], timeout=6)
+              raw = docker("exec", name, "cat", path)
+              mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", name))
+              covering = [m for m in mounts if path == m["Destination"] or path.startswith(m["Destination"].rstrip("/") + "/")]
+              kind = "image" if not covering else ("bind-file" if any(m["Destination"] == path for m in covering) else "mounted-directory")
+              print(name, "module_sha256="+hashlib.sha256(raw).hexdigest(), "installed_via="+kind)
+          PY
