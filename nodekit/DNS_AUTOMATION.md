@@ -475,3 +475,53 @@ Production CA issuance/delivery, authorization of active customer
 services, actual live staging and clean-VPS end-to-end testing remain
 necessary. Do not deploy the canary as a public resolver or treat it as
 proof that the existing customer service has switched certificates.
+
+## Stage 14: explicitly approved production ACME preparation
+
+The production entry reuses the same DNS-01 order state machine, with
+a separate directory origin and a separate durable order journal.
+The public staging entry still rejects the production CA. The CA
+network client enforces the exact environment's HTTPS origin and
+disables redirects and implicit proxies.
+
+Before requesting a production order, the controller must have a
+successful, unexpired staging generation for the same approved node,
+CSR, inventory, DNS intent, nameserver set and provider zone. The
+staging configuration must be explicitly disabled; production takes
+the same scheduler lock, so the two managed flows cannot run together.
+Production independently verifies DNS A/wildcard propagation, and the
+target must sign a fresh production-csr receipt after checking a
+root-private production-acme-approval.json with exact node identity,
+schema_version=1, production_issuance_allowed=true and
+activation_enabled=false. A production account must already exist.
+
+The controller entry is acme_production.py <cc>, invoked from the
+reviewed isolated runtime on RU188 using Python -IB. Its separate
+private root is /root/mnebyvpn-controller/acme-production/<cc>.
+The config.json fields are the staging scheduler configuration fields
+with environment=production, production account URI/key and dependency
+versions, plus production_issuance_allowed=true and the exact
+staging_certificate_sha256. The fleet, dns-intent, account registration,
+IAM token and SSH credential are stored separately from staging.
+No credentials are included in source or logs. No production timer
+is provided. Repeat a tick with unchanged approval after a transient
+failure; the journal prevents creating a second order after an
+ambiguous newOrder result.
+
+A completed order requires the existing TXT cleanup and a trusted
+certificate chain for both names. The new signed production-stage
+exchange verifies the CSR, exact SANs, key and certificate fingerprints,
+time validity and system CA trust on both controller and VPS. Only the
+public CSR and certificate travel over SSH. The target uses the existing
+immutable TLS preparation function; it does not select or activate a
+certificate. The controller durably records the signed public receipt,
+then reports recorded preparation on subsequent calls rather than
+claiming a fresh live health proof or creating a new order.
+
+The tests cover real local CSR, Ed25519 signatures and disposable CA
+chain validation, separate environment order journals, staged evidence
+and approval guards, and mocked CA/provider operations. No actual CA
+account, DNS mutation, SSH session, unit installation or public listener
+has been exercised. Initial production issuance/preparation only:
+production renewal scheduling, automatic activation, active-node
+authorization and clean VPS end-to-end testing remain separate gates.
