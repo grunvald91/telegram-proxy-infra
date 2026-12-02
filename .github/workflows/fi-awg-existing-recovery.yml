@@ -1,3 +1,4 @@
+# 2026-12-02: authorized guarded restoration after live audit 46901281798 (AWG failed, watchdog inactive, interface absent). Existing pinned identities, offline tests, ledger checks and rollback unchanged. Local restoration is not external E2E proof.
 name: FI217 guarded recovery of existing AWG services
 "on":
   pull_request:
