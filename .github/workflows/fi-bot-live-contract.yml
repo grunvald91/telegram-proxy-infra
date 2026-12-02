@@ -1,14 +1,16 @@
 name: FI live Telegram and website issuance contract
 "on":
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
     paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   push:
-    branches: [main]
+    branches: [main, test/fi-web-dns-live-contract-20261202]
     paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   workflow_dispatch:
 permissions: {contents: read}
 concurrency:
-  group: mnebyvpn-live-telegram-main
+  group: mnebyvpn-live-telegram-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   offline:
