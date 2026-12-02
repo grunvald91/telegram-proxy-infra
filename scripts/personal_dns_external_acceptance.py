@@ -35,6 +35,7 @@ def profiles():
     a,o,e = (str(uuid.uuid4()) for _ in range(3))
     de,fi = secrets.token_hex(6),secrets.token_hex(6)
     digest = hashlib.sha256(de.encode()).hexdigest()
+    customer.require(customer.sql("SELECT 1;")=="1","unreachable_controller")
     try:
         result = customer.sql(f"""BEGIN;
           INSERT INTO accounts(id) VALUES('{a}');
@@ -81,6 +82,13 @@ def profiles():
 
 
 if __name__=='__main__':
+    for tag, addr in [('DE ingress',customer.RU),('DE exit','89.125.90.101'),('FI',customer.FI)]:
+        for port in (22,443,853):
+            try:
+                with socket.create_connection((addr,port),timeout=4):
+                    print(tag,'TCP',port,'connected',flush=True)
+            except OSError as exc:
+                print(tag,'TCP',port,type(exc).__name__,flush=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         result=pool.map(traces,[(customer.FI,(customer.FI,'FI')),(customer.RU,('89.125.90.101','DE')),('claude.ai',None)])
         counts=list(result)
