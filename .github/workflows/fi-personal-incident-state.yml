@@ -1,0 +1,63 @@
+name: Verify FI signed grant freshness on both nodes and clean the temporary test account
+on:
+  push:
+    branches: [ops/personal-dns-core-20261202]
+    paths: [.github/workflows/fi-personal-incident-state.yml, scripts/fi_personal_incident_state.py]
+permissions: {contents: read}
+concurrency: {group: fi-personal-incident-state, cancel-in-progress: false}
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    environment: node-fi
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read local FI and RU service state and remove only the named synthetic fixture
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]]
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          work=$(mktemp -d "$RUNNER_TEMP/fi-customer-e2e.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null \
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+            -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no \
+            -o ClearAllForwardings=yes -o ControlMaster=no -o PubkeyAuthentication=no \
+            -o PreferredAuthentications=password -o ConnectTimeout=12 -o LogLevel=ERROR \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 \
+            'p=/root/mnebyvpn-controller/fi-known_hosts; test -f "$p" && test ! -L "$p" && test "$(stat -c %u:%a "$p")" = 0:600 && cat "$p"' > "$work/fi-known"
+          python3 - "$work/fi-known" <<'PY'
+          import base64,pathlib,sys
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(data)<512 and data.count(b'\n')==1 and data.endswith(b'\n')
+          name,kind,key=data.decode('ascii').strip().split()
+          assert (name,kind)==('fi.mnebyvpn.site','ssh-ed25519')
+          raw=base64.b64decode(key,validate=True)
+          assert len(raw)==51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          PY
+          export RU_PASSWORD FI_PASSWORD
+          python3 -B - "$work/fi-known" <<'PYCODE'
+          import sys
+          sys.path.insert(0,"nodekit")
+          import fi_external_customer_e2e as canary
+          source=open('scripts/fi_personal_incident_state.py').read()
+          failures=[]
+          for node,role in [(canary.FI,'fi'),(canary.RU,'ru')]:
+              try:
+                  result=canary.ssh(node,"python3 - "+role+" || echo incident_probe_failed",source)
+                  print(role,result,flush=True)
+                  if "incident_probe_failed" in result: failures.append(role)
+              except canary.Blocked as exc:
+                  print(role,exc,flush=True)
+                  failures.append(role)
+          assert not failures
+          PYCODE
