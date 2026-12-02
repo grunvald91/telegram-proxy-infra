@@ -27,10 +27,7 @@ if __name__ == "__main__":
             or os.geteuid() != 0 or install.stat().st_uid != 0
             or install.stat().st_mode & 0o022):
         raise SystemExit(2)
-    for dependency in ("acme_exchange.py", "acme_local_csr.py", "fleet_host_trust.py",
-                       "fleet_plan.py", "nodekit.py", "provision_node.py",
-                       "install_components.py", "tls_stage.py"):
-        path = install / dependency
+    for path in install.iterdir():
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise SystemExit(2)
@@ -278,13 +275,13 @@ def verify_envelope(reply, request, pin):
 
 def remote(request, root=local.ROOT):
     local.require_root()
-    if not isinstance(request, dict) or request.get("action") not in ("csr", "stage"):
+    if not isinstance(request, dict) or request.get("action") not in ("csr", "stage", "production-stage"):
         raise ExchangeError("Unknown exchange action")
     action = request["action"]
     fields = {"action", "spec", "node_identity_sha256", "nonce"}
-    if action == "stage":
+    if action in ("stage", "production-stage"):
         fields |= {"csr_sha256", "certificate_pem"}
-        if "generation" in request:
+        if action == "stage" and "generation" in request:
             fields.add("generation")
             if request["generation"] is None:
                 raise ExchangeError("Missing staging generation")
@@ -299,7 +296,7 @@ def remote(request, root=local.ROOT):
     with tempfile.TemporaryDirectory(prefix=".acme-exchange-", dir=node) as tmp:
         path = Path(tmp) / "spec.json"
         local.write_new(path, encoded(spec))
-        if action == "stage" and not (node / local.DEST).is_dir():
+        if action != "csr" and not (node / local.DEST).is_dir():
             raise ExchangeError("No existing local CSR candidate")
         receipt = dict(local.prepare(path, root), node_identity_sha256=pin)
     verify_csr_receipt(receipt, spec, pin)
@@ -307,6 +304,22 @@ def remote(request, root=local.ROOT):
         return sign_receipt(node, request, receipt)
     if request["csr_sha256"] != receipt["csr_sha256"] or not isinstance(request["certificate_pem"], str):
         raise ExchangeError("Certificate does not address the current CSR")
+    if action == "production-stage":
+        import acme_tls_install as tls
+        approval = local.read_json(node / "production-acme-approval.json", 4096)
+        expected = dict(identity_for(spec, pin), schema_version=1,
+                        production_issuance_allowed=True, activation_enabled=False)
+        if encoded(approval) != encoded(expected):
+            raise ExchangeError("Explicit local production approval required")
+        pem = request["certificate_pem"].encode("ascii")
+        expected = production_receipt(spec, pin, receipt, pem)
+        stored = tls.prepare(root, spec, pin, pem)
+        if (stored.get("status") != "TRUSTED_TLS_PREPARED"
+                or stored.get("generation") != expected["certificate_sha256"]
+                or stored.get("leaf_sha256") != expected["leaf_sha256"]
+                or stored.get("published") is not False):
+            raise ExchangeError("Production preparation not confirmed")
+        return sign_receipt(node, request, expected)
     stored = store_candidate(node, spec, pin, receipt, request["certificate_pem"].encode("ascii"),
                              request.get("generation"))
     return sign_receipt(node, request, stored)
@@ -384,6 +397,37 @@ def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh
         raise ExchangeError("Unexpected remote certificate receipt")
     return reply
 
+
+def production_receipt(spec, pin, csr_receipt, pem):
+    import acme_tls_install as tls
+    fingerprint = verify_certificate(pem, csr_receipt, spec, pin)
+    leaf = tls.verify_public_chain(pem, spec["advertise_host"])
+    return dict(identity_for(spec, pin), schema_version=1,
+                csr_sha256=csr_receipt["csr_sha256"], certificate_sha256=fingerprint,
+                leaf_sha256=leaf, status="PRODUCTION_CERTIFICATE_PREPARED",
+                environment="production", production_certificate=True,
+                activation_enabled=False, published=False)
+
+
+def deliver_production(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh_exchange):
+    entry, spec = fleet_plan.inventory(fleet_root, country)
+    pin = entry["expected_identity_public_sha256"]
+    if (not isinstance(issuance, dict) or issuance.get("status") != "PRODUCTION_CERTIFICATE_READY"
+            or issuance.get("environment") != "production"
+            or issuance.get("production_certificate") is not True
+            or issuance.get("published") is not False or issuance.get("activation_enabled") is not False):
+        raise ExchangeError("Only completed production issuance may be prepared")
+    pem = issuance.get("certificate_pem")
+    expected = production_receipt(spec, pin, receipt, pem)
+    if issuance.get("certificate_sha256") != expected["certificate_sha256"]:
+        raise ExchangeError("Production issuance digest mismatch")
+    request = {"action": "production-stage", "spec": spec, "node_identity_sha256": pin,
+               "csr_sha256": receipt["csr_sha256"], "certificate_pem": pem.decode("ascii"),
+               "nonce": secrets.token_hex(32)}
+    reply = verify_envelope(exchange(entry, private_key, request), request, pin)
+    if encoded(reply) != encoded(expected):
+        raise ExchangeError("Unexpected signed production receipt")
+    return reply
 
 def main():
     if sys.argv[1:] != ["--remote"]:
