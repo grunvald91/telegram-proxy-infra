@@ -54,7 +54,22 @@ jobs:
                       if len(data) >= 20:
                           kind, size, magic, reply_id = struct.unpack("!HHI12s", data[:20])
                           if (kind, size, magic, reply_id) == (0x101, len(data)-20, cookie, tid):
-                              return "binding_success"
+                              offset = 20
+                              while offset + 4 <= len(data):
+                                  attr, length = struct.unpack_from("!HH", data, offset)
+                                  offset += 4
+                                  if offset + length > len(data):
+                                      return "malformed_binding"
+                                  if attr in (0x20, 1) and length == 8 and data[offset+1] == 1:
+                                      ip = struct.unpack_from("!I", data, offset+4)[0]
+                                      if attr == 0x20:
+                                          ip ^= cookie
+                                      if path == "direct_control":
+                                          return "binding_success"
+                                      observed = socket.inet_ntoa(struct.pack("!I", ip))
+                                      return "source_matches_DE89" if observed == "89.125.90.101" else "unexpected_source"
+                                  offset += (length + 3) & ~3
+                              return "missing_mapped_address"
                       return "unexpected_reply"
                   return "timeout"
 
@@ -116,5 +131,4 @@ jobs:
                       tasks.append(sample(f"{path} STUN {port}", asyncio.to_thread(stun, port, path)))
               await asyncio.gather(*tasks)
           asyncio.run(main())
-          audit_google_search_domains()
           PY
