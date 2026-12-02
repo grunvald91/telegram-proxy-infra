@@ -1,0 +1,27 @@
+name: Verify public personal links and isolate Finnish TLS failures
+on:
+  push:
+    branches: [ops/personal-dns-core-20261202]
+    paths:
+      - .github/workflows/personal-dns-core-acceptance.yml
+      - scripts/personal_dns_external_acceptance.py
+permissions:
+  contents: read
+concurrency:
+  group: personal-dot-external-acceptance
+  cancel-in-progress: false
+jobs:
+  public:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verified TLS controls and temporary DE and FI subscription
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          command -v sshpass >/dev/null || sudo apt-get -qq install -y sshpass
+          python3 -B scripts/personal_dns_external_acceptance.py
