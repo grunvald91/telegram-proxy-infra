@@ -384,3 +384,94 @@ callback and re-inspects the selected bundle before clearing the
 journal; drift triggers rollback. These are offline checks only; the
 production CA delivery, actual service reload/probe callback, and
 scheduler remain unimplemented.
+
+## Stage 12: opt-in RU188 staging runner and Nodekit runtime
+
+The existing main-only fleet bootstrap workflow now has an explicit
+`acme-runtime` phase for an independently pinned, unpublished node.
+It installs only an immutable, root-owned code bundle under
+`/opt/mnebyvpn-nodekit/acme-runtime`; the installer validates syntax and
+refuses different existing code. The auto/bootstrap/certificate modes
+and legacy Certbot hook paths remain unchanged. No service is started.
+The controller role uses the same installer after its existing RU188
+identity guard. Transfer only reviewed source files, never credentials.
+
+The staging-only scheduler is the single entry for managed orders. It
+requires separate owner-reviewed config and private inputs in
+`/root/mnebyvpn-controller/acme-scheduler/<cc>/`:
+
+- config.json: exact schema_version=1, country (lowercase), environment
+  "staging", enabled=true, dns_write_approved=true, zone_id,
+  nameservers (reviewed absolute names), account_uri (staging),
+  account_key_sha256 (digest of the exact JWK file), versions (exact
+  installed distribution versions of acme, josepy, cryptography, requests).
+- fleet/<cc>.json and dns-intent/<cc>.json: reviewed matching inventory
+  and intent with independently pinned node identity; no automatic
+  discovery or trust-on-first-use for ACME exchange.
+- account.jwk.json: already registered RSA staging account private JWK;
+  registration.json: matching python-acme RegistrationResource.
+- dns.iam-token: current narrowly scoped Yandex Cloud IAM token, refreshed
+  atomically by a separately approved credential manager.
+- node-ssh.key: existing restricted SSH credential; pinned host registry
+  must already exist. Never commit any of these credentials.
+
+The controller directories acme-scheduler, acme-renewal and dns-writer
+must be root-only and precreated. The first tick authenticates the
+target, proves delegation, reconciles the approved base/wildcard A records
+through the existing writer, requires independent propagation proof,
+then invokes renewal.tick. Later ticks resume the existing renewal
+journal instead of invoking the A writer during an in-flight TXT
+operation. Idle/blocked ticks avoid external CA sessions. A legacy direct
+order blocks initial writes. The ACME network restricts resource URLs to
+the staging origin, disables redirects and implicit proxies, and uses
+the system CA bundle. No production CA path is enabled.
+
+The templates in nodekit/systemd are provided for reviewed installation
+on RU188 only. They are NOT installed or enabled by the workflow.
+They invoke the fixed isolated Python runtime every five minutes with
+a bounded timeout; the durable renewal policy determines actual work.
+The scheduler logs only an allowlisted status and nonpublication flags.
+No account creation, token refresh, key authorization, NS migration,
+or real CA/SSH/DNS invocation has been performed by this PR.
+Dependencies must be verified on the target OS before enabling the unit;
+the offline tests substitute the network clients. Source API reference:
+https://acme-python.readthedocs.io/en/stable/api/client.html .
+
+Remaining: real staging account/credential and clean VPS validation,
+authenticated production CA issuance/delivery, service-specific
+CoreDNS reload and actual served fingerprint/DNS response proof with
+rollback, active-node renewal authorization, and the final full
+three-service bootstrap. Do not select or publish the staging certificate.
+
+## Stage 13: isolated CoreDNS TLS selection and real protocol proof
+
+The new acme_coredns_canary module connects the existing TLS transaction
+to a fixed, separate systemd instance. It is not the existing customer
+CoreDNS service. The template is intentionally inactive and must be
+reviewed and installed separately; it binds only 127.0.0.1:18853 with no
+personal routes. The runtime installer includes the new module. The
+root-only invocation requires an identical unpublished node spec,
+independently approved identity, prepared trusted TLS generation, and
+root-private wildcard-canary-approval.json with exact schema_version=1,
+node_id, hostname, spec_sha256, node_identity_sha256, canary_allowed=true,
+base_ipv4, wildcard_ipv4, public_listener_allowed=false.
+
+The callback verifies the staged CoreDNS binary digest, exact installed
+unit, no systemd drop-ins and no pending daemon reload. It writes the
+isolated Corefile atomically, pinning both files to the same immutable
+generation. Only this dedicated instance may be started/restarted/stopped.
+A foreign listener is never killed. It verifies a fresh trusted TLS
+session, exact served leaf DER SHA-256, hostname, and a strictly parsed
+DNS A answer for both the base domain and random 12-character wildcard
+hostname, comparing exact approved IPv4 addresses. Failure returns to
+the existing journaled rollback flow; the same callback verifies the
+old generation, or stops the dedicated instance on initial failure.
+Public listeners, existing Certbot hooks and nginx stay unchanged.
+
+Offline tests include an actual local TLS socket with a disposable trust
+anchor and DNS wire frames, plus mocked service control. Neither a real
+CoreDNS instance nor systemd on a VPS is exercised in these tests.
+Production CA issuance/delivery, authorization of active customer
+services, actual live staging and clean-VPS end-to-end testing remain
+necessary. Do not deploy the canary as a public resolver or treat it as
+proof that the existing customer service has switched certificates.
