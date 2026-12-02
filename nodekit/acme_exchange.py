@@ -273,9 +273,17 @@ def verify_envelope(reply, request, pin):
     return reply["receipt"]
 
 
+def production_approval(node, spec, pin):
+    approval = local.read_json(node / "production-acme-approval.json", 4096)
+    expected = dict(identity_for(spec, pin), schema_version=1,
+                    production_issuance_allowed=True, activation_enabled=False)
+    if encoded(approval) != encoded(expected):
+        raise ExchangeError("Explicit local production approval required")
+
+
 def remote(request, root=local.ROOT):
     local.require_root()
-    if not isinstance(request, dict) or request.get("action") not in ("csr", "stage", "production-stage"):
+    if not isinstance(request, dict) or request.get("action") not in ("csr", "stage", "production-csr", "production-stage"):
         raise ExchangeError("Unknown exchange action")
     action = request["action"]
     fields = {"action", "spec", "node_identity_sha256", "nonce"}
@@ -292,6 +300,8 @@ def remote(request, root=local.ROOT):
     pin = request["node_identity_sha256"]
     identity_for(spec, pin)
     node = verify_node_identity(Path(root), spec, pin)
+    if action.startswith("production-"):
+        production_approval(node, spec, pin)
     # No externally supplied filenames. Reuse local generation guard.
     with tempfile.TemporaryDirectory(prefix=".acme-exchange-", dir=node) as tmp:
         path = Path(tmp) / "spec.json"
@@ -300,17 +310,12 @@ def remote(request, root=local.ROOT):
             raise ExchangeError("No existing local CSR candidate")
         receipt = dict(local.prepare(path, root), node_identity_sha256=pin)
     verify_csr_receipt(receipt, spec, pin)
-    if action == "csr":
+    if action in ("csr", "production-csr"):
         return sign_receipt(node, request, receipt)
     if request["csr_sha256"] != receipt["csr_sha256"] or not isinstance(request["certificate_pem"], str):
         raise ExchangeError("Certificate does not address the current CSR")
     if action == "production-stage":
         import acme_tls_install as tls
-        approval = local.read_json(node / "production-acme-approval.json", 4096)
-        expected = dict(identity_for(spec, pin), schema_version=1,
-                        production_issuance_allowed=True, activation_enabled=False)
-        if encoded(approval) != encoded(expected):
-            raise ExchangeError("Explicit local production approval required")
         pem = request["certificate_pem"].encode("ascii")
         expected = production_receipt(spec, pin, receipt, pem)
         stored = tls.prepare(root, spec, pin, pem)
@@ -395,6 +400,17 @@ def deliver(country, fleet_root, private_key, receipt, issuance, *, exchange=ssh
     reply = verify_envelope(exchange(entry, private_key, request), request, pin)
     if reply != expected:
         raise ExchangeError("Unexpected remote certificate receipt")
+    return reply
+
+
+def collect_production(country, fleet_root, private_key, *, exchange=ssh_exchange):
+    entry, spec = fleet_plan.inventory(fleet_root, country)
+    pin = entry["expected_identity_public_sha256"]
+    identity_for(spec, pin)
+    request = {"action": "production-csr", "spec": spec, "node_identity_sha256": pin,
+               "nonce": secrets.token_hex(32)}
+    reply = verify_envelope(exchange(entry, private_key, request), request, pin)
+    verify_csr_receipt(reply, spec, pin)
     return reply
 
 
