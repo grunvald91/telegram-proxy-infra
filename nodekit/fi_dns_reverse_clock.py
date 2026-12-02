@@ -29,7 +29,8 @@ TOLERANCE=4
 
 def guard_host():
     if os.geteuid()!=0:raise ValueError("root_required")
-    for _,name in socket.if_nameindex():
+    for interface in Path("/sys/class/net").iterdir():
+        name = interface.name
         try:
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
                 value=fcntl.ioctl(sock.fileno(),0x8915,struct.pack("256s",name.encode()))
