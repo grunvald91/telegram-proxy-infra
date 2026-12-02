@@ -1,0 +1,53 @@
+name: Deploy verified fail-closed policy to RU188 personal DoT
+on:
+  push:
+    branches: [ops/personal-dns-core-20261202]
+    paths:
+      - scripts/personal_dns_core_rollout.py
+      - .github/workflows/personal-dns-core-release.yml
+permissions:
+  contents: read
+concurrency:
+  group: ru188-personal-dns-core
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 5d5a19f097c3c493a8fa79a88520c0f2f0a0d1b8
+          path: app
+          persist-credentials: false
+      - name: Stage each gateway, check destination egress and retain the previous container
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || sudo apt-get -qq install -y sshpass
+          core=app/packages/dns-policy/src/personal-dot-gateway-core.ts
+          echo "71185abe28ac732efd02c032ee70c2489f71361c1d5f454c25c30a178e450da0  $core" | sha256sum --check
+          tag="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          work="/var/lib/mnebydns-regional-egress/$tag"
+          remote=root@188.120.254.223
+          opts=(-o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null)
+          run_remote() { sshpass -e ssh -T "${opts[@]}" "$remote" "$@"; }
+          run_remote "umask 077 && mkdir -p /var/lib/mnebydns-regional-egress && mkdir -m 700 '$work'"
+          sshpass -e scp "${opts[@]}" "$core" scripts/personal_dns_core_rollout.py scripts/mnebydns-google-de-personal.py scripts/mnebydns-owner-video-private-rollout-20261117.py "$remote:$work/"
+          run_remote "chmod 644 '$work/personal-dot-gateway-core.ts'"
+          for role in legacy private; do
+            run_remote "python3 -B '$work/personal_dns_core_rollout.py' switch $role $tag"
+            if ! python3 scripts/mnebydns_destination_egress.py --ingress 188.120.254.223 --resolver-ip 188.120.254.223 --resolver-sni dns.mnebyvpn.site --exit-ip 89.125.90.101 --country DE; then
+              run_remote "python3 -B '$work/personal_dns_core_rollout.py' rollback $role $tag"
+              exit 1
+            fi
+            run_remote "python3 -B '$work/personal_dns_core_rollout.py' commit $role $tag"
+          done
+          python3 scripts/mnebydns_destination_egress.py --ingress 217.11.167.91 --exit-ip 217.11.167.91 --country FI
