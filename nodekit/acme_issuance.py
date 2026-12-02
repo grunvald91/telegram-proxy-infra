@@ -19,6 +19,7 @@ import dns_acme_txt as txt
 from dns_yandex import ProviderError
 
 STAGING = "https://acme-staging-v02.api.letsencrypt.org/directory"
+PRODUCTION = "https://acme-v02.api.letsencrypt.org/directory"
 ROOT = Path("/root/mnebyvpn-controller/acme-orders")
 STATE = "order.json"
 MAX_STATE = 16384
@@ -114,13 +115,34 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
     A future scheduler must persist the result, handle retry cadence, and
     explicitly retire the completed journal before a new renewal.
     """
+    return _run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
+                     order_root=order_root, writer_root=writer_root,
+                     directory_url=STAGING, check_csr=check_csr,
+                     check_certificate=check_certificate)
+
+
+def _run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
+              *, order_root, writer_root, directory_url, check_csr=None,
+              check_certificate=None):
+    """Internal shared state machine. Production caller supplies mandatory trust checks."""
     from acme_staging_driver import validate_csr, validate_staging_certificate
+    if directory_url not in (STAGING, PRODUCTION):
+        raise ValueError("Unreviewed ACME directory")
+    production = directory_url == PRODUCTION
+    if production and check_certificate is None:
+        raise ValueError("Production certificate trust verification required")
     check_csr = check_csr or validate_csr
     check_certificate = check_certificate or validate_staging_certificate
+    def outcome(status, **extra):
+        if not production:
+            return result(status, **extra)
+        return dict(status=status, environment="production", published=False,
+                    activation_enabled=False,
+                    production_certificate=status == "PRODUCTION_CERTIFICATE_READY", **extra)
     intent = dns_plan.load_intent(country, fleet_root, intent_root)
     host = intent["host"]
-    if ca.directory_url != STAGING:
-        raise ValueError("Only the reviewed ACME staging directory is allowed")
+    if ca.directory_url != directory_url:
+        raise ValueError("ACME directory does not match approved environment")
     if not isinstance(ca.account_id, str) or not 1 <= len(ca.account_id) <= 2048:
         raise ValueError("Registered staging account required")
     if not isinstance(csr_pem, bytes) or not 1 <= len(csr_pem) <= 32768:
@@ -129,12 +151,12 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
     identity = {"schema_version": 1, "node_id": intent["node_id"], "host": host,
                 "csr_sha256": hashlib.sha256(csr_pem).hexdigest(),
                 "account_id": ca.account_id, "zone_id": api._zone_id,
-                "directory": STAGING}
+                "directory": directory_url}
     # Private per-country directory, distinct from the DNS writer directory.
     # Lock ordering: lifecycle first, global DNS writer second.
     with writer.locked(Path(order_root) / country) as directory:
         if directory is None:
-            return result("WAIT_ORDER_LOCK")
+            return outcome("WAIT_ORDER_LOCK")
         state = read_state(directory)
         if state is None:
             state = dict(identity, ref=None, tokens=None, order_id=secrets.token_hex(16),
@@ -143,7 +165,7 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
             try:
                 view = validate_view(ca.create(csr_pem), host)
             except CAError:
-                return result("WAIT_ORDER_ID")
+                return outcome("WAIT_ORDER_ID")
             state.update(ref=view["ref"], phase="active")
             save_state(directory, state)
         else:
@@ -160,13 +182,13 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                     or (state["phase"] == "creating" and state["ref"] is not None)
                     or (state["phase"] != "creating" and
                         (not isinstance(state["ref"], str) or not 1 <= len(state["ref"]) <= 2048))):
-                return result("BLOCKED")
+                return outcome("BLOCKED")
             if state["ref"] is None:
-                return result("WAIT_ORDER_ID")
+                return outcome("WAIT_ORDER_ID")
             try:
                 view = validate_view(ca.read(state["ref"]), host, state["ref"])
             except CAError:
-                return result("WAIT_CA")
+                return outcome("WAIT_CA")
 
         tokens = state["tokens"]
         if tokens is not None and (not isinstance(tokens, list) or not 1 <= len(tokens) <= 2
@@ -194,9 +216,9 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                         and txt.read_receipt(dns_dir, country + ".acme-txt-confirmed.json") is None)
 
         if state["phase"] == "failed":
-            return result("CA_FAILED")
+            return outcome("CA_FAILED")
         if state["phase"] == "completed" and view["status"] != "valid":
-            return result("BLOCKED")
+            return outcome("BLOCKED")
 
         try:
             if view["status"] == "invalid" or any(
@@ -204,49 +226,49 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                 # Cleanup only on terminal order status. A failed
                 # authorization alone is not a terminal order confirmation.
                 if view["status"] != "invalid":
-                    return result("WAIT_CA")
+                    return outcome("WAIT_CA")
                 if not cleanup_terminal():
-                    return result("WAIT_CLEANUP")
+                    return outcome("WAIT_CLEANUP")
                 state["phase"] = "failed"
                 save_state(directory, state)
-                return result("CA_FAILED")
+                return outcome("CA_FAILED")
             if view["status"] == "valid":
                 if any(ch["status"] != "valid" for ch in view["challenges"]):
-                    return result("WAIT_CA")
+                    return outcome("WAIT_CA")
                 pem = ca.certificate(view["ref"])
                 if not isinstance(pem, bytes) or not 1 <= len(pem) <= 50000:
-                    return result("BLOCKED")
+                    return outcome("BLOCKED")
                 fingerprint = hashlib.sha256(pem).hexdigest()
                 if state["certificate_sha256"] not in (None, fingerprint):
-                    return result("BLOCKED")
+                    return outcome("BLOCKED")
                 try:
                     check_certificate(csr_pem, pem, host)
                 except (ValueError, TypeError):
                     # An invalid candidate must not be delivered or treated
                     # as success. Terminal TXT ownership can be cleaned only
                     # by reviewed recovery; retain the order for inspection.
-                    return result("BLOCKED")
+                    return outcome("BLOCKED")
                 if state["certificate_sha256"] is None:
                     state["certificate_sha256"] = fingerprint
                     save_state(directory, state)
                 if state["phase"] != "completed":
                     if not cleanup_terminal():
-                        return result("WAIT_CLEANUP")
+                        return outcome("WAIT_CLEANUP")
                     state["phase"] = "completed"
                     save_state(directory, state)
-                return result("STAGING_CERTIFICATE_READY", certificate_pem=pem,
+                return outcome("PRODUCTION_CERTIFICATE_READY" if production else "STAGING_CERTIFICATE_READY", certificate_pem=pem,
                               certificate_sha256=fingerprint)
             if view["status"] == "processing":
-                return result("WAIT_CA")
+                return outcome("WAIT_CA")
             if view["status"] == "ready":
                 if any(ch["status"] != "valid" for ch in view["challenges"]):
-                    return result("WAIT_CA")
+                    return outcome("WAIT_CA")
                 ca.finalize(view["ref"], csr_pem)
-                return result("WAIT_CA")
+                return outcome("WAIT_CA")
 
             pending = [ch for ch in view["challenges"] if ch["status"] == "pending"]
             if not pending:
-                return result("WAIT_CA")
+                return outcome("WAIT_CA")
             active = sorted({ch["digest"] for ch in view["challenges"]
                              if ch["status"] in ("pending", "processing")})
             if tokens is None:
@@ -254,21 +276,21 @@ def run_step(api, ca, country, fleet_root, intent_root, csr_pem, expected_ns,
                 state["tokens"] = tokens
                 save_state(directory, state)
             elif not set(active).issubset(tokens):
-                return result("BLOCKED")
+                return outcome("BLOCKED")
             status = dns_action("present")
             if status != "API_MATCHED":
-                return result(status)
+                return outcome(status)
             proof = txt.verify_propagation(api, country, fleet_root, intent_root,
                                            state["order_id"], tokens, expected_ns,
                                            root=writer_root)
             if proof.get("status") != "TXT_VERIFIED" or proof.get("acme_txt_verified") is not True:
-                return result(proof["status"] if proof.get("status") != "TXT_VERIFIED" else "WAIT_DNS")
+                return outcome(proof["status"] if proof.get("status") != "TXT_VERIFIED" else "WAIT_DNS")
             # The lifecycle lock spans proof and challenge submission.
             # Repeated requests address the same order, never create a new one.
             for ch in pending:
                 ca.answer(view["ref"], ch["name"], ch["digest"])
-            return result("WAIT_CA")
+            return outcome("WAIT_CA")
         except CAError:
-            return result("WAIT_CA")
+            return outcome("WAIT_CA")
         except ProviderError:
-            return result("WAIT_PROVIDER")
+            return outcome("WAIT_PROVIDER")
