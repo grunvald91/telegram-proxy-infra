@@ -32,6 +32,35 @@ if fi:
             print('loopback',port,s.connect_ex(('127.0.0.1',port))==0,flush=True)
     lines=subprocess.run(['journalctl','-u','mnebyvpn-fi-dns-country','--since','-45min','-n','400','--no-pager','-o','cat'],capture_output=True,text=True).stdout.splitlines()
     print('snapshot refresh errors',lines.count('FI_PRIVATE_SNAPSHOT_REFRESH_FAILED'),flush=True)
+    import asyncio
+    import time
+    import os
+    runtime=Path('/opt/mnebyvpn-fi-dns-customers-v1')
+    sys.path.insert(0,str(runtime))
+    import fi_routed_runtime as rt
+    import fi_dns_signed_grants as grants
+    import fi_dns_customer_policy as policy
+    async def check():
+        transport=rt.ReverseTransport()
+        step='reverse_ping'
+        try:
+            print('reverse ping', await transport.exchange(rt.PING_OP,timeout=6)==rt.PONG,flush=True)
+            step='reverse_snapshot'
+            raw=await transport.snapshot()
+            data=json.loads(raw)
+            print('received revision',data['revision'],'grants',len(data['grants']),'age_s',int(time.time()-grants.utc_seconds(data['issuedAt'])),flush=True)
+            step='schema_and_time'
+            grants.validate(data,time.time())
+            step='signature'
+            grants.verify_signature(data,rt.CONTROLLER,rt.CONTROLLER_PIN)
+            print('verified signed message; marker readable',policy.customer_enabled(),'receiver local revision',json.loads(rt.RECEIVE_HIGHWATER.read_bytes())['revision'],flush=True)
+            print('sender issue',data['issuedAt'],'local now',datetime.datetime.now(datetime.timezone.utc).isoformat(),flush=True)
+            print('snapshot mode',oct(path.stat().st_mode & 0o777),'nlink',path.stat().st_nlink,flush=True)
+        except Exception as exc:
+            print('failing step',step,type(exc).__name__,'errno',getattr(exc,'errno',None),flush=True)
+    asyncio.run(check())
+    print('systemd service pid',subprocess.check_output(['systemctl','show','--value','-p','MainPID','mnebyvpn-fi-dns-country.service'],text=True).strip(),flush=True)
+    print('available MiB',os.statvfs(state).f_bavail*os.statvfs(state).f_frsize//1048576,'free inodes',os.statvfs(state).f_favail,flush=True)
     sys.exit(0)
 
 def sql(query):
