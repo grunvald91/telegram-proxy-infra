@@ -244,7 +244,7 @@ jobs:
               nodekit/dns_plan.py nodekit/dns_verify.py nodekit/dns_writer.py nodekit/dns_yandex.py
               nodekit/dns_acme_txt.py nodekit/acme_local_csr.py nodekit/acme_exchange.py
               nodekit/acme_issuance.py nodekit/acme_staging_driver.py nodekit/acme_renewal.py
-              nodekit/acme_tls_install.py nodekit/acme_scheduler.py)
+              nodekit/acme_tls_install.py nodekit/acme_scheduler.py nodekit/acme_coredns_canary.py)
           fi
           remote_scp "${scripts[@]}" "$RUNNER_TEMP/nodekit-spec.json" "${user}@${target}:$remote_dir/"
           # Filenames are fixed and node_id/ip/host all come from reviewed inventory.
