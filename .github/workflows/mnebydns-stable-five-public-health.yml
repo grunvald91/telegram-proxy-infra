@@ -7,6 +7,7 @@ on:
       - '.github/workflows/mnebydns-stable-five-public-health.yml'
       - 'scripts/mnebydns_reliability_monitor.py'
       - 'scripts/tests/test_mnebydns_reliability_monitor.py'
+      - 'scripts/mnebydns_destination_egress.py'
       - 'scripts/mnebydns_onnode_service_probe.py'
       - 'scripts/tests/test_mnebydns_onnode_service_probe.py'
   push:
@@ -15,6 +16,7 @@ on:
       - '.github/workflows/mnebydns-stable-five-public-health.yml'
       - 'scripts/mnebydns_reliability_monitor.py'
       - 'scripts/tests/test_mnebydns_reliability_monitor.py'
+      - 'scripts/mnebydns_destination_egress.py'
       - 'scripts/mnebydns_onnode_service_probe.py'
       - 'scripts/tests/test_mnebydns_onnode_service_probe.py'
   workflow_dispatch:
@@ -159,6 +161,16 @@ jobs:
             --ingress-ip "$INGRESS_IP" \
             --egress "${EGRESS_STATE:-unknown}" \
             --output health.json
+      - name: Verify the source IPv4 reported by mapped HTTPS destinations via the German profile
+        run: |
+          python3 scripts/mnebydns_destination_egress.py \
+            --resolver-ip "$INGRESS_IP" --resolver-sni "$RESOLVER_SNI" \
+            --ingress "$INGRESS_IP" --exit-ip "$FOREIGN_EXIT_IP" --country DE
+      - name: Verify the source IPv4 reported by destinations through the FI HTTPS listener
+        if: success() || failure()
+        run: |
+          python3 scripts/mnebydns_destination_egress.py \
+            --ingress 217.11.167.91 --exit-ip 217.11.167.91 --country FI
       - name: Preserve a sanitized, no-client-data summary for comparisons
         if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
