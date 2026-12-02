@@ -109,7 +109,7 @@ def plan(hosts, states, origins, core, nginx):
     }
 
 
-def verify(selected, *, committed=False):
+def verify(selected, *, committed=False, regional=False):
     hosts = [host for host, _ in selected]
     owner.oracle_canary_check(hosts[0], True)
     with ThreadPoolExecutor(max_workers=10) as pool:
@@ -117,7 +117,7 @@ def verify(selected, *, committed=False):
     def probe(names):
         payload = base64.b64encode(json.dumps(names).encode()).decode()
         command = shlex.join(['python3', '-c', bulk.RU_HTTPS, payload, owner.RU])
-        rows = json.loads(owner.ssh('ru', command, 110))
+        rows = json.loads(owner.ssh('ru', command, 245 if regional else 110))
         if len(rows) != len(names) or {x['host'] for x in rows} != set(names):
             raise RuntimeError('Missing or duplicate public probe results')
         return {row['host']: row for row in rows}
@@ -188,13 +188,23 @@ def finalize_verified(selected, states, hosts):
         emit('ACTIVE', host=host)
 
 
-def release():
+def regional_search_inventory():
+    hosts = MANIFEST.with_name('mnebydns-google-regional-search.txt').read_text().splitlines()
+    if (len(hosts) != 183 or hosts != sorted(set(hosts)) or
+            any(not re.fullmatch(r'www[.]google[.](?:cat|(?:(?:co|com)[.])?[a-z]{2})', host) for host in hosts)):
+        raise ValueError('Regional search inventory must match the 183 exact Google names from the audit')
+    return hosts
+
+
+def release(*, regional_source=None):
+    regional = regional_source is not None
+    authorized_ref = 'refs/heads/ops/personal-dns-core-20261202' if regional else 'refs/heads/main'
     if (os.environ.get('GITHUB_EVENT_NAME') != 'push' or
-            os.environ.get('GITHUB_REF') != 'refs/heads/main' or
+            os.environ.get('GITHUB_REF') != authorized_ref or
             not re.fullmatch(r'[1-9][0-9]{8,12}', owner.RUNID)):
         raise RuntimeError('Google batch requires a reviewed main push')
-    approved = inventory()
-    added = new_approvals(approved)
+    approved = regional_search_inventory() if regional else inventory()
+    added = [] if regional else new_approvals(approved)
     hosts = added or approved
     bulk.batch.ensure_quiet()
     states = stage_queue(hosts)
@@ -203,7 +213,7 @@ def release():
     nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
     committed = committed_routes(hosts, states, core, nginx)
     if committed:
-        verify(committed, committed=True)
+        verify(committed, committed=True, regional=regional)
         bulk.batch.ensure_quiet()
         if (bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile') != core or
                 bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf') != nginx):
@@ -214,7 +224,7 @@ def release():
     owner.transfer_to_de()
     origin_command = shlex.join(['python3', '-c', ORIGINS,
                                  owner.WORK + '/' + owner.RENDER.name, *hosts])
-    origins = json.loads(owner.ssh('de', origin_command, 135))
+    origins = json.loads(owner.ssh('de', origin_command, 165 if regional else 135))
     if set(origins) != set(hosts):
         raise RuntimeError('Incomplete DE origin preflight')
     selected, summary = plan(hosts, states, origins, core, nginx)
@@ -222,12 +232,14 @@ def release():
         emit('NO_NEW_ELIGIBLE_ROUTES', approved=len(hosts))
         if added and any(states[host][0] not in {'ACTIVE', 'COVERED'} for host in added):
             raise RuntimeError('New Google route remains queued pending origin or route verification')
+        if regional:
+            write_regional_source(regional_source, hosts)
         return
     emit('PREFLIGHT_READY', eligible=len(selected), approved=len(hosts))
     bulk.batch.ensure_quiet()
     try:
         _, base, _ = bulk.stage_and_verify(selected, summary, prepared_work=True)
-        verify(selected)
+        verify(selected, regional=regional)
         if stage_queue(hosts) != states:
             raise RuntimeError('Owner queue changed during canary')
         confirmation = owner.ssh('de', shlex.join(['bash', base + '/confirm.sh', base]), 80)
@@ -247,12 +259,32 @@ def release():
         raise
     finalize_verified(selected, states, hosts)
     emit('SHARED_DE_DEPLOYED', count=len(selected), approved=len(hosts))
+    if regional:
+        write_regional_source(regional_source, hosts)
+
+
+def write_regional_source(path, hosts):
+    if not owner.live_checkpoint_unchanged():
+        raise RuntimeError('Shared route state changed before regional sync')
+    core = bulk.plan.read_exact_remote('de', '/opt/mnebydns-dot/Corefile')
+    nginx = bulk.plan.read_exact_remote('de', '/etc/nginx/nginx.conf')
+    confirmed = [host for host, _ in committed_routes(
+        hosts, dict.fromkeys(hosts, ('PENDING','1')), core, nginx)]
+    if not confirmed:
+        raise RuntimeError('No verified regional search routes available for sync')
+    path.write_text(json.dumps({'hosts': confirmed, 'core_sha256': bulk.sha(core),
+                               'regional_search': True}) + '\n')
+    emit('REGIONAL_VERIFIED_SOURCE', count=len(confirmed), missing=sorted(set(hosts)-set(confirmed)))
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['self-test']:
         print('GOOGLE_555_APPROVED_HOSTS=' + str(len(inventory())))
         compile(ORIGINS, '<DE origin probe>', 'exec')
+    elif sys.argv[1:] == ['regional-self-test']:
+        print('Regional Google search hosts:', len(regional_search_inventory()))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'regional-search':
+        release(regional_source=Path(sys.argv[2]))
     elif sys.argv[1:] == ['run']:
         release()
     else:

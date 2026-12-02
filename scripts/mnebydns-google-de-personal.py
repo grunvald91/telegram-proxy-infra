@@ -64,12 +64,15 @@ def mounts(container):
     return sorted(container['Mounts'], key=lambda item: item['Destination'])
 
 
-def extend(raw, names):
+def extend(raw, names, regional_search=False):
     existing = json.loads(raw)
     if (not isinstance(existing, list) or not existing or
             any(not isinstance(name, str) or len(name) > 253 or not DOMAIN.fullmatch(name) for name in existing)):
         raise RuntimeError('invalid_existing_policy')
-    if (not 1 <= len(names) <= 41 or names != sorted(set(names)) or 'flow.google' not in names or
+    valid_scope = (1 <= len(names) <= 183 and all(
+        re.fullmatch(r'www[.]google[.](?:cat|(?:(?:co|com)[.])?[a-z]{2})', name) for name in names)
+        if regional_search else 1 <= len(names) <= 41 and 'flow.google' in names)
+    if (not valid_scope or names != sorted(set(names)) or
             any(not DOMAIN.fullmatch(name) or name.startswith('*.') or len(name) > 253 for name in names)):
         raise RuntimeError('invalid_source_policy')
     suffix = tuple('.' + name[2:] for name in existing if name.startswith('*.'))
@@ -149,7 +152,7 @@ def refresh(work):
     previous = path.read_bytes()
     if sha256(previous).hexdigest() != env[HASH_KEY]:
         raise RuntimeError('running_personal_policy_digest_drift')
-    updated, added = extend(previous, source['hosts'])
+    updated, added = extend(previous, source['hosts'], source.get('regional_search') is True)
     if not added:
         print(f'GOOGLE_555_DE_PERSONAL=true added=0 total={len(source["hosts"])}', flush=True)
         return

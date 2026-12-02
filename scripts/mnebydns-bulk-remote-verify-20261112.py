@@ -10,6 +10,7 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 def sha(s: str) -> str:
@@ -26,7 +27,10 @@ def check(work: Path, base: Path):
     spec.loader.exec_module(policy)
     expected=json.loads((work/"expected.json").read_text())
     manifest=(work/"manifest.tsv").read_text().splitlines()
-    if not 1<=len(manifest)<=102 or len(set(manifest))!=len(manifest):
+    regional_search = all(re.fullmatch(r'www[.]google[.](?:cat|(?:(?:co|com)[.])?[a-z]{2})\t[0-9.]+', x)
+                          for x in manifest)
+    maximum = 183 if regional_search else 102
+    if not 1<=len(manifest)<=maximum or len(set(manifest))!=len(manifest):
         raise RuntimeError("Invalid or duplicate bulk entries")
     if len(manifest)!=expected.get("eligible") or expected.get("no_live_mutations") is not True:
         raise RuntimeError("Unexpected preflight scope")

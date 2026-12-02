@@ -43,7 +43,10 @@ def generate(before, base, source):
     old_origin = country_corefile(core.replace(b'tls://.:18855 {', b'tls://.:8853 {'))
     require(country == old_origin and deployed_nginx == production_nginx(nginx), 'active_fi_config_drift')
     domains = [hostname(x) for x in source['hosts']]
-    require(1 <= len(domains) <= 41 and domains == sorted(set(domains)) and 'flow.google' in domains,
+    valid_scope = (1 <= len(domains) <= 183 and all(
+        re.fullmatch(r'www[.]google[.](?:cat|(?:(?:co|com)[.])?[a-z]{2})', name) for name in domains)
+        if source.get('regional_search') is True else 1 <= len(domains) <= 41 and 'flow.google' in domains)
+    require(valid_scope and domains == sorted(set(domains)),
             'invalid_source_hosts')
     digest = source['core_sha256']
     require(re.fullmatch(r'[a-f0-9]{64}', digest), 'invalid_source_digest')
@@ -191,11 +194,12 @@ def verify(names):
         dns = results == {kind: 'routed' if kind == 'A' else 'empty' for kind in RR}
         return name, dns, tls_check(name)
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(one, names))
-    for i, (name, dns, tls) in enumerate(results):
-        if dns and tls != 'verified':
-            results[i] = (name, dns, tls_check(name))
+        retries = [i for i, (_, dns, tls) in enumerate(results) if dns and tls != 'verified']
+        for i, tls in zip(retries, pool.map(tls_check, [results[i][0] for i in retries])):
+            name, dns, _ = results[i]
+            results[i] = (name, dns, tls)
     for name, dns, tls in results:
         print('GOOGLE_555_FI', name, 'DNS', dns, 'TLS', tls, flush=True)
     return [name for name, dns, tls in results if not dns or tls != 'verified']
