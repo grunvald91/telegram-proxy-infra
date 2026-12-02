@@ -12,6 +12,7 @@ DECLARE
  sa text; sb text:=encode(sha256(convert_to(b::text,'UTF8')),'hex');
  de text; fi text; fi2 text; de_hash text;
  t timestamptz; is_trial boolean;
+ actor bigint:=1000000000000+floor(random()*100000000)::bigint;
 BEGIN
  IF NOT EXISTS(SELECT 1 FROM fi_dns_meter_gate WHERE singleton AND enabled)
  THEN RAISE EXCEPTION 'FI gate closed'; END IF;
@@ -29,14 +30,19 @@ BEGIN
   fi2:=substr(replace(e::text,'-',''),1,12);
   de_hash:=encode(sha256(convert_to(de,'UTF8')),'hex');
   t:=clock_timestamp()-interval '1 minute';
-  INSERT INTO accounts(id) VALUES(a);
+  IF is_trial THEN
+   IF EXISTS(SELECT 1 FROM accounts WHERE telegram_user_id=actor) THEN RAISE EXCEPTION 'fixture collision'; END IF;
+   INSERT INTO accounts(id,telegram_user_id) VALUES(a,actor);
+  ELSE
+   INSERT INTO accounts(id) VALUES(a);
+  END IF;
   IF is_trial THEN
    INSERT INTO orders(id,account_id,product,provider,amount_minor,currency,state)
    VALUES(o,a,'smart_dns','internal_trial',0,'XTR','TRIAL');
    INSERT INTO entitlements(id,account_id,source_order_id,product,state,revision,starts_at,expires_at,quota_limit_bytes)
    VALUES(e,a,o,'smart_dns','ACTIVE',1,t,t+interval '24 hours',1073741824);
-   INSERT INTO trial_grants(account_id,order_id,product,activated_at,access_expires_at)
-   VALUES(a,o,'smart_dns',t,t+interval '24 hours');
+   INSERT INTO trial_grants(account_id,order_id,product,telegram_user_id,activated_at,access_expires_at)
+   VALUES(a,o,'smart_dns',actor,t,t+interval '24 hours');
   ELSE
    INSERT INTO orders(id,account_id,product,provider,amount_minor,currency,state)
    VALUES(o,a,'smart_dns','fi_web_live_canary',20000,'RUB','PAID');
