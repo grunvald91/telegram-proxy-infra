@@ -11,6 +11,9 @@ import uuid
 role=sys.argv[1]
 now=datetime.datetime.now(datetime.timezone.utc)
 fi=role=="fi"
+print('node UTC',now.isoformat(),flush=True)
+sync=subprocess.run(['timedatectl','show','-p','NTPSynchronized','--value'],capture_output=True,text=True).stdout.strip()
+print('native NTP synchronized',sync,flush=True)
 state=Path('/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth' if fi else '/var/lib/mnebyvpn-fi-dns-controller')
 units=('dns-country.service','sni-routed-v3.service','public-dot.socket','public-https.socket','clock.service') if fi else ('dns-publisher.service','dns-meter.service','dns-reverse.service')
 for suffix in units:
@@ -59,6 +62,20 @@ if fi:
         except Exception as exc:
             print('failing step',step,type(exc).__name__,'errno',getattr(exc,'errno',None),flush=True)
     asyncio.run(check())
+    import hashlib
+    clock=Path('/opt/mnebyvpn-fi-dns-node/fi_dns_reverse_clock.py')
+    if hashlib.sha256(clock.read_bytes()).hexdigest()!='c1a1486c5b530f4282fae413b3838be140a9bd6200073a6a77e8d73219984e8b':
+        raise RuntimeError('unexpected_clock_utility')
+    lines=subprocess.run(['journalctl','-u','mnebyvpn-fi-clock.service','-n','25','--no-pager','-o','cat'],capture_output=True,text=True).stdout.splitlines()
+    print('recent clock events',[x for x in lines if x.startswith('FI_CLOCK_')],flush=True)
+    proc=subprocess.run([sys.executable,str(clock),'--repair'],capture_output=True,text=True,timeout=40)
+    print('bounded clock check result',proc.returncode,[x for x in (proc.stdout+proc.stderr).splitlines() if x.startswith('FI_CLOCK_')],flush=True)
+    print('clock timer active',subprocess.run(['systemctl','is-active','mnebyvpn-fi-clock.timer'],capture_output=True,text=True).stdout.strip(),flush=True)
+    if proc.returncode==0:
+        time.sleep(2)
+        asyncio.run(check())
+        data=json.loads(path.read_bytes())
+        print('installed FI revision',data['revision'],'submitted at',data['issuedAt'],flush=True)
     print('systemd service pid',subprocess.check_output(['systemctl','show','--value','-p','MainPID','mnebyvpn-fi-dns-country.service'],text=True).strip(),flush=True)
     print('available MiB',os.statvfs(state).f_bavail*os.statvfs(state).f_frsize//1048576,'free inodes',os.statvfs(state).f_favail,flush=True)
     sys.exit(0)
