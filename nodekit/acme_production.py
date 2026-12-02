@@ -4,6 +4,22 @@ Reuses the staging-proven DNS-01 state machine and signed exchange. Does
 not activate a certificate or a listener. No production timer installed.
 """
 from pathlib import Path
+import os
+import sys
+import stat
+
+if __name__ == "__main__":
+    install = Path("/opt/mnebyvpn-nodekit/acme-runtime")
+    if (Path(__file__) != install / "acme_production.py" or install.resolve() != install
+            or os.geteuid() != 0):
+        raise SystemExit(2)
+    for path in (install, *install.iterdir()):
+        meta = path.lstat()
+        if (meta.st_uid != 0 or meta.st_mode & 0o022 or
+                (path == install and not stat.S_ISDIR(meta.st_mode)) or
+                (path != install and not stat.S_ISREG(meta.st_mode))):
+            raise SystemExit(2)
+    sys.path.insert(0, str(install))
 import time
 
 import acme_exchange as ex
@@ -33,6 +49,7 @@ def staging_proof(staging_root, staging_orders, country, entry, spec, intent,
     # The staging timer must be explicitly disabled before production
     # begins. Both entry points serialize under the same staging lock.
     regional = staging_root / country
+    local.private_dir(regional)
     prior = local.read_json(regional / "config.json", 16384)
     if (prior.get("enabled") is not False or prior.get("environment") != "staging"
             or prior.get("country") != country or prior.get("zone_id") != config["zone_id"]
@@ -61,7 +78,7 @@ def staging_proof(staging_root, staging_orders, country, entry, spec, intent,
 
 def run(country, *, root=ROOT, staging_root=scheduler.ROOT,
         staging_orders=renewal.ROOT, writer_root=writer.ROOT,
-        controller_check=trust.check_controller, collect=ex.collect,
+        controller_check=trust.check_controller, collect=ex.collect_production,
         api_factory=scheduler.build_api, ca_factory=scheduler.build_reviewed_ca,
         verify=dns_verify.verify, step=issue._run_step, deliver=ex.deliver_production):
     controller_check()
@@ -141,7 +158,7 @@ def run(country, *, root=ROOT, staging_root=scheduler.ROOT,
                 # A recorded delivery is not a fresh remote health check.
                 return report("PRODUCTION_PREPARATION_RECORDED",
                               certificate_sha256=completed["certificate_sha256"])
-            if not (state_dir / issue.STATE).exists() and not renewal.dns_idle(country, writer_root):
+            if not ((state_dir / issue.STATE).exists() or (state_dir / issue.STATE).is_symlink()) and not renewal.dns_idle(country, writer_root):
                 return report("WAIT_DNS_IDLE")
             proof = verify(country, fleet_root, intent_root, ns)
             if proof.get("status") != "DNS_VERIFIED" or proof.get("authoritative_verified") is not True:
@@ -162,7 +179,25 @@ def run(country, *, root=ROOT, staging_root=scheduler.ROOT,
                     raise ValueError("Unexpected production status")
                 return report(status)
             ack = deliver(country, fleet_root, key, receipt, outcome)
+            if ex.encoded(ack) != ex.encoded(ex.production_receipt(spec, pin, receipt, outcome["certificate_pem"])):
+                raise ValueError("Production preparation receipt differs")
             # Durable public acknowledgement, never PEM or private key.
             tls.atomic_json(region / "prepared.json", ack)
             return report("PRODUCTION_CERTIFICATE_PREPARED",
                           certificate_sha256=ack["certificate_sha256"])
+
+def main():
+    import json
+    if len(sys.argv) != 2:
+        return 2
+    try:
+        result = run(sys.argv[1])
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except Exception:
+        print("nodekit_production_acme_blocked=true", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
