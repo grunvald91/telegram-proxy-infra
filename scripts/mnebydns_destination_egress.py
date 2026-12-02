@@ -44,7 +44,6 @@ def main():
     if bool(args.resolver_ip) != bool(args.resolver_sni):
         parser.error("supply both DoT endpoint arguments")
     scope = "dns_and_https" if args.resolver_ip else "https_only"
-    matched = 0
     failed = False
     for host in HOSTS:
         try:
@@ -60,11 +59,11 @@ def main():
                 print(f"{scope} {host} exit_mismatch")
                 failed = True
                 continue
-            matched += 1
             print(f"{scope} {host} exit_match country={country}")
         except (ValueError, OSError, http.client.HTTPException) as exc:
             print(f"{scope} {host} unverified {type(exc).__name__}")
-    return int(failed or matched == 0)
+            failed = True
+    return int(failed)
 
 
 if __name__ == "__main__":
