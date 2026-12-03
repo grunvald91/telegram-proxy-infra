@@ -80,9 +80,14 @@ def verify(directory):
     asyncio.run(meter_open())
 
 def restart(directory):
-    from fi_country_stage import ctl
+    from fi_country_stage import ctl, enabled, wait_local
+    # BindsTo=country.service can stop the public socket on country restart.
+    # Restore the already committed socket only, including during rollback.
+    require(enabled(PUBLIC), "public_socket_not_enabled")
     ctl("daemon-reload")
     ctl("restart", DNS)
+    wait_local(DNS)
+    ctl("start", PUBLIC)
     verify(directory)
 
 def install(stage, target):
