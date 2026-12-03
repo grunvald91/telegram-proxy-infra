@@ -32,7 +32,7 @@ def build(source: Path, destination: Path):
     text = once(
         text,
         "resolver=LoopbackTlsResolver(HOSTS[0]))",
-        "resolver=LoopbackTlsResolver(HOSTS[0]),chargeable=chargeable_questions(policy))",
+        "resolver=LoopbackTlsResolver(HOSTS[0]),chargeable=chargeable_questions(policy),meter_policy=authorizer.meter_policy)",
     )
     routed.write_text(text)
     for file in (policy, routed):

@@ -1,10 +1,10 @@
-name: FI217 customer DNS runtime with release closed
+name: FI217 customer DNS runtime compatible upgrade
 "on":
   pull_request:
-    paths: ['nodekit/fi_dns_customer*', '.github/workflows/fi-dns-customer-runtime.yml']
+    paths: ['nodekit/fi_dns_customer*', 'nodekit/tests/test_fi_dns_customer*', 'nodekit/fi_dns_metered_dot.py', 'nodekit/fi_dns_signed_grants.py', 'nodekit/fi_dns_tls_session.py', '.github/workflows/fi-dns-customer-runtime.yml']
   push:
     branches: [main]
-    paths: ['nodekit/fi_dns_customer*', '.github/workflows/fi-dns-customer-runtime.yml']
+    paths: ['nodekit/fi_dns_customer*', 'nodekit/tests/test_fi_dns_customer*', 'nodekit/fi_dns_metered_dot.py', 'nodekit/fi_dns_signed_grants.py', 'nodekit/fi_dns_tls_session.py', '.github/workflows/fi-dns-customer-runtime.yml']
   workflow_dispatch:
 permissions: {contents: read}
 concurrency:
@@ -22,7 +22,8 @@ jobs:
           set -euo pipefail
           bash -n nodekit/fi_dns_customer_runner.sh
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
-          PYTHONPATH="$RUNNER_TEMP/fi-dns-customer:nodekit" python3 -B -c 'import fi_dns_customer_stage'
+          PYTHONPATH="$RUNNER_TEMP/fi-dns-customer:nodekit" python3 -B -c 'import fi_dns_customer_upgrade'
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_dns_customer*.py' -v
   live:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -36,5 +37,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Stage the runtime and verify the external socket still denies unknown profiles
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/telegram-proxy-infra
+          ref: b0df947e145a9b0cfe2047b1e82980d6e3470348
+          path: source-fi-before
+          persist-credentials: false
+      - name: Upgrade the released runtime and verify external unknown-profile denial
         run: bash nodekit/fi_dns_customer_runner.sh

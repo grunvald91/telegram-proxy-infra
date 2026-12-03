@@ -22,6 +22,14 @@ class CustomerAuthorizer:
     def __init__(self, signed_authorizer):
         self.signed_authorizer = signed_authorizer
 
+    async def meter_policy(self, hostname: str) -> str | None:
+        if not await asyncio.to_thread(customer_enabled):
+            return None
+        policy = await self.signed_authorizer.meter_policy(hostname)
+        if policy not in ("LEGACY", "TRIAL") or not await asyncio.to_thread(customer_enabled):
+            return None
+        return policy
+
     async def allowed(self, hostname: str) -> bool:
         return (
             await asyncio.to_thread(customer_enabled)
