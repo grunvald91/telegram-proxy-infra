@@ -5,7 +5,7 @@ name: FI live Telegram and website issuance contract
     branches: [main]
     paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   push:
-    branches: [main, test/fi-web-dns-live-contract-20261202]
+    branches: [main]
     paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   workflow_dispatch:
 permissions: {contents: read}
@@ -153,12 +153,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Test actual bot logic with uncommitted synthetic fixture
+      - name: Prepare existing pinned SSH transport
+        id: prepare
         run: |
           set -Eeuo pipefail
           test -n "$RU_PASSWORD"
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+      - name: Test actual bot logic with uncommitted synthetic fixture
+        run: |
+          set -Eeuo pipefail
           python3 - <<'PY'
           import os,pathlib,shlex,subprocess,re
           source=pathlib.Path("nodekit/fi_bot_live_contract.mjs").read_text()
@@ -173,26 +177,32 @@ jobs:
           PY
 
       - name: Verify live website flags, scoped connection and rollback-only issuance
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
           set -Eeuo pipefail
           python3 - <<'PY'
-          import os,pathlib,shlex,subprocess
+          import os,pathlib,shlex,subprocess,re
           runtime = """
           import {Client} from 'pg';
-          import {websitePersonalDnsStatus} from './packages/web/src/personal-dns-apple.ts';
+          import {websitePersonalDnsStatus,issueWebsitePersonalDnsProfile} from './packages/web/src/personal-dns-apple.ts';
           import {randomUUID,randomBytes} from 'node:crypto';
-          let db;
+          let db,stage='flags';
           try {
             for(const flag of ['WEB_NETWORK_PROVISIONING_VERIFIED','WEB_PERSONAL_DNS_APPLE_ENABLED','WEB_PERSONAL_DNS_DOT_E2E_VERIFIED'])
               if(process.env[flag]!=='yes')throw Error('flag');
+            stage='database';
             if(!process.env.WEB_AUTH_DATABASE_URL)throw Error('database');
             db=new Client({connectionString:process.env.WEB_AUTH_DATABASE_URL,connectionTimeoutMillis:5000,statement_timeout:8000});
             await db.connect();
-            const r=await db.query("SELECT current_user='mnebyvpn_site_auth' AS scoped, has_function_privilege(current_user,'public.website_regional_dns_status(text,uuid)','EXECUTE') AS can_status, has_function_privilege(current_user,'public.website_issue_regional_dns_credential(text,uuid,text,bigint)','EXECUTE') AS can_issue");
-            if(!r.rows[0].scoped||!r.rows[0].can_status||!r.rows[0].can_issue)throw Error('role');
-            if(await websitePersonalDnsStatus(db,randomBytes(32).toString('hex'),randomUUID(),'FI')!==null)throw Error('unknown');
+            stage='role';
+            const r=await db.query("SELECT current_database()='mnebyvpn_stage' AS canonical,current_user='mnebyvpn_site_auth' AS scoped, has_function_privilege(current_user,'public.website_regional_dns_status(text,uuid)','EXECUTE') AS can_status, has_function_privilege(current_user,'public.website_issue_regional_dns_credential(text,uuid,text,bigint)','EXECUTE') AS can_issue");
+            if(!r.rows[0].canonical||!r.rows[0].scoped||!r.rows[0].can_status||!r.rows[0].can_issue)throw Error('role');
+            stage='unknown-session';
+            const session=randomBytes(32).toString('hex'),entitlement=randomUUID();
+            if(await websitePersonalDnsStatus(db,session,entitlement,'FI')!==null)throw Error('unknown');
+            if((await issueWebsitePersonalDnsProfile(db,session,entitlement,'issue',undefined,'FI')).kind!=='inactive')throw Error('unauthorized');
             console.log('FI_WEB_RUNTIME=PASS');
-          } catch {console.log('FI_WEB_RUNTIME=BLOCKED');process.exitCode=2;}
+          } catch {console.log('FI_WEB_RUNTIME=BLOCKED:'+stage);process.exitCode=2;}
           finally {if(db)await db.end().catch(()=>{process.exitCode=3;});}
           """
           sql=pathlib.Path("nodekit/fi_web_live_contract.sql").read_text()
@@ -206,6 +216,8 @@ jobs:
               kwargs={"input":stdin} if stdin is not None else {"stdin":subprocess.DEVNULL}
               p=subprocess.run(args,text=True,capture_output=True,env=env,timeout=100,**kwargs)
               if p.returncode!=0 or expected not in p.stdout.splitlines():
+                  for line in p.stdout.splitlines():
+                      if re.fullmatch(r'FI_WEB_RUNTIME=BLOCKED:(flags|database|role|unknown-session)',line):print(line)
                   print(expected.split("=")[0]+"=BLOCKED")
                   raise SystemExit(2)
               print(expected)
