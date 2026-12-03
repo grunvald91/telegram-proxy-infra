@@ -76,7 +76,7 @@ BEGIN
   IF fi_dns_meter_apply('settle',req2) IS DISTINCT FROM 'SETTLED' THEN RAISE EXCEPTION 'FI settle'; END IF;
   IF NOT EXISTS(SELECT 1 FROM personal_dns_query_windows WHERE entitlement_id=e AND period_index=0 AND used_queries=2 AND reserved_queries=0) THEN RAISE EXCEPTION 'shared counter'; END IF;
   IF NOT EXISTS(SELECT 1 FROM personal_dns_credentials WHERE entitlement_id=e AND token_sha256=de_hash) THEN RAISE EXCEPTION 'DE changed'; END IF;
-  UPDATE website_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE token_sha256=sa;
+  UPDATE website_sessions SET created_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE token_sha256=sa;
   EXECUTE 'SET LOCAL ROLE mnebyvpn_site_auth';
   IF website_regional_dns_status(sa,e) IS NOT NULL OR website_issue_regional_dns_credential(sa,e,fi,2) IS DISTINCT FROM 'DENY_OWNER' THEN RAISE EXCEPTION 'expired session'; END IF;
   EXECUTE 'RESET ROLE';
