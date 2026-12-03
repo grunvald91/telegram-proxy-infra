@@ -1,7 +1,9 @@
 import tempfile
 import unittest
+import sys
 from pathlib import Path
-from unittest.mock import patch, call
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import fi_dns_customer_upgrade as upgrade
 
 class RuntimeSwitch(unittest.TestCase):

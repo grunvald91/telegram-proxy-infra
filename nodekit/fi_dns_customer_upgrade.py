@@ -2,7 +2,6 @@
 """Upgrade an already released FI DNS runtime without changing grants or gates."""
 import asyncio
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -13,7 +12,6 @@ import sys
 import tempfile
 import uuid
 
-from fi_country_stage import active, ctl, deny_unknown, enabled, listeners, wait_local
 from fi_dns_customer_policy import customer_enabled
 from fi_dns_guarded_ingress import CONTROLLER, SNAPSHOT
 from fi_dns_origin_canary import HOSTS
@@ -64,11 +62,12 @@ async def meter_open():
             "meter_not_open_or_unknown_accepted")
 
 def verify(directory):
+    from fi_country_stage import active, ctl, deny_unknown, enabled, listeners, wait_local
+    wait_local(DNS)
     require(customer_enabled(), "customer_release_not_open")
     require(active(DNS) and enabled(DNS), "country_service_not_active")
     require(str(directory/"fi_routed_runtime.py").encode() in ctl("show", DNS, "-p", "ExecStart", "--value"),
             "unexpected_runtime")
-    wait_local(DNS)
     require(active("mnebyvpn-fi-sni-egress-guard.service") and active("mnebyvpn-fi-sni-routed-v3.service"),
             "https_guard_unavailable")
     require(active(PUBLIC) and enabled(PUBLIC) and listeners(853)==[FI+":853"] and not listeners(853, udp=True),
@@ -81,6 +80,7 @@ def verify(directory):
     asyncio.run(meter_open())
 
 def restart(directory):
+    from fi_country_stage import ctl
     ctl("daemon-reload")
     ctl("restart", DNS)
     verify(directory)
@@ -127,6 +127,7 @@ def rollback(stage):
     print("FI_TRIAL_RUNTIME_ROLLBACK=PASS", flush=True)
 
 def switch(stage):
+    # The candidate is never used until the existing release is healthy.
     target=candidate(stage)
     require(read(DROP, 4096)==override(OLD), "unexpected_previous_override")
     verify(OLD)

@@ -18,12 +18,12 @@ fi_node() { SSHPASS="$FI_PASSWORD" sshpass -e ssh -T "${fi_opts[@]}" root@217.11
 cleanup() {
   if [[ "$created" == yes ]]; then
     if [[ "$verified" != yes ]]; then
-      if ! fi_node "if test -f '$stage/upgrade-pending'; then PYTHONPATH='$stage/runtime' timeout --kill-after=20s 150s python3 -B '$stage/fi_dns_customer_upgrade.py' rollback '$stage'; fi"; then
+      if ! fi_node "if test -f '$stage/fi_dns_customer_upgrade.py' && test -f '$stage/release-id'; then PYTHONPATH='$stage/runtime' timeout --kill-after=20s 150s python3 -B '$stage/fi_dns_customer_upgrade.py' rollback '$stage'; fi"; then
         echo 'FI_DNS_CUSTOMER_STAGE_ROLLBACK_UNCONFIRMED=true'
-        return
+        return 1
       fi
     fi
-    fi_node "systemctl stop '$watchdog.timer'; rm -rf -- '$stage'" >/dev/null 2>&1 || echo 'FI_DNS_CUSTOMER_STAGE_CLEANUP_UNCONFIRMED=true'
+    fi_node "systemctl stop '$watchdog.timer' 2>/dev/null || true; test ! -f '$stage/upgrade-pending' && rm -rf -- '$stage'" >/dev/null 2>&1 || echo 'FI_DNS_CUSTOMER_STAGE_CLEANUP_UNCONFIRMED=true'
   fi
   rm -rf -- "$work"
 }
