@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage the FI customer runtime with public issuance closed.
+# Upgrade the existing released FI runtime; do not close customer issuance.
 set -Eeuo pipefail
 umask 077
 [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]]
@@ -8,6 +8,7 @@ stage="/run/fi-dns-customer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 [[ "$stage" =~ ^/run/fi-dns-customer-[0-9]+-[0-9]+$ ]]
 created=no
 verified=no
+watchdog="mnebyvpn-fi-dns-upgrade-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 common=(-F /dev/null -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
   -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no
   -o ClearAllForwardings=yes -o ControlMaster=no -o PubkeyAuthentication=no
@@ -17,12 +18,12 @@ fi_node() { SSHPASS="$FI_PASSWORD" sshpass -e ssh -T "${fi_opts[@]}" root@217.11
 cleanup() {
   if [[ "$created" == yes ]]; then
     if [[ "$verified" != yes ]]; then
-      if ! fi_node "if test -f '$stage/override-started'; then PYTHONPATH='$stage/runtime' timeout --kill-after=15s 110s python3 -B '$stage/fi_dns_customer_stage.py' rollback '$stage'; fi"; then
+      if ! fi_node "if test -f '$stage/upgrade-pending'; then PYTHONPATH='$stage/runtime' timeout --kill-after=20s 150s python3 -B '$stage/fi_dns_customer_upgrade.py' rollback '$stage'; fi"; then
         echo 'FI_DNS_CUSTOMER_STAGE_ROLLBACK_UNCONFIRMED=true'
         return
       fi
     fi
-    fi_node "rm -rf -- '$stage'" >/dev/null 2>&1 || echo 'FI_DNS_CUSTOMER_STAGE_CLEANUP_UNCONFIRMED=true'
+    fi_node "systemctl stop '$watchdog.timer'; rm -rf -- '$stage'" >/dev/null 2>&1 || echo 'FI_DNS_CUSTOMER_STAGE_CLEANUP_UNCONFIRMED=true'
   fi
   rm -rf -- "$work"
 }
@@ -63,10 +64,16 @@ PY
 }
 external_deny
 python3 -B nodekit/fi_dns_customer_build.py nodekit "$work/runtime"
-fi_node "umask 077; mkdir -m 0700 '$stage'; mkdir -m 0700 '$stage/runtime'"
+python3 -B source-fi-before/nodekit/fi_dns_customer_build.py source-fi-before/nodekit "$work/baseline"
+[[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+printf '%s\n' "$GITHUB_SHA" > "$work/release-id"
+fi_node "umask 077; mkdir -m 0700 '$stage'; mkdir -m 0700 '$stage/runtime' '$stage/baseline'"
 created=yes
 SSHPASS="$FI_PASSWORD" sshpass -e scp "${fi_opts[@]}" "$work/runtime/"*.py "root@217.11.167.91:$stage/runtime/"
-SSHPASS="$FI_PASSWORD" sshpass -e scp "${fi_opts[@]}" nodekit/fi_dns_customer_stage.py nodekit/fi_country_stage.py nodekit/fi_country_transaction.py "root@217.11.167.91:$stage/"
-fi_node "PYTHONPATH='$stage/runtime' timeout --kill-after=20s 240s python3 -B '$stage/fi_dns_customer_stage.py' stage '$stage'"
+SSHPASS="$FI_PASSWORD" sshpass -e scp "${fi_opts[@]}" "$work/baseline/"*.py "root@217.11.167.91:$stage/baseline/"
+SSHPASS="$FI_PASSWORD" sshpass -e scp "${fi_opts[@]}" "$work/release-id" nodekit/fi_dns_customer_upgrade.py nodekit/fi_country_stage.py nodekit/fi_country_transaction.py "root@217.11.167.91:$stage/"
+fi_node "chmod 600 '$stage/release-id'; systemd-run --quiet --unit='$watchdog' --on-active=6m /usr/bin/env PYTHONPATH='$stage/runtime' /usr/bin/python3 -B '$stage/fi_dns_customer_upgrade.py' rollback '$stage'"
+fi_node "PYTHONPATH='$stage/runtime' timeout --kill-after=20s 240s python3 -B '$stage/fi_dns_customer_upgrade.py' upgrade '$stage'"
 external_deny
+fi_node "PYTHONPATH='$stage/runtime' timeout --kill-after=20s 90s python3 -B '$stage/fi_dns_customer_upgrade.py' finalize '$stage'"
 verified=yes
