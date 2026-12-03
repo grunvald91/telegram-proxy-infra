@@ -34,6 +34,7 @@ jobs:
           Path('/tmp/fi-live-readiness.sh').write_text(text)
           PY
           bash -n /tmp/fi-live-readiness.sh
+          python3 -B scripts/audit_fi_webproxy_readonly.py --self-test
   live-readiness:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -163,4 +164,10 @@ jobs:
               print('FI_PORT_'+str(port)+'_OCCUPIED='+('unknown' if occupied is None else str(occupied).lower()))
           print('FI_TELEMT_AUDIT_READ_ONLY=true')
           PY
+          # Inspect existing RU/FI WEB services and literal nginx upstreams.
+          # Keep sanitized endpoint inventory only in runner-private temporary files.
+          trap 'rm -f "$work/ru-web.json" "$work/fi-web.json"' EXIT
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller 'python3 - --inventory' < scripts/audit_fi_webproxy_readonly.py > "$work/ru-web.json"
+          fi_node 'python3 - --inventory' < scripts/audit_fi_webproxy_readonly.py > "$work/fi-web.json"
+          python3 -B scripts/audit_fi_webproxy_readonly.py --compare "$work/ru-web.json" "$work/fi-web.json"
           echo 'LIVE_READINESS_READ_ONLY=true'

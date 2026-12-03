@@ -164,6 +164,80 @@ COUNTRY_CERT = ROOT / "fi-country-tls-v2/fullchain.pem"
 COUNTRY_SERVICE = "mnebyvpn-fi-dns-country.service"
 PUBLIC_SOCKET = "mnebyvpn-fi-public-dot.socket"
 
+STARTUP_PHASES = (
+    "load", "identity", "certificate", "origin_baseline", "route_bundle",
+    "controller_ping", "controller_snapshot", "signed_snapshot", "revision_fence", "complete",
+)
+STARTUP_PROBE = '''
+import asyncio, hashlib, json, time
+from importlib import import_module
+phase = 'load'
+try:
+    r = import_module('fi_routed_runtime')
+    phase = 'identity'
+    r.host(r.FI)
+    r.private_dir(r.STATE)
+    assert r.read(r.MARKER, 100) == b'fi-dns-country-v2\\n'
+    phase = 'certificate'
+    r.verify_pair(r.REGIONAL_TLS)
+    phase = 'origin_baseline'
+    base = r.read(r.STATE / 'PrivateCorefile', 120000)
+    assert base == r.corefile_bytes(r.prepare().read_bytes())
+    phase = 'route_bundle'
+    bundle = r.STATE / 'shared-routes'
+    r.private_dir(bundle)
+    raw = {name: r.read(bundle / name, 500000) for name in ('policy.json', 'Corefile', 'nginx.conf')}
+    report = json.loads(r.read(bundle / 'manifest.json', 10000))
+    assert report['local_canary_verified'] is True and report['public_activation'] is False
+    assert report['config_sha256'] == {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+    policy = json.loads(raw['policy.json'])
+    assert len(policy['exact']) == report['exact_count'] and len(policy['families']) == report['family_count']
+    from fi_shared_routes import render_core
+    core = render_core(policy, base.decode('ascii')).encode()
+    assert core == raw['Corefile']
+    assert r.read(r.CONFIG, 500000) == r.country_corefile(core.replace(b'tls://.:18855 {', b'tls://.:8853 {'))
+    async def controller_snapshot():
+        global phase
+        transport = r.ReverseTransport()
+        assert await transport.exchange(r.PING_OP, timeout=8) == r.PONG
+        phase = 'controller_snapshot'
+        return await transport.snapshot()
+    phase = 'controller_ping'
+    signed = asyncio.run(controller_snapshot())
+    phase = 'signed_snapshot'
+    policy = r.validate(json.loads(signed, object_pairs_hook=r.unique_object), time.time())
+    r.verify_signature(policy, r.CONTROLLER, r.CONTROLLER_PIN)
+    assert not policy['grants'] or getattr(r, 'customer_enabled', lambda: False)()
+    phase = 'revision_fence'
+    from fi_dns_highwater import _read_record, signed_revision_record
+    old = _read_record(r.RECEIVE_HIGHWATER, 0)
+    current = signed_revision_record(policy)
+    assert old is None or current['revision'] > old['revision'] or current == old
+    phase = 'complete'
+except Exception:
+    pass
+print(phase)
+'''
+
+
+def country_startup_phase() -> str:
+    runtime = command("systemctl", "show", "--value", "-p", "ExecStart", COUNTRY_SERVICE)
+    if runtime.returncode:
+        return "runtime_unknown"
+    for prefix in ("/opt/mnebyvpn-fi-dns-customers-v1", "/opt/mnebyvpn-fi-dns-country-v2"):
+        if prefix + "/fi_routed_runtime.py" not in runtime.stdout:
+            continue
+        try:
+            result = subprocess.run(["/usr/bin/python3", "-B", "-c", STARTUP_PROBE], cwd=prefix,
+                                    capture_output=True, text=True, timeout=35)
+        except (OSError, subprocess.TimeoutExpired):
+            return "diagnostic_unavailable"
+        phase = result.stdout.splitlines()[-1:]
+        if result.returncode == 0 and phase and phase[0] in STARTUP_PHASES:
+            return phase[0]
+        return "diagnostic_unavailable"
+    return "runtime_unknown"
+
 def read_exact(stream, length):
     out=bytearray()
     while len(out)<length:
@@ -216,6 +290,7 @@ def country_live_summary():
             "public_socket_active":systemd_active(PUBLIC_SOCKET),
             "origin":"not_tested","meter_unknown_credential":"not_tested"}
     if not report["service_active"]:
+        report["startup_phase"] = country_startup_phase()
         return report
     for port in (8853,18854):
         result=command("ss","-H","-lnt","sport = :"+str(port))

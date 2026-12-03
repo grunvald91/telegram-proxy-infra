@@ -58,7 +58,11 @@ if cmp -s "$base/nginx.pilot" "$live_nginx"; then
   systemctl reload nginx
 fi
 if cmp -s "$base/dns.pilot" "$live_dns"; then
-  python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py owner-publish rollback "$base" dns
+  if [[ -f "$base/bulk-publish.py" && -O "$base/bulk-publish.py" && ! -L "$base/bulk-publish.py" ]]; then
+    python3 "$base/bulk-publish.py" rollback "$base"
+  else
+    python3 /opt/mnebydns-maintenance/mnebydns_safe_deploy.py owner-publish rollback "$base" dns
+  fi
   test -x "$base/reload.sh"
   bash "$base/reload.sh" "$live_dns"
 fi

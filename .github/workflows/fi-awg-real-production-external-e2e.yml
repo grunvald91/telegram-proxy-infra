@@ -1,3 +1,4 @@
+# 2026-12-02: verify external AWG handshake, HTTPS egress and canonical pool proof after successful local recovery 46902161610. Existing synthetic slot, signed revoke and customer preservation checks unchanged.
 name: FI217 production AWG signed 30-minute live external health and pool proof
 "on":
   pull_request:

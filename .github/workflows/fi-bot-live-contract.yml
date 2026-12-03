@@ -1,39 +1,168 @@
-name: FI live Telegram issuance contract
+name: FI live Telegram and website issuance contract
 "on":
   pull_request:
-    paths: ["nodekit/fi_bot_live_contract.mjs", ".github/workflows/fi-bot-live-contract.yml"]
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+    paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   push:
     branches: [main]
-    paths: ["nodekit/fi_bot_live_contract.mjs", ".github/workflows/fi-bot-live-contract.yml"]
+    paths: ["nodekit/fi_bot_live_contract.mjs", "nodekit/fi_web_live_contract.sql", ".github/workflows/fi-bot-live-contract.yml"]
   workflow_dispatch:
 permissions: {contents: read}
 concurrency:
-  group: mnebyvpn-live-telegram-main
+  group: mnebyvpn-live-telegram-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   offline:
     runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: mnebyvpn_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U test -d mnebyvpn_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - run: node --check nodekit/fi_bot_live_contract.mjs
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: c53a68699b348ab529edd44c36d5846bb5900929
+          path: source-fi-fixture
+          persist-credentials: false
+      - name: Validate new live runner syntax without SSH
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess
+          text=pathlib.Path('.github/workflows/fi-bot-live-contract.yml').read_text()
+          script=text.rsplit("\n      - name: Verify live website flags, scoped connection and rollback-only issuance\n",1)[1]
+          lines=script.split("python3 - <<'PY'\n",1)[1].split("\n          PY",1)[0].splitlines()
+          source="\n".join(line[10:] for line in lines)
+          compile(source,"fi-web-live-runner","exec")
+          runtime=source.split('runtime = """',1)[1].split('"""',1)[0]
+          subprocess.run(["node","--input-type=module","--check"],input=runtime,text=True,check=True)
+          PY
+      - name: Verify website SQL contract using a disposable PostgreSQL database
+        env:
+          PGHOST: localhost
+          PGPORT: '5432'
+          PGUSER: test
+          PGPASSWORD: test
+          PGDATABASE: mnebyvpn_test
+        run: |
+          set -Eeuo pipefail
+          test "$PGDATABASE" = mnebyvpn_test
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client >/dev/null
+          psql -v ON_ERROR_STOP=1 -c "CREATE ROLE mnebyvpn_site_auth NOLOGIN; CREATE ROLE mnebyvpn_awg_delivery NOLOGIN NOINHERIT;" >/dev/null
+          psql -v ON_ERROR_STOP=1 -c "CREATE TABLE deployment_schema_migrations(file_name text PRIMARY KEY)" >/dev/null
+          # Exact reviewed migration sequence from the pinned source CI.
+          for file in \
+            source-fi-fixture/db/migrations/0001_initial.sql \
+            source-fi-fixture/db/migrations/0002_billing_and_reconcile.sql \
+            source-fi-fixture/db/migrations/0003_permanent_ipv6_claims.sql \
+            source-fi-fixture/db/migrations/0004_catalog_and_orders.sql \
+            source-fi-fixture/db/migrations/0005_outbox_retries.sql \
+            source-fi-fixture/db/migrations/0006_referral_invites.sql \
+            source-fi-fixture/db/migrations/0007_trials_and_throttle.sql \
+            source-fi-fixture/db/migrations/0008_pricing_drafts.sql \
+            source-fi-fixture/db/migrations/0009_trial_activation_on_provision.sql \
+            source-fi-fixture/db/migrations/0010_late_payment_capture.sql \
+            source-fi-fixture/db/migrations/0011_telegram_invoice_dispatch.sql \
+            source-fi-fixture/db/migrations/0012_website_renewals.sql \
+            source-fi-fixture/db/migrations/0013_entitlement_credits.sql \
+            source-fi-fixture/db/migrations/0014_website_sessions.sql \
+            source-fi-fixture/db/migrations/0015_dns_credit_metering.sql \
+            source-fi-fixture/db/migrations/0016_vpn_subscription_links.sql \
+            source-fi-fixture/db/migrations/0017_web_guest_trials.sql \
+            source-fi-fixture/db/migrations/0018_website_support_tickets.sql \
+            source-fi-fixture/db/migrations/0019_vpn_1device_owner_prices.sql \
+            source-fi-fixture/db/migrations/0020_vpn_stars_prices.sql \
+            source-fi-fixture/db/migrations/0021_vpn_expiry_reminders.sql \
+            source-fi-fixture/db/migrations/0022_vpn_stars_owner_update.sql \
+            source-fi-fixture/db/migrations/0100_site_provider_identities.sql \
+            source-fi-fixture/db/migrations/0101_email_otp_and_trial_devices.sql \
+            source-fi-fixture/db/migrations/0102_trial_paid_renewal.sql \
+            source-fi-fixture/db/migrations/0103_website_subscription_permissions.sql \
+            source-fi-fixture/db/migrations/0104_purchase_notifications.sql \
+            source-fi-fixture/db/migrations/0105_paid_vpn_activation_clock.sql \
+            source-fi-fixture/db/migrations/0106_telegram_trial_auto_ready.sql \
+            source-fi-fixture/db/migrations/0107_website_referral_permissions.sql \
+            source-fi-fixture/db/migrations/0108_dns_admin_domains.sql \
+            source-fi-fixture/db/migrations/0109_dns_admin_route_approval.sql \
+            source-fi-fixture/db/migrations/0111_dns_mtproxy_bonus_credentials.sql \
+            source-fi-fixture/db/migrations/0120_personal_dot_query_quota.sql \
+            source-fi-fixture/db/migrations/0121_personal_dns_stars_200_draft.sql \
+            source-fi-fixture/db/migrations/0122_personal_dns_native_query_billing.sql \
+            source-fi-fixture/db/migrations/0123_yookassa_review_login.sql \
+            source-fi-fixture/db/migrations/0124_smart_dns_four_stars_offers.sql \
+            source-fi-fixture/db/migrations/0125_website_personal_dns_apple.sql \
+            source-fi-fixture/db/migrations/0126_owner_dns_links.sql \
+            source-fi-fixture/db/migrations/0127_vpn_additional_nodes.sql \
+            source-fi-fixture/db/migrations/0128_vpn_node_enrollment.sql \
+            source-fi-fixture/db/migrations/0129_node_enrollment_guard.sql \
+            source-fi-fixture/db/migrations/0130_owner_dns_video_routes.sql \
+            source-fi-fixture/db/migrations/0131_vpn_awg_peer_allocations.sql \
+            source-fi-fixture/db/migrations/0132_yookassa_and_3in1_catalog.sql \
+            source-fi-fixture/db/migrations/0133_vpn_awg_command_outbox.sql \
+            source-fi-fixture/db/migrations/0134_stars_ratio_and_3in1_bot.sql \
+            source-fi-fixture/db/migrations/0135_awg_worker_row_lock_gateway.sql \
+            source-fi-fixture/db/migrations/0136_awg_device_enrollment_queue.sql \
+            source-fi-fixture/db/migrations/0137_awg_controller_subscription_enrollment.sql \
+            source-fi-fixture/db/migrations/0138_awg_worker_provisioning_read.sql \
+            source-fi-fixture/db/migrations/0139_awg_peer_address_trigger_owner.sql \
+            source-fi-fixture/db/migrations/0140_trial_smart_dns_delivery.sql \
+            source-fi-fixture/db/migrations/0141_owner_manual_sales.sql \
+            source-fi-fixture/db/migrations/0142_owner_vpn_three_device_seats.sql \
+            source-fi-fixture/db/migrations/0147_vpn_shared_connection_leases.sql \
+            source-fi-fixture/db/migrations/0148_vpn_shared_verified_node_admission.sql \
+            source-fi-fixture/db/migrations/0149_vpn_shared_node_identity_pin_guard.sql \
+            source-fi-fixture/db/migrations/0150_fi_regional_dns_query_meter.sql \
+            source-fi-fixture/db/migrations/0151_fi_dns_meter_verified_rpc.sql \
+            source-fi-fixture/db/migrations/0152_fi_dns_snapshot_source.sql \
+            source-fi-fixture/db/migrations/0153_website_vpn_trial_recovery.sql \
+            source-fi-fixture/db/migrations/0154_website_trial_recovery_invites.sql \
+            source-fi-fixture/db/migrations/0155_legacy_email_trial_backfill.sql \
+            source-fi-fixture/db/migrations/0156_regional_dns_credential_issuer.sql \
+            source-fi-fixture/db/migrations/0157_regional_dns_telegram_access.sql \
+            source-fi-fixture/db/migrations/0158_website_regional_dns_access.sql \
+            source-fi-fixture/db/migrations/0159_fi_dns_trial_eligibility.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$file" >/dev/null
+            psql -v ON_ERROR_STOP=1 -c "INSERT INTO deployment_schema_migrations VALUES ('${file##*/}')" >/dev/null
+          done
+          # Only the disposable fixture may change its gate.
+          psql -v ON_ERROR_STOP=1 -c "UPDATE fi_dns_meter_gate SET enabled=true WHERE singleton" >/dev/null
+          psql -X -qAt -v ON_ERROR_STOP=1 -f nodekit/fi_web_live_contract.sql | grep -Fx 'FI_WEB_DB_CONTRACT=PASS'
   live:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     environment: node-fi
     env:
       RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Test actual bot logic with uncommitted synthetic fixture
+      - name: Prepare existing pinned SSH transport
+        id: prepare
         run: |
           set -Eeuo pipefail
           test -n "$RU_PASSWORD"
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+      - name: Test actual bot logic with uncommitted synthetic fixture
+        run: |
+          set -Eeuo pipefail
           python3 - <<'PY'
           import os,pathlib,shlex,subprocess,re
           source=pathlib.Path("nodekit/fi_bot_live_contract.mjs").read_text()
@@ -45,4 +174,51 @@ jobs:
           if p.returncode!=0 or "FI_BOT_LIVE_CONTRACT=PASS" not in p.stdout.splitlines():
               print("FI_BOT_REMOTE_EXIT="+str(p.returncode))
               raise SystemExit(2)
+          PY
+
+      - name: Verify live website flags, scoped connection and rollback-only issuance
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import os,pathlib,shlex,subprocess,re
+          runtime = """
+          import {Client} from 'pg';
+          import {websitePersonalDnsStatus,issueWebsitePersonalDnsProfile} from './packages/web/src/personal-dns-apple.ts';
+          import {randomUUID,randomBytes} from 'node:crypto';
+          let db,stage='flags';
+          try {
+            for(const flag of ['WEB_NETWORK_PROVISIONING_VERIFIED','WEB_PERSONAL_DNS_APPLE_ENABLED','WEB_PERSONAL_DNS_DOT_E2E_VERIFIED'])
+              if(process.env[flag]!=='yes')throw Error('flag');
+            stage='database';
+            if(!process.env.WEB_AUTH_DATABASE_URL)throw Error('database');
+            db=new Client({connectionString:process.env.WEB_AUTH_DATABASE_URL,connectionTimeoutMillis:5000,statement_timeout:8000});
+            await db.connect();
+            stage='role';
+            const r=await db.query("SELECT current_database()='mnebyvpn_stage' AS canonical,current_user='mnebyvpn_site_auth' AS scoped, has_function_privilege(current_user,'public.website_regional_dns_status(text,uuid)','EXECUTE') AS can_status, has_function_privilege(current_user,'public.website_issue_regional_dns_credential(text,uuid,text,bigint)','EXECUTE') AS can_issue");
+            if(!r.rows[0].canonical||!r.rows[0].scoped||!r.rows[0].can_status||!r.rows[0].can_issue)throw Error('role');
+            stage='unknown-session';
+            const session=randomBytes(32).toString('hex'),entitlement=randomUUID();
+            if(await websitePersonalDnsStatus(db,session,entitlement,'FI')!==null)throw Error('unknown');
+            if((await issueWebsitePersonalDnsProfile(db,session,entitlement,'issue',undefined,'FI')).kind!=='inactive')throw Error('unauthorized');
+            console.log('FI_WEB_RUNTIME=PASS');
+          } catch {console.log('FI_WEB_RUNTIME=BLOCKED:'+stage);process.exitCode=2;}
+          finally {if(db)await db.end().catch(()=>{process.exitCode=3;});}
+          """
+          sql=pathlib.Path("nodekit/fi_web_live_contract.sql").read_text()
+          commands=[
+            ("docker exec mnebyvpn-public-web node --experimental-strip-types --input-type=module -e "+shlex.quote(runtime),None,"FI_WEB_RUNTIME=PASS"),
+            ("docker exec -i mnebyvpn-stage-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage",sql,"FI_WEB_DB_CONTRACT=PASS"),
+          ]
+          env=dict(os.environ,SSHPASS=os.environ["RU_PASSWORD"])
+          for command,stdin,expected in commands:
+              args=["sshpass","-e","ssh","-T","-F","/dev/null","-o","StrictHostKeyChecking=yes","-o","GlobalKnownHostsFile=/dev/null","-o","HostKeyAlgorithms=ssh-ed25519","-o","UpdateHostKeys=no","-o","ForwardAgent=no","-o","ClearAllForwardings=yes","-o","ControlMaster=no","-o","PubkeyAuthentication=no","-o","PreferredAuthentications=password","-o","ConnectTimeout=12","-o","LogLevel=ERROR","-o","UserKnownHostsFile="+str(pathlib.Path("ops/mnebydns-owner-ssh-known_hosts").resolve()),"root@188.120.254.223",command]
+              kwargs={"input":stdin} if stdin is not None else {"stdin":subprocess.DEVNULL}
+              p=subprocess.run(args,text=True,capture_output=True,env=env,timeout=100,**kwargs)
+              if p.returncode!=0 or expected not in p.stdout.splitlines():
+                  for line in p.stdout.splitlines():
+                      if re.fullmatch(r'FI_WEB_RUNTIME=BLOCKED:(flags|database|role|unknown-session)',line):print(line)
+                  print(expected.split("=")[0]+"=BLOCKED")
+                  raise SystemExit(2)
+              print(expected)
           PY

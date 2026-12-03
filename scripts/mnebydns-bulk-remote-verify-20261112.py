@@ -6,6 +6,7 @@ provided by the live preflight; no DNS/HTTP/SQL operations performed.
 """
 from __future__ import annotations
 import argparse
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -33,6 +34,7 @@ def check(work: Path, base: Path):
     n=(base/"nginx.before").read_text()
     if sha(c)!=expected["source_sha256"]["core"] or sha(n)!=expected["source_sha256"]["nginx"]:
         raise RuntimeError("Live checkpoint changed after preflight")
+    tags = []
     for item in manifest:
         parts=item.split("\t")
         if len(parts)!=2:
@@ -41,7 +43,11 @@ def check(work: Path, base: Path):
         ip=policy.validated_public_ip(parts[1])
         c=policy.core_add(c,host)
         n=policy.nginx_add(n,host,ip)
-        if c.count(policy.mark(host))!=2 or n.count(policy.mark(host))!=2:
+        tags.append(policy.mark(host))
+    for config in (c, n):
+        lines = Counter(line.strip() for line in config.splitlines())
+        if any(lines[f"# {boundary} {tag}"] != 1
+               for tag in tags for boundary in ("BEGIN", "END")):
             raise RuntimeError("Duplicate or missing exact marker")
     if sha(c)!=expected["target_sha256"]["core"] or sha(n)!=expected["target_sha256"]["nginx"]:
         raise RuntimeError("Re-rendered target hashes do not match preflight")
