@@ -3,6 +3,7 @@
 -- actual website role for all customer-facing calls. Do not touch the gate.
 \set ON_ERROR_STOP on
 BEGIN;
+SET LOCAL search_path=pg_catalog,public,pg_temp;
 SET LOCAL lock_timeout='3s';
 SET LOCAL statement_timeout='10s';
 SET LOCAL idle_in_transaction_session_timeout='45s';
@@ -10,7 +11,8 @@ DO $contract$
 DECLARE
  a uuid; b uuid:=gen_random_uuid(); o uuid; e uuid;
  sa text; sb text:=encode(sha256(convert_to(b::text,'UTF8')),'hex');
- de text; fi text; fi2 text; de_hash text;
+ de text; fi text; fi2 text; de_hash text; fi_hash text; fi2_hash text;
+ req uuid; req2 uuid;
  t timestamptz; is_trial boolean;
  actor bigint:=1000000000000+floor(random()*100000000)::bigint;
 BEGIN
@@ -29,6 +31,9 @@ BEGIN
   fi:=substr(replace(o::text,'-',''),1,12);
   fi2:=substr(replace(e::text,'-',''),1,12);
   de_hash:=encode(sha256(convert_to(de,'UTF8')),'hex');
+  fi_hash:=encode(sha256(convert_to('MNEBYVPN_COUNTRY_DNS_V1','UTF8')||decode('00','hex')||convert_to('FI','UTF8')||decode('00','hex')||convert_to(fi,'UTF8')),'hex');
+  fi2_hash:=encode(sha256(convert_to('MNEBYVPN_COUNTRY_DNS_V1','UTF8')||decode('00','hex')||convert_to('FI','UTF8')||decode('00','hex')||convert_to(fi2,'UTF8')),'hex');
+  req:=gen_random_uuid(); req2:=gen_random_uuid();
   t:=clock_timestamp()-interval '1 minute';
   IF is_trial THEN
    IF EXISTS(SELECT 1 FROM accounts WHERE telegram_user_id=actor) THEN RAISE EXCEPTION 'fixture collision'; END IF;
@@ -52,19 +57,32 @@ BEGIN
   INSERT INTO website_sessions(token_sha256,account_id,expires_at)
   VALUES(sa,a,clock_timestamp()+interval '10 minutes');
   EXECUTE 'SET LOCAL ROLE mnebyvpn_site_auth';
-  IF website_regional_dns_status(sa,e) IS NOT NULL THEN RAISE EXCEPTION 'FI before DE'; END IF;
-  IF website_issue_personal_dns_credential(sa,e,de,de_hash)<>'ISSUED' THEN RAISE EXCEPTION 'DE issue'; END IF;
-  IF website_regional_dns_status(sb,e) IS NOT NULL OR website_issue_regional_dns_credential(sb,e,fi,0)<>'DENY_OWNER' THEN RAISE EXCEPTION 'owner isolation'; END IF;
+  IF current_user IS DISTINCT FROM 'mnebyvpn_site_auth' THEN RAISE EXCEPTION 'wrong site role'; END IF;
+  IF website_regional_dns_status(sa,e) IS NOT NULL OR website_issue_regional_dns_credential(sa,e,fi,0) IS DISTINCT FROM 'DENY_INACTIVE' THEN RAISE EXCEPTION 'FI before DE'; END IF;
+  IF website_issue_personal_dns_credential(sa,e,de,de_hash) IS DISTINCT FROM 'ISSUED' THEN RAISE EXCEPTION 'DE issue'; END IF;
+  IF website_regional_dns_status(sb,e) IS NOT NULL OR website_issue_regional_dns_credential(sb,e,fi,0) IS DISTINCT FROM 'DENY_OWNER' THEN RAISE EXCEPTION 'owner isolation'; END IF;
   IF website_regional_dns_status(sa,e)->>'issued' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'FI status'; END IF;
-  IF website_issue_regional_dns_credential(sa,e,fi,0)<>'ISSUED' THEN RAISE EXCEPTION 'FI issue'; END IF;
-  IF website_regional_dns_status(sa,e)->>'revision' IS DISTINCT FROM '1' THEN RAISE EXCEPTION 'FI revision'; END IF;
-  IF website_issue_regional_dns_credential(sa,e,fi2,0)<>'DENY_STALE' THEN RAISE EXCEPTION 'FI stale'; END IF;
-  IF website_issue_regional_dns_credential(sa,e,fi2,1)<>'ROTATED' THEN RAISE EXCEPTION 'FI rotate'; END IF;
+  IF website_issue_regional_dns_credential(sa,e,fi,0) IS DISTINCT FROM 'ISSUED' THEN RAISE EXCEPTION 'FI issue'; END IF;
+  IF website_regional_dns_status(sa,e) IS DISTINCT FROM jsonb_build_object('issued',true,'revision',1,'revoked',false) THEN RAISE EXCEPTION 'FI revision'; END IF;
+  IF website_issue_regional_dns_credential(sa,e,fi2,0) IS DISTINCT FROM 'DENY_STALE' THEN RAISE EXCEPTION 'FI stale'; END IF;
+  IF website_issue_regional_dns_credential(sa,e,fi2,1) IS DISTINCT FROM 'ROTATED' THEN RAISE EXCEPTION 'FI rotate'; END IF;
+  IF website_regional_dns_status(sa,e) IS DISTINCT FROM jsonb_build_object('issued',true,'revision',2,'revoked',false) THEN RAISE EXCEPTION 'FI rotation status'; END IF;
   EXECUTE 'RESET ROLE';
+  IF NOT EXISTS(SELECT 1 FROM fi_dns_regional_credentials WHERE entitlement_id=e AND token_sha256=fi2_hash AND credential_revision=2 AND revoked_at IS NULL) THEN RAISE EXCEPTION 'FI rotation persisted'; END IF;
+  IF fi_dns_meter_apply('reserve',gen_random_uuid(),fi_hash) IS DISTINCT FROM 'DENY_UNKNOWN' THEN RAISE EXCEPTION 'old FI credential accepted'; END IF;
+  IF reserve_personal_dns_query(de,req) IS DISTINCT FROM 'RESERVED' THEN RAISE EXCEPTION 'DE reserve'; END IF;
+  IF finish_personal_dns_query(req,true) IS DISTINCT FROM 'SETTLED' THEN RAISE EXCEPTION 'DE settle'; END IF;
+  IF fi_dns_meter_apply('reserve',req2,fi2_hash) IS DISTINCT FROM 'RESERVED' THEN RAISE EXCEPTION 'FI reserve'; END IF;
+  IF fi_dns_meter_apply('settle',req2) IS DISTINCT FROM 'SETTLED' THEN RAISE EXCEPTION 'FI settle'; END IF;
+  IF NOT EXISTS(SELECT 1 FROM personal_dns_query_windows WHERE entitlement_id=e AND period_index=0 AND used_queries=2 AND reserved_queries=0) THEN RAISE EXCEPTION 'shared counter'; END IF;
   IF NOT EXISTS(SELECT 1 FROM personal_dns_credentials WHERE entitlement_id=e AND token_sha256=de_hash) THEN RAISE EXCEPTION 'DE changed'; END IF;
-  UPDATE website_sessions SET revoked_at=clock_timestamp() WHERE token_sha256=sa;
+  UPDATE website_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE token_sha256=sa;
   EXECUTE 'SET LOCAL ROLE mnebyvpn_site_auth';
-  IF website_regional_dns_status(sa,e) IS NOT NULL OR website_issue_regional_dns_credential(sa,e,fi,2)<>'DENY_OWNER' THEN RAISE EXCEPTION 'revoked session'; END IF;
+  IF website_regional_dns_status(sa,e) IS NOT NULL OR website_issue_regional_dns_credential(sa,e,fi,2) IS DISTINCT FROM 'DENY_OWNER' THEN RAISE EXCEPTION 'expired session'; END IF;
+  EXECUTE 'RESET ROLE';
+  UPDATE website_sessions SET expires_at=clock_timestamp()+interval '10 minutes',revoked_at=clock_timestamp() WHERE token_sha256=sa;
+  EXECUTE 'SET LOCAL ROLE mnebyvpn_site_auth';
+  IF website_regional_dns_status(sa,e) IS NOT NULL OR website_issue_regional_dns_credential(sa,e,fi,2) IS DISTINCT FROM 'DENY_OWNER' THEN RAISE EXCEPTION 'revoked session'; END IF;
   EXECUTE 'RESET ROLE';
  END LOOP;
 END;
