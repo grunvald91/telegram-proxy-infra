@@ -24,7 +24,11 @@ jobs:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: mnebyvpn_test
         ports: ['5432:5432']
-        options: --health-cmd 'pg_isready -U test -d mnebyvpn_test' --health-interval 5s --health-timeout 5s --health-retries 10
+        options: >-
+          --health-cmd "pg_isready -U test -d mnebyvpn_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -40,7 +44,7 @@ jobs:
           python3 - <<'PY'
           import pathlib, subprocess
           text=pathlib.Path('.github/workflows/fi-bot-live-contract.yml').read_text()
-          script=text.split("      - name: Verify live website flags, scoped connection and rollback-only issuance",1)[1]
+          script=text.rsplit("\n      - name: Verify live website flags, scoped connection and rollback-only issuance\n",1)[1]
           lines=script.split("python3 - <<'PY'\n",1)[1].split("\n          PY",1)[0].splitlines()
           source="\n".join(line[10:] for line in lines)
           compile(source,"fi-web-live-runner","exec")
