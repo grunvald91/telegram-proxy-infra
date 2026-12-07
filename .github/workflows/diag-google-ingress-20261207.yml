@@ -1,0 +1,32 @@
+name: Google RU188 read-only HTTPS and media baseline
+on:
+  push:
+    branches: [diag/google-ingress-20261207]
+    paths: [.github/workflows/diag-google-ingress-20261207.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Compare ordinary public HTTPS directly and via known owner ingress
+        shell: bash
+        run: |
+          set -eu
+          probe() {
+            local kind="$1" host="$2" uri="$3" source="$4" result status
+            local -a options=()
+            if [[ "$source" == "RU188" ]]; then options+=(--resolve "$host:443:188.120.254.223"); fi
+            if [[ "$kind" == "GoogleStorageMP4" ]]; then options+=(--range 0-1023); fi
+            status=0
+            result="$(curl -s --connect-timeout 4 --max-time 8 --max-filesize 1048576 -o /dev/null -w 'http=%{http_code} tls=%{ssl_verify_result} bytes=%{size_download}' "${options[@]}" "https://$host$uri")" || status=$?
+            printf '%s %s curl=%s %s\n' "$kind" "$source" "$status" "$result"
+          }
+          for edge in DIRECT RU188; do
+            probe Google www.google.com /generate_204 "$edge" &
+            probe YouTube www.youtube.com /robots.txt "$edge" &
+            probe Googlevideo rr1---sn-gxuo03g-ig3s.googlevideo.com / "$edge" &
+            probe GoogleStorageMP4 storage.googleapis.com /gtv-videos-bucket/sample/ForBiggerJoyrides.mp4 "$edge" &
+          done
+          wait
