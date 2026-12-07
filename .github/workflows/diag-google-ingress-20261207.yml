@@ -65,33 +65,12 @@ jobs:
           for kind, pat in kinds.items():
               lines=[line for line in rules.stdout.splitlines() if not line.lstrip().startswith('#') and re.search(pat,line)]
               print('nginx_'+kind+'_mentions',len(lines))
-          # Inspect only stream dispatch metadata; never print HTTP config, keys, or payloads.
-          section=rules.stdout
-          directives={}
-          for line in section.splitlines():
-              line=line.strip()
-              if not line or line.startswith('#'): continue
-              m=re.fullmatch(r'(?:proxy_pass|server|listen)\s+(\$?[-A-Za-z0-9._:]+)(?:\s+[-A-Za-z0-9._=:\s]+)?;',line)
-              if not m: continue
-              route=m.group(1).lower()
-              if route.startswith('
-          matches=[line for line in nat.stdout.splitlines() if '--dport 443' in line]
-          print('nat443_count',len(matches),'with_public_de89',sum('89.125.90.101' in x for x in matches))
-          route=cmd('ip','-json','route','show')
-          print('known_private_tunnel_routes',sum(1 for item in json.loads(route.stdout or '[]') if str(item.get('dev','')).lower().startswith(('wg','awg','tun'))))
-          PY
-):
-                  kind='variable'
-              elif route.split(':')[0] in ('127.0.0.1','localhost'): kind='loopback'
-              elif re.match(r'^89\.125\.90\.101:',route): kind='direct-de89'
-              elif re.match(r'^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d',route): kind='private-address'
-              else: continue
-              feature=(line.split(None,1)[0],kind)
-              directives[feature]=directives.get(feature,0)+1
-          print('routing_directive_kinds', sorted((a,b,n) for (a,b),n in directives.items()))
-          print('stream_sni_maps_count',sum(1 for line in section.splitlines() if re.search(r'^\s*map\s+\$ssl_preread_server_name\b',line)))
+          config=rules.stdout
+          print('stream_sni_maps_count',sum(1 for line in config.splitlines() if re.search(r'^\s*map\s+\$ssl_preread_server_name\b',line)))
+          print('stream_preread_enabled_count',sum(1 for line in config.splitlines() if re.search(r'^\s*ssl_preread\s+on\s*;',line)))
+          print('dynamic_stream_targets',sum(1 for line in config.splitlines() if re.search(r'^\s*proxy_pass\s+\$',line)))
           fixed=['googlevideo.com','youtube.com','googleapis.com']
-          print('known_names_in_stream_output',[(name, bool(re.search(r'(?<![a-z])'+re.escape(name)+r'(?![a-z])',section,re.I))) for name in fixed])
+          print('known_names_in_stream_output',[(name, bool(re.search(r'(?<![a-z])'+re.escape(name)+r'(?![a-z])',config,re.I))) for name in fixed])
           nat=cmd('iptables','-t','nat','-S')
           matches=[line for line in nat.stdout.splitlines() if '--dport 443' in line]
           print('nat443_count',len(matches),'with_public_de89',sum('89.125.90.101' in x for x in matches))
