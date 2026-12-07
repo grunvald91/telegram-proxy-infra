@@ -108,6 +108,19 @@ jobs:
                           choice=('host-match',describe_target(target))
                           break
                   print('synthetic_map_check',number,host,choice)
+          exit_targets=set()
+          for body in maps:
+              for line in body.splitlines():
+                  m=re.fullmatch(r'\s*default\s+([0-9.]+):(\d{1,5});\s*',line)
+                  if m and m.group(1) in de_owned and m.group(1) != '89.125.90.101':
+                      exit_targets.add((m.group(1),m.group(2)))
+          print('verified_internal_route_targets',len(exit_targets))
+          if len(exit_targets)==1:
+              target_ip,target_port=next(iter(exit_targets))
+              for attempt in range(1,4):
+                  for index,host in enumerate(hosts,1):
+                      res=cmd('curl','-s','--connect-timeout','4','--max-time','7','--connect-to',f'{host}:443:{target_ip}:{target_port}', '-o','/dev/null','-w','http=%{http_code} connected=%{time_connect} tls=%{time_appconnect}',f'https://{host}/robots.txt' if index==1 else f'https://{host}/')
+                      print('inner_route_sample',attempt,index,'exit='+str(res.returncode),res.stdout,flush=True)
           nat=cmd('iptables','-t','nat','-S')
           matches=[line for line in nat.stdout.splitlines() if '--dport 443' in line]
           print('nat443_count',len(matches),'with_public_de89',sum('89.125.90.101' in x for x in matches))
