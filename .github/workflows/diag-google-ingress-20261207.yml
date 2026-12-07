@@ -64,9 +64,21 @@ jobs:
                       tokens = re.findall(r'(?<![\w.])(?:89\.125\.90\.101|127\.0\.0\.1|188\.120\.254\.223):\d{2,5}(?!\d)', line)
                       safe_targets.update(tokens)
                   print(f'{family}_literal_targets=' + ','.join(sorted(safe_targets)))
-          probes = [('media','rr1---sn-gxuo03g-ig3s.googlevideo.com','/'),('page','www.youtube.com','/robots.txt')]
-          for label, host, path in probes:
-              for edge, address in [('RU188','188.120.254.223'),('DE89','89.125.90.101')]:
-                  result = subprocess.run(['curl','-s','--connect-timeout','4','--max-time','7','--resolve',f'{host}:443:{address}','-o','/dev/null','-w','http=%{http_code} tls=%{ssl_verify_result}',f'https://{host}{path}'],capture_output=True,text=True,timeout=9)
-                  print(f'from188 {label} {edge} exit={result.returncode} {result.stdout}')
+          import concurrent.futures, time
+          route = subprocess.run(['ip','route','get','89.125.90.101'],capture_output=True,text=True,timeout=5)
+          dev = re.search(r'\bdev (\S+)', route.stdout)
+          iface = dev.group(1).lower() if dev else ''
+          print('to_de89_route=' + ('tunnel' if iface.startswith(('wg','awg','tun')) else 'ordinary-interface' if iface else 'unknown'),flush=True)
+          probe_hosts = [('media1','rr1---sn-gxuo03g-ig3s.googlevideo.com','/'),('media2','rr1---sn-4g5edns6.googlevideo.com','/'),('page','www.youtube.com','/robots.txt')]
+          edges = [('RU188','188.120.254.223'),('DE89','89.125.90.101')]
+          def probe(row):
+              label, host, path, edge, address = row
+              result = subprocess.run(['curl','-s','--connect-timeout','4','--max-time','7','--resolve',f'{host}:443:{address}','-o','/dev/null','-w','http=%{http_code} connect=%{time_connect} tls=%{time_appconnect}',f'https://{host}{path}'],capture_output=True,text=True,timeout=9)
+              return f'from188 {label} {edge} exit={result.returncode} {result.stdout}'
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              for attempt in range(1,5):
+                  for result in pool.map(probe, [(*host,*edge) for host in probe_hosts for edge in edges]):
+                      print(f'check={attempt} {result}',flush=True)
+                  if attempt < 4:
+                      time.sleep(2)
           PY
