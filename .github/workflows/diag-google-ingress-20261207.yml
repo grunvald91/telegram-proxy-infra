@@ -51,34 +51,23 @@ jobs:
           grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
           sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
           sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no -o ConnectTimeout=12 -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 'python3 -B -' <<'PY'
-          import re, subprocess
-          config = subprocess.run(['nginx','-T'], capture_output=True, text=True, timeout=10)
-          print('nginx_config_read_ok=' + str(config.returncode == 0))
-          if config.returncode == 0:
-              for family in ('googlevideo', 'youtube', 'googleapis', 'google'):
-                  matches = [line for line in config.stdout.splitlines()
-                             if re.match(r'^\s*[^#\s]', line) and re.search(r'(?<![a-z])' + family + r'(?![a-z])', line, re.I)]
-                  print(f'{family}_rule_mentions={len(matches)}')
-                  safe_targets = set()
-                  for line in matches:
-                      tokens = re.findall(r'(?<![\w.])(?:89\.125\.90\.101|127\.0\.0\.1|188\.120\.254\.223):\d{2,5}(?!\d)', line)
-                      safe_targets.update(tokens)
-                  print(f'{family}_literal_targets=' + ','.join(sorted(safe_targets)))
-          import concurrent.futures, time
-          route = subprocess.run(['ip','route','get','89.125.90.101'],capture_output=True,text=True,timeout=5)
-          dev = re.search(r'\bdev (\S+)', route.stdout)
-          iface = dev.group(1).lower() if dev else ''
-          print('to_de89_route=' + ('tunnel' if iface.startswith(('wg','awg','tun')) else 'ordinary-interface' if iface else 'unknown'),flush=True)
-          probe_hosts = [('media1','rr1---sn-gxuo03g-ig3s.googlevideo.com','/'),('media2','rr1---sn-4g5edns6.googlevideo.com','/'),('page','www.youtube.com','/robots.txt')]
-          edges = [('RU188','188.120.254.223'),('DE89','89.125.90.101')]
-          def probe(row):
-              label, host, path, edge, address = row
-              result = subprocess.run(['curl','-s','--connect-timeout','4','--max-time','7','--resolve',f'{host}:443:{address}','-o','/dev/null','-w','http=%{http_code} connect=%{time_connect} tls=%{time_appconnect}',f'https://{host}{path}'],capture_output=True,text=True,timeout=9)
-              return f'from188 {label} {edge} exit={result.returncode} {result.stdout}'
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-              for attempt in range(1,5):
-                  for result in pool.map(probe, [(*host,*edge) for host in probe_hosts for edge in edges]):
-                      print(f'check={attempt} {result}',flush=True)
-                  if attempt < 4:
-                      time.sleep(2)
+          import collections, json, re, subprocess
+          def cmd(*args):
+              return subprocess.run(args,capture_output=True,text=True,timeout=12)
+          listeners=cmd('ss','-H','-ltnp','( sport = :443 )')
+          names={name for line in listeners.stdout.splitlines() for name in re.findall(r'users:\(\("([A-Za-z0-9._-]{1,48})"',line)}
+          known={'nginx','haproxy','docker-proxy','xray','caddy','envoy','cloudflared','sniproxy','sing-box','socat','traefik'}
+          print('known_https_listeners',sorted(names & known),'other_count',len(names-known))
+          info=cmd('docker','ps','--format','{{.Ports}}')
+          print('docker_published_tcp443',sum(':443->' in x for x in info.stdout.splitlines()))
+          rules=cmd('nginx','-T')
+          kinds={'public_de89':r'(?<!\d)89\.125\.90\.101:', 'local':r'(?<!\d)127\.0\.0\.1:', 'private_address':r'\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+):'}
+          for kind, pat in kinds.items():
+              lines=[line for line in rules.stdout.splitlines() if not line.lstrip().startswith('#') and re.search(pat,line)]
+              print('nginx_'+kind+'_mentions',len(lines))
+          nat=cmd('iptables','-t','nat','-S')
+          matches=[line for line in nat.stdout.splitlines() if '--dport 443' in line]
+          print('nat443_count',len(matches),'with_public_de89',sum('89.125.90.101' in x for x in matches))
+          route=cmd('ip','-json','route','show')
+          print('known_private_tunnel_routes',sum(1 for item in json.loads(route.stdout or '[]') if str(item.get('dev','')).lower().startswith(('wg','awg','tun'))))
           PY
