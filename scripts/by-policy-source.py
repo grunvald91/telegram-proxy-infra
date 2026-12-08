@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 
 spec = importlib.util.spec_from_file_location(
     "de_personal", Path(__file__).with_name("mnebydns-google-de-personal.py"),
@@ -66,7 +67,32 @@ def read_source():
     return raw, digest, count
 
 
+def encode_snapshot(raw, digest):
+    """Preserve the exact verified controller policy bytes; no filtered copy."""
+    import base64
+    validate(raw, digest)
+    return json.dumps({"sha256": digest, "policy": base64.b64encode(raw).decode("ascii")},
+                      separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def decode_snapshot(blob, expected):
+    import base64
+    if len(blob)>700000:
+        raise ValueError("shared_snapshot_too_large")
+    bundle=json.loads(blob)
+    if not isinstance(bundle,dict) or set(bundle)!={"sha256","policy"} or bundle["sha256"]!=expected:
+        raise ValueError("shared_snapshot_identity_mismatch")
+    raw=base64.b64decode(bundle["policy"],validate=True)
+    digest,count=validate(raw,expected)
+    return raw,digest,count
+
+
 if __name__ == "__main__":
-    _, digest, count = read_source()
-    print(f"BY_SHARED_SOURCE_RULES={count}")
-    print(f"BY_SHARED_SOURCE_SHA256={digest}")
+    raw,digest,count=read_source()
+    if sys.argv[1:]==["--export-to-protected-transport"]:
+        sys.stdout.buffer.write(encode_snapshot(raw,digest))
+    elif not sys.argv[1:]:
+        print(f"BY_SHARED_SOURCE_RULES={count}")
+        print(f"BY_SHARED_SOURCE_SHA256={digest}")
+    else:
+        raise SystemExit(2)
