@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Transactionally load the active DE personal DNS policy into the BY listener."""
+from contextlib import contextmanager
 import fcntl
 import grp
 import hashlib
@@ -132,28 +133,63 @@ def candidate_env(digest):
             '\nEnvironment=MNEBYDNS_BY_ROUTE_POLICY_SHA256='+digest+'\n').encode()
 
 
-def rollback(work):
-    if (work/'accepted').exists() or (work/'restored').exists():
+@contextmanager
+def decision_lock(work):
+    with os.fdopen(os.open(work/'decision.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        yield
+
+
+def restore_grant_if_unchanged(work, gid):
+    staged_path=work/'synthetic.json'
+    if not staged_path.exists():
         return
-    record=json.loads((work/'transaction.json').read_bytes())
-    # Do not overwrite another release if configuration drifted.
-    expected=candidate_env(record['digest'])
-    previous=bytes.fromhex(record['previous']) if record['previous'] is not None else None
-    current=DROP.read_bytes() if DROP.exists() else None
-    if current==expected and current!=previous:
-        if previous is None:
-            DROP.unlink(missing_ok=True)
-        else:
-            atomic(DROP,previous)
-        run('systemctl','daemon-reload')
-        run('systemctl','restart',UNIT)
-    elif current!=previous:
-        raise ValueError('BY_POLICY_ROLLBACK_REFUSED_DRIFT')
+    original=(work/'original-grants.json').read_bytes()
+    staged=staged_path.read_bytes()
     grant=ROOT/'grants.json'
-    staged=(work/'synthetic.json').read_bytes() if (work/'synthetic.json').exists() else None
-    if staged is not None and grant.read_bytes()==staged:
-        atomic(grant,(work/'original-grants.json').read_bytes(),0o640,grp.getgrnam('mnebydns-by-dot').gr_gid)
-    atomic(work/'restored',b'yes\n',0o600)
+    live=grant.read_bytes()
+    if live==staged:
+        atomic(grant,original,0o640,gid)
+    elif live!=original:
+        # Another owner update must never be replaced with a stale snapshot.
+        raise ValueError('BY_GRANT_RESTORE_REFUSED_DRIFT')
+
+
+def rollback(work):
+    with decision_lock(work):
+        if (work/'accepted').exists() or (work/'restored').exists():
+            return
+        record=json.loads((work/'transaction.json').read_bytes())
+        expected=candidate_env(record['digest'])
+        previous=bytes.fromhex(record['previous']) if record['previous'] is not None else None
+        current=DROP.read_bytes() if DROP.exists() else None
+        pending=work/'recovery-pending'
+        if current==expected and current!=previous:
+            atomic(pending,b'yes\n',0o600)
+            if previous is None:
+                DROP.unlink(missing_ok=True)
+            else:
+                atomic(DROP,previous)
+        elif current!=previous:
+            raise ValueError('BY_POLICY_ROLLBACK_REFUSED_DRIFT')
+        if pending.exists():
+            # If daemon-reload or restart failed once, try again even though the
+            # old bytes have already been restored on disk.
+            run('systemctl','daemon-reload')
+            run('systemctl','restart',UNIT)
+            run('systemctl','is-active','--quiet',UNIT)
+        restore_grant_if_unchanged(work,grp.getgrnam('mnebydns-by-dot').gr_gid)
+        atomic(work/'restored',b'yes\n',0o600)
+
+
+def accept_transaction(work, digest, gid):
+    with decision_lock(work):
+        if (work/'restored').exists() or (work/'recovery-pending').exists():
+            raise ValueError('BY_POLICY_ALREADY_ROLLED_BACK')
+        if not DROP.exists() or DROP.read_bytes()!=candidate_env(digest):
+            raise ValueError('BY_POLICY_COMMIT_REFUSED_DRIFT')
+        restore_grant_if_unchanged(work,gid)
+        atomic(work/'accepted',b'yes\n',0o600)
 
 
 def apply_transaction(work, snapshot, expected_digest, label):
@@ -189,16 +225,19 @@ def apply_transaction(work, snapshot, expected_digest, label):
         run('systemd-run','--unit='+timer,'--on-active=160s','/usr/bin/python3','-B',str(Path(__file__).resolve()),'rollback',str(work))
         try:
             print('BY_POLICY_PHASE=write_candidate',flush=True)
-            atomic(candidate,raw)
-            staged=(json.dumps(rows+[{'digest':probe_digest,'issuedAt':now,'expiresAt':now+150000}])+'\n').encode()
-            atomic(work/'original-grants.json',history,0o600)
-            atomic(work/'synthetic.json',staged,0o600)
-            atomic(grant,staged,0o640,gid)
-            desired=candidate_env(digest)
-            if desired!=previous:
-                atomic(DROP,desired)
-                run('systemctl','daemon-reload')
-                run('systemctl','restart',UNIT)
+            with decision_lock(work):
+                if (work/'restored').exists() or (work/'recovery-pending').exists():
+                    raise ValueError('BY_POLICY_ALREADY_ROLLED_BACK')
+                atomic(candidate,raw)
+                staged=(json.dumps(rows+[{'digest':probe_digest,'issuedAt':now,'expiresAt':now+150000}])+'\n').encode()
+                atomic(work/'original-grants.json',history,0o600)
+                atomic(work/'synthetic.json',staged,0o600)
+                atomic(grant,staged,0o640,gid)
+                desired=candidate_env(digest)
+                if desired!=previous:
+                    atomic(DROP,desired)
+                    run('systemctl','daemon-reload')
+                    run('systemctl','restart',UNIT)
             print('BY_POLICY_PHASE=wait_for_listener',flush=True)
             run('systemctl','is-active','--quiet',UNIT)
             for _ in range(30):
@@ -218,12 +257,10 @@ def apply_transaction(work, snapshot, expected_digest, label):
                     raise TimeoutError('BY_EXTERNAL_GATE_TIMEOUT')
                 time.sleep(.25)
             run('systemctl','is-active','--quiet',UNIT)
+            accept_transaction(work,digest,gid)
         except BaseException:
             rollback(work)
             raise
-        finally:
-            atomic(grant,history,0o640,gid)
-        atomic(work/'accepted',b'yes\n',0o600)
         run('systemctl','stop',timer+'.timer')
         print('BY_FULL_SHARED_POLICY_COMMITTED=true',flush=True)
 
