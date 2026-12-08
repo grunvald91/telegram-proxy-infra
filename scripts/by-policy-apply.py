@@ -101,6 +101,10 @@ def probe(label,rules,endpoint='127.0.0.1',port=18857):
         for index,name in enumerate(names):
             try:
                 check_mapped(sock,name)
+                # The production BY listener allows 30 requests/s and a burst of 60
+                # per credential across all connections; test below that ceiling.
+                if len(names)>50:
+                    time.sleep(.04)
             except Exception:
                 print(f'BY_POLICY_PROBE_FAILED_RULE_INDEX={index}',flush=True)
                 raise
