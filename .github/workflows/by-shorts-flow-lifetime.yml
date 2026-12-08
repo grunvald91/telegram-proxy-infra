@@ -36,11 +36,20 @@ jobs:
           for n in ast.walk(tree):
               if isinstance(n,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
                   print('RELAY_SYMBOL',n.name,n.lineno)
-                  if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and re.search(r'datagram|expire|prune|sweep|cleanup|flow|connection_lost|error_received|timer',n.name,re.I):
+                  if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and re.search(r'datagram|expire|prune|sweep|cleanup|flow|connection_lost|error_received|timer|housekeeping|establish|destination_for|discard|__init__',n.name,re.I):
                       # Print code only; no runtime connection addresses or client logs.
                       for line in ast.unparse(n).splitlines()[:90]:
                           print('RELAY_CODE',line)
           p=subprocess.run(['journalctl','-u','mnebydns-de89-public-quic-20261115.service','--since','-60min','-n','2000','--no-pager','-o','cat'],capture_output=True,text=True,timeout=8)
+          import datetime
+          print('RELAY_FILE_MTIME_UTC='+datetime.datetime.fromtimestamp(path.stat().st_mtime,datetime.timezone.utc).isoformat())
+          q=subprocess.run(['systemctl','show','mnebydns-de89-public-quic-20261115.service','-p','ExecMainStartTimestamp','-p','MainPID'],capture_output=True,text=True,timeout=5)
+          print('RELAY_RUNTIME_META',q.stdout.replace('\n',' '))
+          for line in p.stdout.splitlines()[-12:]:
+              pairs=re.findall(r"['\"]?([A-Za-z_][A-Za-z_0-9]*)['\"]?\s*[:=]\s*(\d+)(?![\d.])",line)
+              permitted={'rx','upstream_rx','client_tx','to_upstream','socket_error','emsgsize','overflow','oversize','undersize','peer_drop','rejected','unreadable_initial','partial_initial','not_youtube','fragmented_admitted','flows','active','expired','expire','dns_error','connect_error','admitted','pending','created'}
+              safe={k:v for k,v in pairs if k in permitted}
+              if safe:print('QUIC_COUNTERS',safe)
           for word in ('timeout','expire','evict','drop','error','exception','flow','limit','denied'):
               print('QUIC_LOG_WORD',word,len(re.findall(word,p.stdout,re.I)))
           print('RELAY_INSPECTION_COMPLETE=true')
