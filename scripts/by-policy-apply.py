@@ -97,11 +97,13 @@ def probe_names(rules):
 def probe(label,rules,endpoint='127.0.0.1',port=18857):
     sni=label+'.by.mnebyvpn.site'
     names=probe_names(rules)
-    for begin in range(0,len(names),25):
-        with tls(endpoint,port,sni) as sock:
-            for name in names[begin:begin+25]:
-                check_mapped(sock,name)
     with tls(endpoint,port,sni) as sock:
+        for index,name in enumerate(names):
+            try:
+                check_mapped(sock,name)
+            except Exception:
+                print(f'BY_POLICY_PROBE_FAILED_RULE_INDEX={index}',flush=True)
+                raise
         if [query(sock,'www.youtube.com',rr)[:2] for rr in (28,64,65)]!=[(0,0)]*3:
             raise ValueError('unexpected_alternative_dns_records')
         code,count,answer=query(sock,'example.com',1)
@@ -182,6 +184,7 @@ def apply_transaction(work, snapshot, expected_digest, label):
         timer='mnebydns-by-policy-rollback-'+work.name.split('.')[-1]
         run('systemd-run','--unit='+timer,'--on-active=160s','/usr/bin/python3','-B',str(Path(__file__).resolve()),'rollback',str(work))
         try:
+            print('BY_POLICY_PHASE=write_candidate',flush=True)
             atomic(candidate,raw)
             staged=(json.dumps(rows+[{'digest':probe_digest,'issuedAt':now,'expiresAt':now+150000}])+'\n').encode()
             atomic(work/'original-grants.json',history,0o600)
@@ -192,13 +195,17 @@ def apply_transaction(work, snapshot, expected_digest, label):
                 atomic(DROP,desired)
                 run('systemctl','daemon-reload')
                 run('systemctl','restart',UNIT)
+            print('BY_POLICY_PHASE=wait_for_listener',flush=True)
             run('systemctl','is-active','--quiet',UNIT)
-            for _ in range(10):
+            for _ in range(30):
                 try:
                     with tls('127.0.0.1',18857,label+'.by.mnebyvpn.site'):
                         break
                 except OSError:
-                    time.sleep(.25)
+                    time.sleep(.5)
+            else:
+                raise TimeoutError('BY_PRIVATE_LISTENER_NOT_READY')
+            print('BY_POLICY_PHASE=verify_full_policy',flush=True)
             probe(label,rules)
             print(f'BY_FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED={count}',flush=True)
             end=time.monotonic()+70
@@ -242,4 +249,6 @@ if __name__=='__main__':
         main()
     except Exception as error:
         print('BY_POLICY_FAILURE_TYPE='+type(error).__name__,flush=True)
+        if isinstance(getattr(error,'errno',None),int):
+            print('BY_POLICY_FAILURE_ERRNO='+str(error.errno),flush=True)
         raise SystemExit(2)
