@@ -1,0 +1,162 @@
+name: BY direct personal DNS external canary
+on:
+  pull_request:
+    paths: [.github/workflows/by-personal-dot-external.yml, scripts/by-personal-dot-external.sh, scripts/by-personal-dot-route.sh]
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-personal-dot-external.yml, scripts/by-personal-dot-external.sh, scripts/by-personal-dot-route.sh]
+permissions:
+  contents: read
+concurrency:
+  group: by-personal-dot-external
+  cancel-in-progress: false
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate isolation and shell
+        run: |
+          bash -n scripts/by-personal-dot-external.sh
+          bash -n scripts/by-personal-dot-route.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('scripts/by-personal-dot-external.sh').read_text()
+          compile(s.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0],'probe','exec')
+          assert all(x not in s for x in ('iptables','ufw','--privileged','--publish'))
+          assert all(x in s for x in ('127.0.0.1',"'runuser','-u','nobody'",'--kill-after=3s','setTimeout(()=>process.exit(0),90000)'))
+          route=Path('scripts/by-personal-dot-route.sh').read_text()
+          code=route.split("<<'PYROUTE'\n",1)[1].split('\nPYROUTE',1)[0]
+          compile(code,'config patch','exec')
+          import subprocess,tempfile
+          fixture=('stream {\n  map $ssl_preread_server_name $personal_dot_target {\n'
+                   '    "~*^[a-z0-9]{12}[.]dns[.]mnebyvpn[.]site$" 10.66.77.2:8858;\n'
+                   '    default 89.125.90.101:853;\n  }\n  server {\n    listen 0.0.0.0:8854;\n  }\n}\n')
+          with tempfile.NamedTemporaryFile() as f:
+              f.write(fixture.encode());f.flush()
+              result=subprocess.check_output(['python3','-c',code,f.name,'18857'],text=True)
+              inserted='    "~^[a-z0-9]{12}[.]by[.]mnebyvpn[.]site$" 127.0.0.1:18857;\n'
+              assert result.count(inserted)==1 and result.replace(inserted,'',1)==fixture
+              for bad in (result,fixture.replace('default 89.125.90.101','default 127.0.0.1')):
+                  f.seek(0);f.truncate();f.write(bad.encode());f.flush()
+                  assert subprocess.run(['python3','-c',code,f.name,'18857'],capture_output=True).returncode!=0
+          assert '--on-active=110s' in route and 'BY_RESTORE_ABORTED_CONFIG_DRIFT' in route
+          fw=[line.strip() for line in route.splitlines() if 'iptables' in line]
+          assert len(fw)==1 and ' -C PREROUTING ' in fw[0] and ' --to-ports 8854' in fw[0]
+          PY
+  runtime:
+    needs: syntax
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: e2a2ffeec86736c3d67d5d030eb60ba068e0142f
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: {node-version: '22.16.0'}
+      - name: Bundle only the reviewed runtime
+        run: |
+          set -Eeuo pipefail
+          cd candidate-source
+          test "$(git rev-parse HEAD)" = e2a2ffeec86736c3d67d5d030eb60ba068e0142f
+          npm install --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
+          install -m 755 "$(command -v node)" .by-node22
+          tar -czf "$RUNNER_TEMP/by-pilot-source.tgz" package.json apps/service/src/belarus-personal-dot-pilot.ts \
+            apps/service/src/personal-dot-canary.ts packages/dns-policy/src node_modules .by-node22
+          test -s "$RUNNER_TEMP/by-pilot-source.tgz"
+      - name: Force external DNS-over-TLS to DE89 and verify legacy before, during and after
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o LogLevel=ERROR)
+          host=root@89.125.90.101
+          new="$(sshpass -e ssh -T "${opts[@]}" "$host" 'umask 077; mktemp -d /tmp/by-dot-canary.XXXXXXXX')"
+          [[ "$new" =~ ^/tmp/by-dot-canary\.[a-zA-Z0-9]{8}$ ]]
+          trap 'sshpass -e ssh -T "${opts[@]}" "$host" "rm -rf -- $new" >/dev/null || true' EXIT
+          label="$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(12)))')"
+          [[ "$label" =~ ^[a-z0-9]{12}$ ]]
+          echo "::add-mask::$label"
+          legacy_python="$(mktemp)"
+          cat > "$legacy_python" <<'PY'
+          import hashlib, ipaddress, socket, ssl, struct, sys
+          mode=sys.argv[1]
+          ctx=ssl.create_default_context()
+          def tls(ip,sni):
+              return ctx.wrap_socket(socket.create_connection((ip,853),timeout=5),server_hostname=sni)
+          def payload(conn,domain,rr):
+              ident=13636
+              q=struct.pack('!HHHHHH',ident,256,1,0,0,0)+b''.join(bytes([len(part)])+part.encode() for part in domain.split('.'))+struct.pack('!BHH',0,rr,1)
+              conn.sendall(struct.pack('!H',len(q))+q)
+              def exact(n):
+                  data=b''
+                  while len(data)<n:
+                      chunk=conn.recv(n-len(data))
+                      if not chunk:raise RuntimeError('truncated TLS reply')
+                      data+=chunk
+                  return data
+              ans=exact(struct.unpack('!H',exact(2))[0])
+              rid, flags, questions, count, _, _=struct.unpack_from('!HHHHHH',ans)
+              assert rid==ident and flags&0x8000 and questions==1
+              return (flags&15,count,ans)
+          try:
+              with tls('89.125.90.101','dns.mnebyvpn.site') as control:
+                  r,n,_=payload(control,'example.com',1)
+                  assert r==0 and n>=1
+                  fingerprint=hashlib.sha256(control.getpeercert(binary_form=True)).hexdigest()
+              if mode=='snapshot': print(fingerprint)
+              elif mode=='probe':
+                  assert fingerprint==sys.argv[2]
+                  name=sys.argv[3]+'.by.mnebyvpn.site'
+                  with tls('89.125.90.101',name) as conn:
+                      r,n,p=payload(conn,'rr1---sn-gxuo03g-ig3s.googlevideo.com',1)
+                      assert (r,n,p[-4:])==(0,1,ipaddress.ip_address('89.125.90.101').packed)
+                      assert payload(conn,'rr1---sn-gxuo03g-ig3s.googlevideo.com',65)[:2]==(0,0)
+                      r,n,_=payload(conn,'example.com',1)
+                      assert r==0 and n>=1
+                  print('BY_EXTERNAL_VERIFIED_DIRECT_TLS_DO_T=true')
+              else:
+                  assert fingerprint==sys.argv[2]
+                  print('LEGACY_DOT_VALID_BEFORE_DURING_AFTER=true')
+          except Exception as exc:
+              print('BY_EXTERNAL_FAILED_AT='+mode+' TYPE='+type(exc).__name__,file=sys.stderr)
+              sys.exit(3)
+          PY
+          legacy="$(python3 "$legacy_python" snapshot)"
+          sshpass -e scp -q "${opts[@]}" "$RUNNER_TEMP/by-pilot-source.tgz" "$host:$new/source.tgz"
+          sshpass -e scp -q "${opts[@]}" scripts/by-personal-dot-route.sh "$host:$new/source.tgz.route"
+          log="$RUNNER_TEMP/by-remote-acceptance"
+          sshpass -e ssh -T "${opts[@]}" "$host" "bash -se -- $new/source.tgz $label" <scripts/by-personal-dot-external.sh >"$log" 2>&1 &
+          child=$!
+          ready=no
+          for _ in {1..36}; do
+            if grep -Fqx BY_PUBLIC_WINDOW_READY=true "$log"; then ready=yes; break; fi
+            if ! kill -0 "$child" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          probe=3
+          if [[ "$ready" == yes ]]; then
+            if python3 "$legacy_python" probe "$legacy" "$label"; then probe=0; fi
+          fi
+          stage=3
+          if wait "$child"; then stage=0; fi
+          grep -E '^BY_(PILOT_(CA_TLS|MAPPED_DNS_A_ON_DIRECT|ORDINARY_AND_REVOCATION)=true|PILOT_FAILED_STAGE=[a-z_]+ TYPE=[A-Za-z]+|LEGACY_CONFIG_RESTORED=true|CLEANUP_LEFT_TO_WATCHDOG|RESTORE_ABORTED_CONFIG_DRIFT)$' "$log" || true
+          test "$stage" -eq 0
+          grep -Fqx BY_LEGACY_CONFIG_RESTORED=true "$log"
+          python3 "$legacy_python" after "$legacy"
+          test "$probe" -eq 0
