@@ -20,6 +20,9 @@ case "${1:-}" in
     [[ "$port" =~ ^[1-9][0-9]{3,4}$ ]]
     (( port >= 1024 && port <= 65535 ))
     systemctl is-active --quiet mnebydns-personal-sni-stream.service
+    iface="$(ip -o -4 addr show | awk '$4 ~ /^89[.]125[.]90[.]101\// {print $2}')"
+    [[ "$iface" =~ ^[a-zA-Z0-9._-]+$ ]]
+    /usr/sbin/iptables -w 4 -t nat -C PREROUTING -i "$iface" -d 89.125.90.101 -p tcp --dport 853 -j REDIRECT --to-ports 8854
     nginx -t -c "$conf" >/dev/null 2>&1
     cp -p -- "$conf" "$state/original"
     python3 - "$state/original" "$port" > "$state/candidate" <<'PYROUTE'

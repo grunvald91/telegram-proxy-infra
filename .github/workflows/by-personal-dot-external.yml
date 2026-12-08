@@ -43,6 +43,8 @@ jobs:
                   f.seek(0);f.truncate();f.write(bad.encode());f.flush()
                   assert subprocess.run(['python3','-c',code,f.name,'18857'],capture_output=True).returncode!=0
           assert '--on-active=110s' in route and 'BY_RESTORE_ABORTED_CONFIG_DRIFT' in route
+          fw=[line.strip() for line in route.splitlines() if 'iptables' in line]
+          assert len(fw)==1 and ' -C PREROUTING ' in fw[0] and ' --to-ports 8854' in fw[0]
           PY
   runtime:
     needs: syntax
@@ -84,9 +86,9 @@ jobs:
             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o LogLevel=ERROR)
           host=root@89.125.90.101
-          new="$(sshpass -e ssh -T "${opts[@]}" "$host" 'umask 077; mktemp /tmp/by-dot-canary.XXXXXXXX')"
+          new="$(sshpass -e ssh -T "${opts[@]}" "$host" 'umask 077; mktemp -d /tmp/by-dot-canary.XXXXXXXX')"
           [[ "$new" =~ ^/tmp/by-dot-canary\.[a-zA-Z0-9]{8}$ ]]
-          trap 'sshpass -e ssh -T "${opts[@]}" "$host" "rm -f -- $new $new.route" >/dev/null || true' EXIT
+          trap 'sshpass -e ssh -T "${opts[@]}" "$host" "rm -rf -- $new" >/dev/null || true' EXIT
           label="$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(12)))')"
           [[ "$label" =~ ^[a-z0-9]{12}$ ]]
           echo "::add-mask::$label"
@@ -136,10 +138,10 @@ jobs:
               sys.exit(3)
           PY
           legacy="$(python3 "$legacy_python" snapshot)"
-          sshpass -e scp -q "${opts[@]}" "$RUNNER_TEMP/by-pilot-source.tgz" "$host:$new"
-          sshpass -e scp -q "${opts[@]}" scripts/by-personal-dot-route.sh "$host:$new.route"
+          sshpass -e scp -q "${opts[@]}" "$RUNNER_TEMP/by-pilot-source.tgz" "$host:$new/source.tgz"
+          sshpass -e scp -q "${opts[@]}" scripts/by-personal-dot-route.sh "$host:$new/source.tgz.route"
           log="$RUNNER_TEMP/by-remote-acceptance"
-          sshpass -e ssh -T "${opts[@]}" "$host" "bash -se -- $new $label" <scripts/by-personal-dot-external.sh >"$log" 2>&1 &
+          sshpass -e ssh -T "${opts[@]}" "$host" "bash -se -- $new/source.tgz $label" <scripts/by-personal-dot-external.sh >"$log" 2>&1 &
           child=$!
           ready=no
           for _ in {1..36}; do

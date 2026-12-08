@@ -4,7 +4,7 @@ umask 077
 source_file="$1"
 label="$2"
 [[ "$label" =~ ^[a-z0-9]{12}$ ]]
-[[ "$source_file" =~ ^/tmp/by-dot-canary\.[a-zA-Z0-9]{8}$ ]]
+[[ "$source_file" =~ ^/tmp/by-dot-canary\.[a-zA-Z0-9]{8}/source\.tgz$ ]]
 test -f "$source_file"
 test ! -L "$source_file"
 cert_dir=/var/lib/mnebydns/by-country-issued-v1
@@ -23,6 +23,8 @@ cleanup(){
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
+test -f "$source_file.route"
+test ! -L "$source_file.route"
 install -m 700 "$source_file.route" "$tmp/route.sh"
 chmod 755 "$tmp"
 install -d -m 755 "$tmp/grants" "$tmp/source"
