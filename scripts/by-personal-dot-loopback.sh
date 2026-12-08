@@ -7,22 +7,22 @@ test -f "$source_file"
 test ! -L "$source_file"
 cert_dir=/var/lib/mnebydns/by-country-issued-v1
 test -f "$cert_dir/fullchain.pem" && test -f "$cert_dir/privkey.pem"
-image="$(docker inspect -f '{{.Image}}' mnebydns-personal-dot-private)"
-[[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+test "$(uname -m)" = x86_64
+command -v runuser >/dev/null
+command -v timeout >/dev/null
 tmp="$(mktemp -d /tmp/by-personal-dot-e2e.XXXXXXXX)"
-unit="mnebydns-by-canary-${tmp##*.}"
-cleanup(){ docker rm -f "$unit" >/dev/null 2>&1 || true; rm -rf -- "$tmp"; }
-if docker container inspect "$unit" >/dev/null 2>&1; then rm -rf -- "$tmp"; exit 3; fi
-trap cleanup EXIT
+trap 'rm -rf -- "$tmp"' EXIT
 chmod 755 "$tmp"
 install -d -m 755 "$tmp/grants" "$tmp/source"
 tar --extract --gzip --directory "$tmp/source" --no-same-owner --no-same-permissions -f "$source_file"
 chmod -R a+rX "$tmp/source"
+test -x "$tmp/source/.by-node22"
+"$tmp/source/.by-node22" --version | grep -Fxq v22.16.0
 install -m 644 "$cert_dir/fullchain.pem" "$tmp/cert.pem"
-install -m 640 -g 65532 "$cert_dir/privkey.pem" "$tmp/key.pem"
-python3 - "$tmp" "$unit" "$image" <<'PY'
-import hashlib, ipaddress, json, os, pathlib, secrets, socket, ssl, struct, subprocess, sys, time
-directory, name, image = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+install -m 640 -g "$(id -gn nobody)" "$cert_dir/privkey.pem" "$tmp/key.pem"
+python3 - "$tmp" "$(id -g nobody)" <<'PY'
+import hashlib, ipaddress, json, os, pathlib, secrets, signal, socket, ssl, struct, subprocess, sys, time
+directory, pilot_gid = pathlib.Path(sys.argv[1]), int(sys.argv[2])
 ingress = '89.125.90.101'
 with socket.socket() as sock:
     sock.bind(('127.0.0.1',0))
@@ -37,24 +37,20 @@ digest = hashlib.sha256(b'MNEBYVPN_BY_PERSONAL_DOT_V1\0'+label.encode()).hexdige
 def grants(rows):
     candidate = directory/'grants'/'temp'
     candidate.write_text(json.dumps(rows))
-    os.chown(candidate,0,65532)
+    os.chown(candidate,0,pilot_gid)
     candidate.chmod(0o640)
     candidate.replace(directory/'grants'/'grants.json')
 now = time.time_ns()//1_000_000
 grants([{'digest':digest,'issuedAt':now,'expiresAt':now+120_000}])
 env = {
     'MNEBYVPN_ENV':'production','MNEBYDNS_BY_PILOT_ENABLED':'yes',
-    'MNEBYDNS_BY_PRIVATE_PORT':str(port),'MNEBYDNS_BY_TLS_CERT_FILE':'/by/cert.pem',
-    'MNEBYDNS_BY_TLS_KEY_FILE':'/by/key.pem','MNEBYDNS_BY_VERIFIED_INGRESS_IPV4':ingress,
+    'MNEBYDNS_BY_PRIVATE_PORT':str(port),'MNEBYDNS_BY_TLS_CERT_FILE':str(directory/'cert.pem'),
+    'MNEBYDNS_BY_TLS_KEY_FILE':str(directory/'key.pem'),'MNEBYDNS_BY_VERIFIED_INGRESS_IPV4':ingress,
     'MNEBYDNS_BY_ORIGIN_DOT_IPV4':'9.9.9.9','MNEBYDNS_BY_ORIGIN_DOT_TLS_NAME':'dns.quad9.net',
-    'MNEBYDNS_BY_ROUTE_POLICY_FILE':'/by/policy.json','MNEBYDNS_BY_ROUTE_POLICY_SHA256':hashlib.sha256(raw).hexdigest(),
-    'MNEBYDNS_BY_GRANT_FILE':'/by/grants/grants.json',
+    'MNEBYDNS_BY_ROUTE_POLICY_FILE':str(directory/'policy.json'),'MNEBYDNS_BY_ROUTE_POLICY_SHA256':hashlib.sha256(raw).hexdigest(),
+    'MNEBYDNS_BY_GRANT_FILE':str(directory/'grants'/'grants.json'),
 }
-options = [opt for key,value in env.items() for opt in ('--env',key+'='+value)]
-args=['docker','run','--rm','--detach','--pull','never','--name',name,'--network','host',
-      '--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user','65532:65532',
-      '--pids-limit','64','--memory','128m','--volume',str(directory)+':/by:ro',
-      '--workdir','/by/source','--entrypoint','node',*options,image,
+args=['timeout','--signal=TERM','--kill-after=3s','100s','runuser','-u','nobody','--',str(directory/'source'/'.by-node22'),
       '--experimental-strip-types','--input-type=module','-e',
       'import {createConfiguredBelarusPilot} from "./apps/service/src/belarus-personal-dot-pilot.ts";'
       'const {server,port,host}=createConfiguredBelarusPilot();server.listen(port,host);setTimeout(()=>process.exit(0),90000)']
@@ -76,12 +72,14 @@ def tls(sni):
     raw=socket.create_connection(('127.0.0.1',port),timeout=7)
     try:return ssl.create_default_context().wrap_socket(raw,server_hostname=sni)
     except Exception:raw.close();raise
-stage='container'
+stage='native_runtime'
+proc=None
 try:
-    subprocess.run(args,capture_output=True,check=True,timeout=20)
+    proc=subprocess.Popen(args,cwd=directory/'source',env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin',**env},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     stage='strict_tls'
     ready=False
     for _ in range(25):
+        if proc.poll() is not None:raise RuntimeError('pilot process exited')
         try:
             with tls(host):ready=True
             break
@@ -112,4 +110,13 @@ try:
 except Exception as exc:
     print('BY_PILOT_FAILED_STAGE='+stage+' TYPE='+type(exc).__name__)
     sys.exit(3)
+finally:
+    if proc is not None and proc.poll() is None:
+        try:os.killpg(proc.pid,signal.SIGTERM)
+        except ProcessLookupError:pass
+        try:proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            try:os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            proc.wait(timeout=4)
 PY
