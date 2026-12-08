@@ -1,0 +1,155 @@
+name: Audit the active BY and shared DE Smart DNS policy
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-shared-dns-audit-20261208.yml]
+permissions:
+  contents: read
+concurrency:
+  group: by-shared-dns-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read current approved policy and check the same-node HTTPS ingress
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 60 python3 -B -' <<'PYAUDIT'
+          import concurrent.futures
+          import hashlib
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import socket
+          import ssl
+          import stat
+          import subprocess
+          
+          class Engine(http.client.HTTPConnection):
+              def connect(self):
+                  self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                  self.sock.settimeout(self.timeout)
+                  self.sock.connect('/var/run/docker.sock')
+          
+          def active_rules():
+              connection=Engine('localhost',timeout=6)
+              try:
+                  connection.request('GET','/containers/mnebydns-personal-dot-private/json')
+                  response=connection.getresponse()
+                  raw=response.read(2_000_001)
+                  assert response.status==200 and len(raw)<=2_000_000
+                  container=json.loads(raw)
+              finally:
+                  connection.close()
+              assert container['State']['Running']
+              entries=[entry.split('=',1) for entry in container['Config']['Env']]
+              env=dict(entries)
+              assert len(entries)==len(env)
+              path=Path(env['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_FILE'])
+              assert path.parent==Path('/run/mnebydns-personal')
+              assert re.fullmatch(r'policy[\w.-]*\.json',path.name)
+              mounts=[mount for mount in container['Mounts'] if mount['Destination']==str(path.parent)]
+              assert len(mounts)==1 and mounts[0]['Type']=='bind' and not mounts[0]['RW']
+              base=Path(mounts[0]['Source'])
+              assert base.is_relative_to('/etc/mnebydns') and base==base.resolve() and base!=Path('/etc/mnebydns')
+              with os.fdopen(os.open(base/path.name,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+                  meta=os.fstat(f.fileno())
+                  assert stat.S_ISREG(meta.st_mode) and meta.st_uid in (0,1001) and not meta.st_mode&0o022
+                  policy=f.read(500001)
+              assert len(policy)<=500000
+              assert hashlib.sha256(policy).hexdigest()==env['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256']
+              rules=json.loads(policy)
+              assert isinstance(rules,list) and 3<len(rules)<=30000
+              assert all(isinstance(rule,str) and len(rule)<=253 and re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule) for rule in rules)
+              return set(rules)
+          
+          def sni_rules(config):
+              bodies=re.findall(r'(?ms)^[ \t]*map[ \t]+\$ssl_preread_server_name[ \t]+\$direct_mtproxy_backend[ \t]*\{(.*?)^[ \t]*\}',config)
+              if len(bodies)!=1:
+                  return set(),set(),0,False
+              exact,families,unknown=set(),set(),0
+              body=bodies[0]
+              hostnames=bool(re.search(r'(?m)^\s*hostnames\s*;',body))
+              for line in body.splitlines():
+                  row=line.split('#',1)[0].strip()
+                  if not row or row=='hostnames;' or row.startswith('default '):
+                      continue
+                  match=re.fullmatch(r'(\S+)\s+([^;]+);',row)
+                  if not match:
+                      unknown+=1
+                      continue
+                  key,value=match.groups()
+                  if value in ('""',"''"):
+                      continue
+                  if hostnames and key.startswith('*.'):
+                      families.add(key[2:])
+                  elif hostnames and key.startswith('.'):
+                      families.add(key[1:]);exact.add(key[1:])
+                  elif re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+',key):
+                      exact.add(key)
+                  else:
+                      unknown+=1
+              return exact,families,unknown,True
+          
+          def known(rule,exact,families):
+              if rule.startswith('*.'):
+                  root=rule[2:]
+                  return any(root==f or root.endswith('.'+f) for f in families)
+              return rule in exact or any(rule.endswith('.'+f) for f in families)
+          
+          def tls_probe(host):
+              try:
+                  with socket.create_connection(('89.125.90.101',443),timeout=4) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host):
+                          return host,'ok'
+              except ssl.SSLCertVerificationError:
+                  return host,'certificate'
+              except TimeoutError:
+                  return host,'timeout'
+              except OSError:
+                  return host,'connection'
+          
+          def main():
+              rules=active_rules()
+              print('BY_AUDIT_ACTIVE_SHARED_RULES='+str(len(rules)),flush=True)
+              print('BY_AUDIT_ACTIVE_SHARED_WILDCARDS='+str(sum(r.startswith('*.') for r in rules)),flush=True)
+              assert subprocess.run(['systemctl','is-active','--quiet','mnebydns-by-dot.service'],timeout=5).returncode==0
+              by=Path('/var/lib/mnebydns/by-de89-owner-v1/policy.json')
+              assert by.is_file() and not by.is_symlink() and by.stat().st_size<=500000
+              pilot=set(json.loads(by.read_bytes()))
+              print('BY_AUDIT_PILOT_RULES='+str(len(pilot)),flush=True)
+              print('BY_AUDIT_SHARED_RULES_NOT_IN_PILOT='+str(len(rules-pilot)),flush=True)
+              p=subprocess.run(['nginx','-T'],capture_output=True,timeout=12,check=True)
+              assert len(p.stdout)<=2_000_000
+              exact,families,unknown,found=sni_rules(p.stdout.decode())
+              print('BY_AUDIT_DE_SNI_MAP_FOUND='+str(found).lower(),flush=True)
+              print('BY_AUDIT_DE_SNI_UNPARSED_ENTRIES='+str(unknown),flush=True)
+              print('BY_AUDIT_DE_SNI_STATIC_RULES_CONFIRMED='+str(sum(known(rule,exact,families) for rule in rules)),flush=True)
+              public_samples=('www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com','gemini.google.com','flow.google','chatgpt.com','claude.ai','www.threads.net')
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  for host,result in pool.map(tls_probe,public_samples):
+                      print('BY_AUDIT_LOCAL_DE_ADDRESS_TLS '+host+' '+result,flush=True)
+              print('BY_AUDIT_READ_ONLY_COMPLETE=true',flush=True)
+          
+          try:
+              main()
+          except Exception as error:
+              print('BY_AUDIT_STOPPED='+type(error).__name__,flush=True)
+              raise SystemExit(2)
+          PYAUDIT
