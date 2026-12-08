@@ -1,0 +1,241 @@
+name: Audit shared ChatGPT and Sites routing
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/shared-chatgpt-sites-audit.yml]
+permissions:
+  contents: read
+concurrency:
+  group: shared-chatgpt-sites-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read the active shared policy and compare HTTPS routes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD" && test -n "$RU_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          work="$(mktemp -d)"
+          chmod 700 "$work"
+          trap 'rm -rf -- "$work"' EXIT
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          cat >"$work/audit.py" <<'PYAUDIT'
+          import concurrent.futures
+          import base64
+          import hashlib
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import socket
+          import ssl
+          import stat
+          import subprocess
+          import sys
+          
+          class Engine(http.client.HTTPConnection):
+              def connect(self):
+                  self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                  self.sock.settimeout(self.timeout)
+                  self.sock.connect('/var/run/docker.sock')
+          
+          def active_rules():
+              connection=Engine('localhost',timeout=6)
+              try:
+                  connection.request('GET','/containers/mnebydns-personal-dot-private/json')
+                  response=connection.getresponse()
+                  raw=response.read(2_000_001)
+                  assert response.status==200 and len(raw)<=2_000_000
+                  container=json.loads(raw)
+              finally:
+                  connection.close()
+              assert container['State']['Running']
+              entries=[entry.split('=',1) for entry in container['Config']['Env']]
+              env=dict(entries)
+              assert len(entries)==len(env)
+              path=Path(env['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_FILE'])
+              assert path.parent==Path('/run/mnebydns-personal')
+              assert re.fullmatch(r'policy[\w.-]*\.json',path.name)
+              mounts=[mount for mount in container['Mounts'] if mount['Destination']==str(path.parent)]
+              assert len(mounts)==1 and mounts[0]['Type']=='bind' and not mounts[0]['RW']
+              base=Path(mounts[0]['Source'])
+              assert base.is_relative_to('/etc/mnebydns') and base==base.resolve() and base!=Path('/etc/mnebydns')
+              with os.fdopen(os.open(base/path.name,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+                  meta=os.fstat(f.fileno())
+                  assert stat.S_ISREG(meta.st_mode) and meta.st_uid in (0,1001) and not meta.st_mode&0o022
+                  policy=f.read(500001)
+              assert len(policy)<=500000
+              assert hashlib.sha256(policy).hexdigest()==env['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256']
+              rules=json.loads(policy)
+              assert isinstance(rules,list) and 3<len(rules)<=30000
+              assert all(isinstance(rule,str) and len(rule)<=253 and re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule) for rule in rules)
+              return set(rules)
+          
+          def sni_rules(config):
+              bodies=re.findall(r'(?ms)^[ \t]*map[ \t]+\$ssl_preread_server_name[ \t]+\$direct_mtproxy_backend[ \t]*\{(.*?)^[ \t]*\}',config)
+              if len(bodies)!=1:
+                  return set(),set(),0,False
+              exact,families,unknown=set(),set(),0
+              body=bodies[0]
+              hostnames=bool(re.search(r'(?m)^\s*hostnames\s*;',body))
+              for line in body.splitlines():
+                  row=line.split('#',1)[0].strip()
+                  if not row or row=='hostnames;' or row.startswith('default '):
+                      continue
+                  match=re.fullmatch(r'(\S+)\s+([^;]+);',row)
+                  if not match:
+                      unknown+=1
+                      continue
+                  key,value=match.groups()
+                  if value in ('""',"''"):
+                      continue
+                  if hostnames and key.startswith('*.'):
+                      families.add(key[2:])
+                  elif hostnames and key.startswith('.'):
+                      families.add(key[1:]);exact.add(key[1:])
+                  elif re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+',key):
+                      exact.add(key)
+                  else:
+                      unknown+=1
+              return exact,families,unknown,True
+          
+          def known(rule,exact,families):
+              if rule.startswith('*.'):
+                  root=rule[2:]
+                  return any(root==f or root.endswith('.'+f) for f in families)
+              return rule in exact or any(rule.endswith('.'+f) for f in families)
+          
+          def tls_probe(host):
+              try:
+                  with socket.create_connection(('89.125.90.101',443),timeout=4) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host):
+                          return host,'ok'
+              except ssl.SSLCertVerificationError:
+                  return host,'certificate'
+              except TimeoutError:
+                  return host,'timeout'
+              except OSError:
+                  return host,'connection'
+          
+          def sni_regexes(config):
+              bodies=re.findall(r'(?ms)^[ \t]*map[ \t]+\$ssl_preread_server_name[ \t]+\$direct_mtproxy_backend[ \t]*\{(.*?)^[ \t]*\}',config)
+              if len(bodies)!=1:
+                  return [],0
+              result=[]
+              rejects=0
+              for line in bodies[0].splitlines():
+                  if not line.lstrip().startswith(('~','"~',"'~")):
+                      continue
+                  match=re.fullmatch(r'''\s*(?:"(~[^"]+)"|'(~[^']+)'|(~\S+))\s+([^;]+);(?:\s*\#.*)?\s*''',line)
+                  if not match:
+                      rejects+=1
+                      continue
+                  pattern=next(value for value in match.groups()[:3] if value)
+                  destination=match[4].strip()
+                  if destination in ('""',"''"):
+                      continue
+                  insensitive=pattern.startswith('~*')
+                  try:
+                      if len(pattern)>16384:
+                          raise ValueError()
+                      result.append(re.compile(pattern[2 if insensitive else 1:],re.I if insensitive else 0))
+                  except (re.error,ValueError):
+                      rejects+=1
+              return result,rejects
+
+          def verified_tls(host,address):
+              try:
+                  with socket.create_connection((address,443),timeout=4) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host):
+                          return 'ok'
+              except ssl.SSLCertVerificationError:
+                  return 'certificate'
+              except TimeoutError:
+                  return 'timeout'
+              except OSError:
+                  return 'connection'
+
+          def compare_threads(host):
+              from ipaddress import ip_address
+              edge=verified_tls(host,'89.125.90.101')
+              try:
+                  addresses=sorted({x[4][0] for x in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)})
+                  addresses=[addr for addr in addresses if ip_address(addr).is_global and addr not in ('89.125.90.101','188.120.254.223')]
+              except OSError:
+                  addresses=[]
+              origin=[verified_tls(host,addr) for addr in addresses[:2]]
+              return host,edge,','.join(origin) or 'no-independent-ip'
+
+          def ingress_summary():
+              # Inspect only whether public 443 is redirected before reaching the local listener.
+              for chain in ('PREROUTING','OUTPUT'):
+                  p=subprocess.run(['iptables','-t','nat','-S',chain],capture_output=True,timeout=5)
+                  if p.returncode:
+                      print('BY_AUDIT_INGRESS_NAT '+chain+' unavailable',flush=True)
+                      continue
+                  lines=p.stdout.decode().splitlines()
+                  moves=sum(bool(re.search(r'(?:--dport|--dports) 443(?:\s|,|$)',line)) and
+                            (' -j REDIRECT ' in line or ' -j DNAT ' in line) for line in lines)
+                  print('BY_AUDIT_INGRESS_NAT '+chain+' direct_443_redirects='+str(moves),flush=True)
+
+          def compare_residual_origin(host):
+              from ipaddress import ip_address
+              try:
+                  infos=socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)
+              except OSError:
+                  return 'no_a'
+              ips=sorted({x[4][0] for x in infos if ip_address(x[4][0]).is_global and x[4][0] not in ('89.125.90.101','188.120.254.223')})
+              if not ips:
+                  return 'no_independent_ip'
+              return verified_tls(host,ips[0])
+
+          families=('chatgpt.site','chatgpt.com','openai.com','oaistatic.com','oaiusercontent.com','oaistatsig.com')
+          dependencies=('cdn.openaimerge.com','cdn.workos.com','forwarder.workos.com','frontend-apps-multi-region.workos.com','images.workoscdn.com','setup.workos.com','workos.imgix.net')
+          def membership(rules):
+              roots=tuple(r[1:] for r in rules if r.startswith('*.'))
+              return [(name,name in rules or name.endswith(roots)) for name in
+                      (*families, *('probe.sub.'+r for r in families), *dependencies)]
+          def main():
+              mode=sys.argv[1]
+              if mode=='source':
+                  rules=active_rules()
+                  print('SHARED_RULES_COUNT='+str(len(rules)),flush=True)
+                  for name,covered in membership(rules):
+                      print('SHARED_OPENAI '+name+' covered='+str(covered).lower(),flush=True)
+                  return
+              assert mode=='egress'
+              p=subprocess.run(['nginx','-T'],capture_output=True,timeout=12,check=True)
+              assert len(p.stdout)<=2_000_000
+              config=p.stdout.decode()
+              exact,patterns,_,found=sni_rules(config)
+              regexes,rejects=sni_regexes(config)
+              print('CHATGPT_SNI_MAP_FOUND='+str(found).lower()+' unread_regex='+str(rejects),flush=True)
+              for host in (*families,*('probe.sub.'+r for r in families),*dependencies):
+                  covered=known(host,exact,patterns) or any(r.search(host) for r in regexes)
+                  print('OPENAI_SNI '+host+' candidate='+str(covered).lower(),flush=True)
+              samples=('chatgpt.com','auth.openai.com','files.oaiusercontent.com','chatgpt.site')
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  for host,result in zip(samples,pool.map(compare_threads,samples)):
+                      print('OPENAI_HTTPS '+host+' edge='+result[1]+' origin='+result[2],flush=True)
+
+          try:
+              main()
+          except Exception as error:
+              print('OPENAI_AUDIT_STOPPED='+type(error).__name__,flush=True)
+              raise SystemExit(2)
+          PYAUDIT
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" root@188.120.254.223 'timeout 25 python3 -B - source' <"$work/audit.py"
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" root@89.125.90.101 'timeout 45 python3 -B - egress' <"$work/audit.py"
