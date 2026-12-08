@@ -1,0 +1,91 @@
+name: Validate ChatGPT Sites transport before route changes
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/shared-chatgpt-sites-egress-preflight.yml]
+permissions:
+  contents: read
+concurrency:
+  group: shared-chatgpt-sites-egress-preflight
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Check active CoreDNS and public HTTPS without changing routing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD" && test -n "$RU_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          work="$(mktemp -d)"
+          chmod 700 "$work"
+          trap 'rm -rf -- "$work"' EXIT
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          cat >"$work/preflight.py" <<'PYPROBE'
+          from pathlib import Path
+          import concurrent.futures
+          import ipaddress
+          import re
+          import socket
+          import ssl
+          import sys
+
+          DE='89.125.90.101'
+          RU='188.120.254.223'
+          FI='217.11.167.91'
+          APPROVED=('104.18.22.186','104.18.23.186')
+          TARGETS=('chatgpt.site','anatomy-atlas.brianp.chatgpt.site')
+
+          def https(ip,host):
+              try:
+                  assert ipaddress.ip_address(ip).is_global
+                  with socket.create_connection((ip,443),timeout=7) as raw:
+                      raw.settimeout(7)
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as tls:
+                          request=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode('ascii')
+                          tls.sendall(request)
+                          line=tls.makefile('rb').readline(256)
+                          match=re.fullmatch(rb'HTTP/1[.]\d ([1-5]\d\d) [^\r\n]*\r\n',line)
+                          return match[1].decode() if match else 'invalid_http'
+              except ssl.SSLCertVerificationError:
+                  return 'certificate'
+              except (OSError,ValueError):
+                  return 'connection'
+
+          def all_tests(paths):
+              pairs=[(name,ip,host) for name,ip in paths for host in TARGETS]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  for (name,ip,host), outcome in zip(pairs,pool.map(lambda x:https(x[1],x[2]),pairs)):
+                      print('SITES_HTTPS '+name+' '+('root' if host==TARGETS[0] else 'nested')+' '+outcome,flush=True)
+
+          if sys.argv[1]=='core':
+              core=Path('/opt/mnebydns-dot/Corefile')
+              assert core.stat().st_size <= 2000000
+              content=core.read_text()
+              print('SITES_COREDNS_TARGET_PRESENT='+str(bool(re.search(r'chatgpt(?:[.]|\\[.]|\[\.\])site',content,re.I))).lower(),flush=True)
+              for host in TARGETS:
+                  try:
+                      values={x[4][0] for x in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)}
+                  except OSError:
+                      values=set()
+                  print('SITES_ORIGIN_IP_SET '+('root' if host==TARGETS[0] else 'nested')+' approved='+str(bool(values) and values<=set(APPROVED)).lower(),flush=True)
+              all_tests([('origin_1',APPROVED[0]),('origin_2',APPROVED[1])])
+          elif sys.argv[1]=='external':
+              all_tests([('current_ru',RU),('current_de',DE),('current_fi',FI),
+                         ('reference_origin_1',APPROVED[0]),('reference_origin_2',APPROVED[1])])
+          else:
+              raise SystemExit(2)
+          PYPROBE
+          python3 -m py_compile "$work/preflight.py"
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" root@89.125.90.101 'timeout 40 python3 -B - core' <"$work/preflight.py"
+          python3 -B "$work/preflight.py" external
