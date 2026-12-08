@@ -1,5 +1,7 @@
 name: Read-only Belarus Smart DNS ingress preflight
 on:
+  pull_request:
+    paths: [.github/workflows/by-direct-dot-preflight.yml]
   push:
     branches: [diag/by-direct-dot-preflight-20261208]
     paths: [.github/workflows/by-direct-dot-preflight.yml]
