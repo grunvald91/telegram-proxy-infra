@@ -1,0 +1,62 @@
+name: BY video live aggregate transport counters
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-live-transport-observe.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Observe aggregate network counters for four minutes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          SSHPASS="$DE_PASS" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 260 python3 -u -B -' <<'PY'
+          import subprocess,time,datetime,re
+          def cmd(*a):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=4)
+              return p.stdout if p.returncode==0 else ''
+          def stats():
+              vals={}
+              for l in cmd('nstat','-az').splitlines():
+                  p=l.split()
+                  if len(p)>=2 and p[1].isdigit():vals[p[0]]=int(p[1])
+              return vals
+          def relay():
+              data=cmd('journalctl','-u','mnebydns-de89-public-quic-20261115.service','-n','3','--no-pager','-o','cat')
+              lines=[x for x in data.splitlines() if x.startswith('youtube_quic_de-public_active=')]
+              if not lines:return {}
+              allowed={'youtube_quic_de-public_active','rx','to_upstream','upstream_rx','client_tx','admitted','expired','rejected','unreadable_initial','socket_error','emsgsize','overflow','resolve_error','undersize','pending_expired'}
+              return {k:int(v) for k,v in re.findall(r'([\w-]+)=(\d+)',lines[-1]) if k in allowed}
+          def queues():
+              lines=cmd('ss','-Htn','state','established','sport = :443').splitlines()
+              values=[x.split() for x in lines]
+              values=[x for x in values if len(x)>=4 and x[0].isdigit() and x[1].isdigit()]
+              return len(values),sum(int(x[0]) for x in values),sum(int(x[1]) for x in values)
+          def stamp():
+              return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+          keys=('TcpInSegs','TcpOutSegs','TcpRetransSegs','TcpExtTCPTimeouts','TcpExtTCPAbortOnTimeout','UdpInDatagrams','UdpOutDatagrams','UdpInErrors','UdpRcvbufErrors','UdpSndbufErrors','UdpNoPorts')
+          a=stats();b=relay()
+          print('OBSERVATION_STARTED_UTC',stamp(),flush=True)
+          t=time.monotonic()
+          for i in range(24):
+              time.sleep(max(0,t+(i+1)*10-time.monotonic()))
+              c=stats();d=relay();q=queues()
+              delta={k:c[k]-a[k] for k in keys if k in a and k in c}
+              rdelta={k:d[k]-b[k] for k in d if k in b and k!='youtube_quic_de-public_active'}
+              print('SAMPLE',stamp(),'tcp_udp_delta',delta,'relay_delta',rdelta,'active',d.get('youtube_quic_de-public_active'),'tcp_sessions_recvq_sendq',q,flush=True)
+              a,b=c,d
+          print('OBSERVATION_FINISHED_UTC',stamp(),flush=True)
+          PY
