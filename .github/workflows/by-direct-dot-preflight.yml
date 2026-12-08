@@ -1,0 +1,42 @@
+name: Read-only Belarus Smart DNS ingress preflight
+on:
+  push:
+    branches: [diag/by-direct-dot-preflight-20261208]
+    paths: [.github/workflows/by-direct-dot-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  public-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify the public DNS entry and CA-trusted TLS on the candidate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          candidate=89.125.90.101
+          existing=188.120.254.223
+          synthetic=preflightdec.by.mnebyvpn.site
+          control=preflightdec.dns.mnebyvpn.site
+          report() {
+            local host="$1" endpoint="$2" label="$3" log
+            log="$(mktemp)"
+            if timeout 9 openssl s_client -connect "$endpoint:853" -servername "$host" -verify_hostname "$host" -verify_return_error -brief < /dev/null > "$log" 2>&1; then
+              echo "$label=trusted_tls"
+            elif grep -Eiq 'hostname mismatch' "$log"; then
+              echo "$label=hostname_mismatch"
+            elif grep -Eiq 'certificate verify failed|verification error' "$log"; then
+              echo "$label=certificate_verify_failed"
+            else
+              echo "$label=unreachable_or_tls_rejected"
+            fi
+            rm -f "$log"
+          }
+          dns="$(getent ahostsv4 "$synthetic" | awk 'NF {print $1}' | sort -u || true)"
+          if [[ "$dns" == "$candidate" ]]; then echo BY_DNS=direct
+          elif [[ "$dns" == "$existing" ]]; then echo BY_DNS=legacy
+          elif [[ -z "$dns" ]]; then echo BY_DNS=absent
+          else echo BY_DNS=unexpected; fi
+          report "$synthetic" "$candidate" BY_TLS_ON_DIRECT
+          report "$control" "$candidate" LEGACY_TLS_ON_DIRECT
+          report "$control" "$existing" LEGACY_TLS_ON_EXISTING
