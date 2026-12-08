@@ -1,0 +1,86 @@
+name: BY Shorts read-only transport diagnosis
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-shorts-transport-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read DE89 state and compare bounded public downloads
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASS"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          SSHPASS="$DE_PASS" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 35 python3 -B -' <<'PY'
+          import json, pathlib, subprocess, time, re
+          def cmd(*a):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=8)
+              return p.stdout if p.returncode==0 else ''
+          print('UTC='+time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),flush=True)
+          print('BY_SERVICE='+cmd('systemctl','is-active','mnebydns-by-dot.service').strip())
+          print('UDP443_LISTENERS='+str(len(cmd('ss','-Hlun','sport = :443').splitlines())))
+          for chain in ('INPUT','OUTPUT'):
+              rules=cmd('iptables','-w','3','-S',chain).splitlines()
+              for action in ('DROP','REJECT','ACCEPT'):
+                  count=sum('-p udp' in x and '--dport 443' in x and '-j '+action in x for x in rules)
+                  print('UDP443_'+chain+'_'+action+'='+str(count))
+          root=pathlib.Path('/var/lib/mnebydns/by-de89-owner-v1')
+          grants=json.loads((root/'grants.json').read_text())
+          now=int(time.time()*1000)
+          print('BY_ACTIVE_GRANTS='+str(sum(x['issuedAt']<=now<x['expiresAt'] for x in grants)))
+          print('BY_GRANT_COUNT='+str(len(grants)))
+          text=cmd('journalctl','-u','mnebydns-by-dot.service','--since','-30min','-n','500','--no-pager','-o','cat')
+          for pattern in ('rate.limit','SERVFAIL','timeout','error'):
+              print('BY_JOURNAL_'+pattern.upper().replace('.','_')+'_COUNT='+str(len(re.findall(pattern,text,re.I))))
+          config=cmd('systemctl','show','mnebydns-by-dot.service','-p','Environment','--value')
+          match=re.search(r'MNEBYDNS_BY_ROUTE_POLICY_FILE=([^ ]+)',config)
+          if match:
+              rules=json.loads(pathlib.Path(match.group(1)).read_text())
+              for h in ('storage.googleapis.com','www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com'):
+                  mapped=any(h==r or (r.startswith('*.') and h.endswith(r[1:])) for r in rules)
+                  print('BY_MAPPED '+h+' '+str(mapped))
+          def counters():
+              data=cmd('nstat','-az')
+              return {x.split()[0]:int(x.split()[1]) for x in data.splitlines() if len(x.split())>=2 and x.split()[1].isdigit()}
+          start=counters()
+          time.sleep(8)
+          end=counters()
+          for k in ('TcpRetransSegs','TcpExtTCPTimeouts','TcpExtTCPAbortOnTimeout','UdpInErrors','UdpNoPorts'):
+              if k in start and k in end:print('DE_GLOBAL_8S_DELTA '+k+' '+str(end[k]-start[k]))
+          PY
+          host=storage.googleapis.com
+          url="https://$host/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+          probe() {
+            local label="$1"; shift
+            local rc=0
+            curl --noproxy '*' -sS -4 --http1.1 --connect-timeout 5 --max-time 25 \
+              --range 0-8388607 --max-filesize 8388608 -o /dev/null \
+              -w "$label status=%{http_code} bytes=%{size_download} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} speed=%{speed_download}\n" \
+              "$@" "$url" || rc=$?
+            echo "$label curl_exit=$rc"
+          }
+          probe DIRECT
+          probe DE89 --resolve "$host:443:89.125.90.101"
+          for h in www.youtube.com youtubei.googleapis.com rr1---sn-gxuo03g-ig3s.googlevideo.com; do
+            rc=0
+            curl --noproxy '*' -4 -sS --http1.1 --connect-timeout 5 --max-time 10 \
+              --resolve "$h:443:89.125.90.101" -o /dev/null \
+              -w "EDGE $h status=%{http_code} tls=%{time_appconnect} total=%{time_total}\n" \
+              "https://$h/" || rc=$?
+            echo "EDGE $h curl_exit=$rc"
+          done
+          echo BY_READONLY_TRANSPORT_DIAG_COMPLETE=true
