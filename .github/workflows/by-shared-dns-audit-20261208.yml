@@ -1,4 +1,4 @@
-name: Audit BY remaining SNI rules and Threads certificates
+name: Identify actual public BY HTTPS routing and compare origins
 on:
   push:
     branches: [main]
@@ -179,6 +179,29 @@ jobs:
               origin=[verified_tls(host,addr) for addr in addresses[:2]]
               return host,edge,','.join(origin) or 'no-independent-ip'
 
+          def ingress_summary():
+              # Inspect only whether public 443 is redirected before reaching the local listener.
+              for chain in ('PREROUTING','OUTPUT'):
+                  p=subprocess.run(['iptables','-t','nat','-S',chain],capture_output=True,timeout=5)
+                  if p.returncode:
+                      print('BY_AUDIT_INGRESS_NAT '+chain+' unavailable',flush=True)
+                      continue
+                  lines=p.stdout.decode().splitlines()
+                  moves=sum(bool(re.search(r'(?:--dport|--dports) 443(?:\s|,|$)',line)) and
+                            (' -j REDIRECT ' in line or ' -j DNAT ' in line) for line in lines)
+                  print('BY_AUDIT_INGRESS_NAT '+chain+' direct_443_redirects='+str(moves),flush=True)
+
+          def compare_residual_origin(host):
+              from ipaddress import ip_address
+              try:
+                  infos=socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)
+              except OSError:
+                  return 'no_a'
+              ips=sorted({x[4][0] for x in infos if ip_address(x[4][0]).is_global and x[4][0] not in ('89.125.90.101','188.120.254.223')})
+              if not ips:
+                  return 'no_independent_ip'
+              return verified_tls(host,ips[0])
+
           def main():
               mode=sys.argv[1]
               if mode=='source':
@@ -217,8 +240,17 @@ jobs:
               stride=max(1,len(exact_residual)//8)
               sample=exact_residual[::stride][:8]
               with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                  outcomes=list(pool.map(lambda host: verified_tls(host,'89.125.90.101'),sample))
-              print('BY_AUDIT_RESIDUAL_TLS_VALID='+str(outcomes.count('ok'))+'/'+str(len(outcomes)),flush=True)
+                  outcomes=list(pool.map(lambda host: (verified_tls(host,'89.125.90.101'),compare_residual_origin(host)),sample))
+              counters={}
+              for edge,origin in outcomes:
+                  k='edge_'+edge+'__origin_'+origin
+                  counters[k]=counters.get(k,0)+1
+              for kind,count in sorted(counters.items()):
+                  print('BY_AUDIT_RESIDUAL_DIFFERENTIAL '+kind+' '+str(count),flush=True)
+              ingress_summary()
+              print('BY_AUDIT_RESIDUAL_TLS_VALID='+str(sum(e=='ok' for e,_ in outcomes))+'/'+str(len(outcomes)),flush=True)
+              for host in ('www.threads.net','threads.net','www.threads.com','threads.com'):
+                  print('BY_AUDIT_THREADS_EXACT_OR_WILDCARD_MEMBER '+host+' '+str(any(rule==host or (rule.startswith('*.') and host.endswith(rule[1:])) for rule in rules)).lower(),flush=True)
               for host,edge,origin in map(compare_threads,('www.threads.net','threads.net','www.threads.com','threads.com')):
                   print('BY_AUDIT_THREADS '+host+' edge='+edge+' origin='+origin,flush=True)
               public_samples=('www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com','gemini.google.com','flow.google','chatgpt.com','claude.ai','www.threads.net')
@@ -252,4 +284,23 @@ jobs:
             printf '"\n'
             cat "$work/audit.py"
           } | SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" \
-            root@89.125.90.101 'timeout 85 python3 -B - egress'
+            root@89.125.90.101 'timeout 100 python3 -B - egress'
+          python3 -B - <<'PYEXTERNAL'
+          import concurrent.futures,socket,ssl
+          hostnames=('www.youtube.com','youtubei.googleapis.com','gemini.google.com','chatgpt.com',
+                     'www.threads.net','threads.net','www.threads.com','threads.com')
+          def probe(host):
+              try:
+                  with socket.create_connection(('89.125.90.101',443),timeout=4) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host):
+                          return host,'ok'
+              except ssl.SSLCertVerificationError:
+                  return host,'certificate'
+              except TimeoutError:
+                  return host,'timeout'
+              except OSError:
+                  return host,'connection'
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              for host,result in pool.map(probe,hostnames):
+                  print('BY_AUDIT_EXTERNAL_DE_HTTPS '+host+' '+result,flush=True)
+          PYEXTERNAL
