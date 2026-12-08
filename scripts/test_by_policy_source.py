@@ -26,6 +26,14 @@ class PolicyTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'missing_existing_by'):
                 p.validate(raw,hashlib.sha256(raw).hexdigest())
 
+    def test_transport_preserves_exact_source_bytes(self):
+        raw = json.dumps(self.rules, indent=2).encode() + b"\n"
+        digest=hashlib.sha256(raw).hexdigest()
+        bundle=p.encode_snapshot(raw,digest)
+        self.assertEqual(p.decode_snapshot(bundle,digest),(raw,digest,len(self.rules)))
+        with self.assertRaisesRegex(ValueError,'identity_mismatch'):
+            p.decode_snapshot(bundle,'0'*64)
+
     def test_bad_rule(self):
         for rule in ('*','*.','Https://example.org','EXAMPLE.org','good.example\n'):
             raw=json.dumps(self.rules+[rule]).encode()
