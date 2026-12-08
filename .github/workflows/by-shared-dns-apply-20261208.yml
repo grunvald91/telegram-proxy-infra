@@ -103,13 +103,7 @@ jobs:
           done
           status=0
           wait "$child" || status=$?
-          grep -E '^BY_(FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED=[0-9]+|FULL_SHARED_POLICY_COMMITTED=true|POLICY_FAILURE_TYPE=[A-Za-z]+) "$tmp/apply.log" || true
-          test "$status" -eq 0 && test "$accepted" = yes
-          grep -Fxq BY_FULL_SHARED_POLICY_COMMITTED=true "$tmp/apply.log"
-          python3 -B "$tmp/external.py" denied 2>"$tmp/denied.err"
-          test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy"
-          de "test -f $work/accepted && rm -rf -- $work"
- "$tmp/apply.log" || true
+          grep -E '^BY_(FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED=[0-9]+|FULL_SHARED_POLICY_COMMITTED=true|POLICY_FAILURE_TYPE=[A-Za-z]+)$' "$tmp/apply.log" || true
           test "$status" -eq 0 && test "$accepted" = yes
           grep -Fxq BY_FULL_SHARED_POLICY_COMMITTED=true "$tmp/apply.log"
           python3 -B "$tmp/external.py" denied 2>"$tmp/denied.err"
