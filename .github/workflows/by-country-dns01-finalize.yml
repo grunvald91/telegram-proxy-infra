@@ -36,7 +36,7 @@ jobs:
           assert "home=/var/lib/mnebydns/acme-by-owner-pilot-v1" in script
           assert "target=/var/lib/mnebydns/by-country-issued-v1" in script
           assert "domain='*.by.mnebyvpn.site'" in script
-          assert 'fi.mnebyvpn.site' in script
+          assert 'fi.mnebyvpn.site' not in script
           assert 'systemctl' not in script
           assert 'EXISTING_853_CONFIGURATION_UNCHANGED=true' in script
           assert "domain='*.by.mnebyvpn.site'" in script
@@ -69,7 +69,7 @@ jobs:
             # Exact TXT RR match; a partial token, error text, or unrelated
             # TXT must never permit a wildcard certificate finalization.
             if grep -Eq '^;; flags:.*[[:space:]]aa([[:space:];])' <<<"$response" &&
-               awk -v expected="\"$TXT_EXPECTED\"" '$4=="TXT"&&$5==expected { found=1 } END { exit !found }' <<<"$response"; then
+               awk -v q="$DNS_NAME." -v expected="\"$TXT_EXPECTED\"" '$1==q&&$4=="TXT"&&$5==expected { found=1 } END { exit !found }' <<<"$response"; then
               echo "AUTHORITATIVE_$ns=MATCH"
             else
               echo "AUTHORITATIVE_$ns=PENDING"
