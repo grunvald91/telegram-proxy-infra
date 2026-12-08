@@ -25,7 +25,7 @@ jobs:
           s=Path('scripts/by-personal-dot-loopback.sh').read_text()
           compile(s.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0],'probe','exec')
           assert all(x not in s for x in ('systemctl','nginx -s','iptables','ufw','--privileged','--publish'))
-          assert all(x in s for x in ('127.0.0.1','--pull','--read-only','--cap-drop','setTimeout(()=>process.exit(0),90000)'))
+          assert all(x in s for x in ('127.0.0.1',"'runuser','-u','nobody'",'--kill-after=3s','setTimeout(()=>process.exit(0),90000)'))
           PY
   runtime:
     needs: syntax
@@ -51,8 +51,9 @@ jobs:
           cd candidate-source
           test "$(git rev-parse HEAD)" = e2a2ffeec86736c3d67d5d030eb60ba068e0142f
           npm install --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
+          install -m 755 "$(command -v node)" .by-node22
           tar -czf "$RUNNER_TEMP/by-pilot-source.tgz" package.json apps/service/src/belarus-personal-dot-pilot.ts \
-            apps/service/src/personal-dot-canary.ts packages/dns-policy/src node_modules
+            apps/service/src/personal-dot-canary.ts packages/dns-policy/src node_modules .by-node22
           test -s "$RUNNER_TEMP/by-pilot-source.tgz"
       - name: Run trusted DNS-over-TLS and revoke a synthetic grant on the candidate
         shell: bash
