@@ -1,0 +1,165 @@
+name: Issue one sealed BY owner test profile
+on:
+  pull_request:
+    paths: [.github/workflows/by-owner-oneoff-20261208.yml]
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-owner-oneoff-20261208.yml]
+permissions:
+  contents: read
+concurrency:
+  group: by-owner-pilot-grants
+  cancel-in-progress: false
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate narrow grant and sealed receipt contract
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          text=Path('.github/workflows/by-owner-oneoff-20261208.yml').read_text()
+          code=text.split('      - name: Issue, verify and encrypt the test profile\n',1)[1].split('        run: |\n',1)[1]
+          body='\n'.join(line[10:] for line in code.splitlines())+'\n'
+          subprocess.run(['bash','-n'],input=body,text=True,check=True)
+          for marker in ('PYGRANT','PYCHECK'):
+              compile(body.split("<<'"+marker+"'\n",1)[1].split('\n'+marker+'\n',1)[0],marker,'exec')
+          assert 'LABEL_NOT_PUBLIC' not in body
+          assert 'rsa_padding_mode:oaep' in body and 'rsa_oaep_md:sha256' in body
+          assert "if rows != []" in body and 'rollback' in body
+          assert "DNS_OWNER_PROFILE_VERIFIED_AND_SEALED" in body
+          PY
+  issue:
+    needs: syntax
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Issue, verify and encrypt the test profile
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          cat >"$work/key.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxMhX/yCWkHFHZnpackLn
+          oBtUSGsKBJvoUF8nqhwl/bZWztVejnrld6sqHcWTfbUw02EEnr8SEsA3ALAXzFLn
+          Z14E8V9D9Jv743aDt0QHw1JGHYVXaow4vhRpnvdaR1ciS+NHdVWt/dvNU6xwgf9l
+          wNvDoUHE80+/OH3pzRHYObo6W+uXqGhb/+UHdYxVPD5w7Ck5l+c1TrSqV0Gg61x1
+          ryJERVxye0dBexUfvlSsIkWKY7Llo7kuKNDFl6HXFvUM9rzITFDoP1OaBgaL/Wa9
+          JyzK3rVisngwbx4X9tvgtPYOUQnY8bJoMam3QJ3j6e2mC/YxZqF0VZrNJnKDuKAm
+          /C8FzIDMcwjghukIKVCpqn0wwlT0qXI2emLIbuL9zYOZdOtWiwNmJF/yEkSnkoYh
+          E5yB47p8wWpabjRqOYA9GC70YLMcKdBSbLX6UBUOAjLMjPKj5Z2Q19SLvMi/LbGO
+          vKDHVjSbEzG6imANTUl0YE+PXIiDCqKASMAS6tzKT/PzAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          openssl pkey -pubin -in "$work/key.pem" -noout >/dev/null 2>&1
+          export BY_TEST_LABEL="$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(12)))')"
+          [[ "$BY_TEST_LABEL" =~ ^[a-z0-9]{12}$ ]]
+          echo "::add-mask::$BY_TEST_LABEL"
+          for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
+            response="$(dig +norecurse +time=4 +tries=1 @"$ns" "$BY_TEST_LABEL.by.mnebyvpn.site" A)"
+            grep -Eq '^;; flags:.*[[:space:]]aa([[:space:];])' <<<"$response"
+            addresses="$(awk -v n="$BY_TEST_LABEL.by.mnebyvpn.site." '$1==n&&$4=="A"{print $5}' <<<"$response"|sort -u)"
+            test "$addresses" = 89.125.90.101
+          done
+          echo BY_OWNER_WILDCARD_VERIFIED_ON_FOUR_AUTHORITATIVES=true
+          digest="$(python3 -c 'import hashlib,os; print(hashlib.sha256(b"MNEBYVPN_BY_PERSONAL_DOT_V1\0"+os.environ["BY_TEST_LABEL"].encode()).hexdigest())')"
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          echo "::add-mask::$digest"
+          cat >"$work/grant.py" <<'PYGRANT'
+          import fcntl,grp,json,os,pathlib,re,stat,subprocess,sys,tempfile,time
+          op,digest=sys.argv[1:]
+          if op not in ('issue','rollback') or not re.fullmatch('[a-f0-9]{64}',digest):sys.exit(3)
+          root=pathlib.Path('/var/lib/mnebydns/by-de89-owner-v1')
+          if root.is_symlink() or not (root/'committed').is_file() or (root/'committed').is_symlink():sys.exit(3)
+          unit='mnebydns-by-dot.service'
+          gid=grp.getgrnam('mnebydns-by-dot').gr_gid
+          path=root/'grants.json'
+          lock=root/'owner-issuance.lock'
+          with os.fdopen(os.open(lock,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w') as f:
+              fcntl.flock(f,fcntl.LOCK_EX)
+              meta=path.lstat()
+              if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=0 or meta.st_gid!=gid or stat.S_IMODE(meta.st_mode)!=0o640 or meta.st_size>2048:sys.exit(3)
+              rows=json.loads(path.read_text())
+              if op=='issue':
+                  if rows != []:sys.exit('BY_OWNER_GRANT_STORE_NOT_EMPTY')
+                  subprocess.run(['systemctl','is-active','--quiet',unit],check=True)
+                  subprocess.run(['systemctl','is-enabled','--quiet',unit],check=True)
+                  now=time.time_ns()//1_000_000
+                  result=[{'digest':digest,'issuedAt':now,'expiresAt':now+86_400_000}]
+              else:
+                  if not isinstance(rows,list) or len(rows)!=1 or rows[0].get('digest')!=digest:sys.exit(0)
+                  result=[]
+              with tempfile.NamedTemporaryFile(dir=root,delete=False) as g:
+                  tmp=pathlib.Path(g.name)
+                  g.write((json.dumps(result)+'\n').encode())
+                  g.flush();os.fsync(g.fileno())
+                  os.fchown(g.fileno(),0,gid);os.fchmod(g.fileno(),0o640)
+              os.replace(tmp,path)
+          print('BY_OWNER_GRANT_APPLIED=true' if op=='issue' else 'BY_OWNER_GRANT_ROLLED_BACK=true')
+          PYGRANT
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          test -n "$SSHPASS"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o LogLevel=ERROR)
+          grant(){
+            sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 "python3 -B - $1 $digest" <"$work/grant.py"
+          }
+          committed=no
+          armed=yes
+          cleanup(){
+            if [[ "$committed" != yes && "$armed" == yes ]]; then grant rollback || true; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          grant issue
+          python3 - <<'PYCHECK'
+          import ipaddress,os,socket,ssl,struct,sys
+          def exact(conn,n):
+              data=b''
+              while len(data)<n:
+                  chunk=conn.recv(n-len(data))
+                  if not chunk:raise RuntimeError('truncated DNS message')
+                  data+=chunk
+              return data
+          def a(conn,name,type_=1):
+              msg=struct.pack('!HHHHHH',4352,256,1,0,0,0)+b''.join(bytes([len(part)])+part.encode() for part in name.split('.'))+struct.pack('!BHH',0,type_,1)
+              conn.sendall(struct.pack('!H',len(msg))+msg)
+              answer=exact(conn,struct.unpack('!H',exact(conn,2))[0])
+              ident,flags,questions,records,_,_=struct.unpack_from('!HHHHHH',answer)
+              assert ident==4352 and questions==1 and flags&0x8000
+              return flags&15,records,answer
+          try:
+              label=os.environ['BY_TEST_LABEL']+'.by.mnebyvpn.site'
+              ip='89.125.90.101'
+              with socket.create_connection((label,853),timeout=7) as tcp:
+                  assert tcp.getpeername()[0]==ip
+                  with ssl.create_default_context().wrap_socket(tcp,server_hostname=label) as conn:
+                      r,n,p=a(conn,'rr1---sn-gxuo03g-ig3s.googlevideo.com')
+                      assert (r,n,p[-4:])==(0,1,ipaddress.ip_address(ip).packed)
+                      assert a(conn,'rr1---sn-gxuo03g-ig3s.googlevideo.com',65)[:2]==(0,0)
+                      r,n,_=a(conn,'example.com')
+                      assert r==0 and n>=1
+              print('BY_OWNER_PUBLIC_HOSTNAME_DIRECT_TLS=true')
+          except Exception as exc:
+              print('BY_OWNER_PUBLIC_TEST_FAILED='+type(exc).__name__)
+              sys.exit(3)
+          PYCHECK
+          printf '%s.by.mnebyvpn.site' "$BY_TEST_LABEL" | openssl pkeyutl -encrypt -pubin -inkey "$work/key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 >"$work/profile.sealed"
+          test "$(wc -c <"$work/profile.sealed")" -eq 384
+          printf 'DNS_OWNER_SEALED_PROFILE=%s\n' "$(base64 -w0 "$work/profile.sealed")"
+          echo DNS_OWNER_PROFILE_VERIFIED_AND_SEALED=true
+          committed=yes
