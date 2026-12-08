@@ -1,0 +1,47 @@
+name: BY Shorts flow lifetime inspection
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-shorts-flow-lifetime.yml]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect relay flow accounting without capturing client traffic
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          SSHPASS="$DE_PASS" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 25 python3 -B -' <<'PY'
+          import ast, pathlib, hashlib, subprocess, re
+          path=pathlib.Path('/opt/mnebydns-youtube-quic-43612369808/relay.py')
+          raw=path.read_bytes()
+          print('RELAY_PIN_MATCH='+str(hashlib.sha256(raw).hexdigest()=='bde13ba42945a6489c7fdc235996ff9858961bde27e2881759dc24112122d46f'))
+          tree=ast.parse(raw)
+          for n in tree.body:
+              if isinstance(n,ast.Assign) and isinstance(n.value,ast.Constant) and isinstance(n.value.value,(int,float)):
+                  for t in n.targets:
+                      if isinstance(t,ast.Name):print('RELAY_CONSTANT',t.id,n.value.value)
+          for n in ast.walk(tree):
+              if isinstance(n,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
+                  print('RELAY_SYMBOL',n.name,n.lineno)
+                  if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and re.search(r'datagram|expire|prune|sweep|cleanup|flow|connection_lost|error_received|timer',n.name,re.I):
+                      # Print code only; no runtime connection addresses or client logs.
+                      for line in ast.unparse(n).splitlines()[:90]:
+                          print('RELAY_CODE',line)
+          p=subprocess.run(['journalctl','-u','mnebydns-de89-public-quic-20261115.service','--since','-60min','-n','2000','--no-pager','-o','cat'],capture_output=True,text=True,timeout=8)
+          for word in ('timeout','expire','evict','drop','error','exception','flow','limit','denied'):
+              print('QUIC_LOG_WORD',word,len(re.findall(word,p.stdout,re.I)))
+          print('RELAY_INSPECTION_COMPLETE=true')
+          PY
