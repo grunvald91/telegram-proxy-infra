@@ -1,0 +1,123 @@
+name: BY sustained QUIC and TCP response comparison
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-shorts-sustained.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Install isolated HTTP3 test dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/by-h3"
+          "$RUNNER_TEMP/by-h3/bin/pip" -q install aioquic==1.2.0
+      - name: Compare persistent verified HTTP3 and HTTP1 connections
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/by-h3/bin/python" -u - <<'PY'
+          import asyncio, time, ssl, http.client, socket
+          from aioquic.asyncio.client import connect
+          from aioquic.asyncio.protocol import QuicConnectionProtocol
+          from aioquic.h3.connection import H3Connection, H3_ALPN
+          from aioquic.h3.events import HeadersReceived, DataReceived
+          from aioquic.quic.configuration import QuicConfiguration
+          HOST='www.youtube.com'
+          EDGE='89.125.90.101'
+          class Client(QuicConnectionProtocol):
+              def __init__(self,*a,**kw):
+                  super().__init__(*a,**kw)
+                  self.h3=H3Connection(self._quic)
+                  self.wait={}
+              def quic_event_received(self,event):
+                  for e in self.h3.handle_event(event):
+                      row=self.wait.get(getattr(e,'stream_id',None))
+                      if row is None:continue
+                      if isinstance(e,HeadersReceived):
+                          row[1]=dict(e.headers).get(b':status',b'?').decode()
+                      if isinstance(e,DataReceived):row[2]+=len(e.data)
+                      if getattr(e,'stream_ended',False) and not row[0].done():
+                          row[0].set_result((row[1],row[2]))
+              async def request(self):
+                  i=self._quic.get_next_available_stream_id()
+                  f=asyncio.get_running_loop().create_future()
+                  self.wait[i]=[f,'?',0]
+                  self.h3.send_headers(i,[(b':method',b'GET'),(b':scheme',b'https'),(b':authority',HOST.encode()),(b':path',b'/'),(b'user-agent',b'MNEBYDNS-transport-diagnostic/1')],end_stream=True)
+                  self.transmit()
+                  try:return await asyncio.wait_for(f,12)
+                  finally:self.wait.pop(i,None)
+          class TCP(http.client.HTTPSConnection):
+              def __init__(self,target):
+                  super().__init__(HOST,timeout=12,context=ssl.create_default_context())
+                  self.target=target
+              def connect(self):
+                  self.sock=self._context.wrap_socket(socket.create_connection((self.target,443),self.timeout),server_hostname=HOST)
+          schedule=(0,5,15,30,45,60,75,90,105,120)
+          async def h3(label,target):
+              config=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,server_name=HOST,idle_timeout=30)
+              try:
+                  async with connect(target,443,configuration=config,create_protocol=Client) as client:
+                      t0=time.monotonic()
+                      for at in schedule:
+                          await asyncio.sleep(max(0,t0+at-time.monotonic()))
+                          t=time.monotonic()
+                          status,n=await client.request()
+                          print(f'{label} t={at} status={status} bytes={n} elapsed={time.monotonic()-t:.3f}')
+                      print(label+' COMPLETED_120S=true')
+              except Exception as e:print(label+' FAILED='+type(e).__name__)
+          async def tcp(label,target):
+              conn=TCP(target)
+              def fetch():
+                  conn.request('GET','/',headers={'User-Agent':'MNEBYDNS-transport-diagnostic/1'})
+                  r=conn.getresponse()
+                  count=0
+                  while True:
+                      data=r.read(65536)
+                      if not data:break
+                      count+=len(data)
+                  return r.status,count
+              t0=time.monotonic()
+              try:
+                  for at in schedule:
+                      await asyncio.sleep(max(0,t0+at-time.monotonic()))
+                      t=time.monotonic()
+                      status,n=await asyncio.to_thread(fetch)
+                      print(f'{label} t={at} status={status} bytes={n} elapsed={time.monotonic()-t:.3f}')
+                  print(label+' COMPLETED_120S=true')
+              except Exception as e:print(label+' FAILED='+type(e).__name__)
+              finally:conn.close()
+          async def main():
+              await asyncio.gather(h3('H3_DIRECT',HOST),h3('H3_DE89',EDGE),tcp('TCP_DIRECT',HOST),tcp('TCP_DE89',EDGE))
+          asyncio.run(main())
+          PY
+      - name: Try public video manifest and media byte-range comparison
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -u - <<'PY'
+          import urllib.request,xml.etree.ElementTree as ET,urllib.parse,re,subprocess
+          host='storage.googleapis.com'
+          base='https://'+host+'/shaka-demo-assets/angel-one/dash.mpd'
+          try:
+              with urllib.request.urlopen(base,timeout=12) as r:root=ET.fromstring(r.read(500000))
+          except Exception as e:
+              print('PUBLIC_MEDIA_MANIFEST_UNAVAILABLE='+type(e).__name__)
+              raise SystemExit(0)
+          ns={'m':'urn:mpeg:dash:schema:mpd:2011'}
+          def localbase(node,b):
+              el=node.find('m:BaseURL',ns)
+              return urllib.parse.urljoin(b,el.text.strip()) if el is not None and el.text else b
+          for p in root.findall('m:Period',ns):
+              for a in p.findall('m:AdaptationSet',ns):
+                  for rep in a.findall('m:Representation',ns):
+                      b=localbase(rep,localbase(a,localbase(p,localbase(root,base))))
+                      if not b.endswith('.mp4') or urllib.parse.urlparse(b).hostname!=host:continue
+                      for label,extra in [('DIRECT',[]),('DE89',['--resolve',host+':443:89.125.90.101'])]:
+                          args=['curl','--noproxy','*','-4','--http1.1','-sS','--connect-timeout','6','--max-time','25','--range','0-4194303','--max-filesize','4194304','-o','/dev/null','-w',label+' status=%{http_code} bytes=%{size_download} total=%{time_total} speed=%{speed_download}\n']+extra+[b]
+                          print(label+' exit='+str(subprocess.run(args).returncode))
+                      raise SystemExit(0)
+          print('PUBLIC_MEDIA_NO_SINGLE_MP4_REPRESENTATION=true')
+          PY
