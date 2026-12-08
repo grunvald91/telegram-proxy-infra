@@ -1,0 +1,117 @@
+name: Apply the verified BY full shared personal DNS policy
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-shared-dns-apply-20261208.yml]
+permissions:
+  contents: read
+concurrency:
+  group: by-owner-pilot-grants
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate source, stage BY only, verify public DNS, then commit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$RU_PASSWORD" && test -n "$DE_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_by_policy_source.py' -v
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          ru() { SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" root@188.120.254.223 "$@"; }
+          de() { SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" root@89.125.90.101 "$@"; }
+          snapshot(){
+            tar -C scripts -cf - by-policy-source.py mnebydns-google-de-personal.py |
+              ru 'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport'
+          }
+          snapshot >"$tmp/snapshot.json"
+          python3 -B - "$tmp/snapshot.json" <<'PYBOUND' >"$tmp/expected"
+          import base64,hashlib,json,re,sys
+          from pathlib import Path
+          path=Path(sys.argv[1])
+          assert 10<path.stat().st_size<=700000
+          value=json.loads(path.read_bytes())
+          raw=base64.b64decode(value['policy'],validate=True)
+          digest=hashlib.sha256(raw).hexdigest()
+          assert digest==value['sha256'] and len(set(json.loads(raw)))>=500
+          print(digest)
+          PYBOUND
+          export BY_TEST_LABEL="$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(12)))')"
+          [[ "$BY_TEST_LABEL" =~ ^[a-z0-9]{12}$ ]]
+          echo "::add-mask::$BY_TEST_LABEL"
+          printf '%s\n' "$BY_TEST_LABEL" >"$tmp/sni"
+          cat >"$tmp/external.py" <<'PYPROBE'
+          import hashlib,importlib.util,os,socket,ssl,sys
+          from pathlib import Path
+          path=Path.cwd()/'scripts/by-policy-apply.py'
+          spec=importlib.util.spec_from_file_location('by_apply',path)
+          a=importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+          label=os.environ['BY_TEST_LABEL']; name=label+'.by.mnebyvpn.site'
+          if sys.argv[1]=='legacy':
+              print(a.verify_legacy().hex())
+          elif sys.argv[1]=='probe':
+              assert {r[4][0] for r in socket.getaddrinfo(name,853,socket.AF_INET,socket.SOCK_STREAM)}=={str(a.ADDR)}
+              a.probe(label,['www.youtube.com','youtubei.googleapis.com','gemini.google.com','chatgpt.com',
+                             'rr1---sn-gxuo03g-ig3s.googlevideo.com'],name,853)
+              for host in ('www.youtube.com','youtubei.googleapis.com','gemini.google.com','chatgpt.com'):
+                  with a.tls(str(a.ADDR),443,host):
+                      pass
+              print('BY_FULL_SHARED_POLICY_PUBLIC_DNS_AND_HTTPS_VERIFIED=true')
+          elif sys.argv[1]=='denied':
+              with a.tls(name,853,name) as tls:
+                  assert a.query(tls,'www.youtube.com',1)[:2]==(2,0)
+              print('BY_SYNTHETIC_PROBE_REVOKED=true')
+          else:
+              sys.exit(2)
+          PYPROBE
+          legacy="$(python3 -B "$tmp/external.py" legacy)"
+          cp scripts/{by-policy-apply.py,by-policy-source.py,mnebydns-google-de-personal.py} "$tmp/"
+          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-policy.XXXXXXXX')"
+          [[ "$work" =~ ^/var/lib/mnebydns/\.by-policy\.[A-Za-z0-9]{8}$ ]]
+          tar -C "$tmp" -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py snapshot.json expected sni |
+            de "umask 077; tar -xf - -C $work"
+          de "python3 -B $work/by-policy-apply.py apply $work" >"$tmp/apply.log" 2>&1 &
+          child=$!
+          accepted=no
+          for _ in {1..34}; do
+            if grep -Eq '^BY_FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED=[0-9]+$' "$tmp/apply.log"; then
+              if python3 -B "$tmp/external.py" probe 2>"$tmp/probe.err" && test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy" &&
+                snapshot | cmp -s "$tmp/snapshot.json" - ; then
+                de "umask 077; : > $work/commit-request"
+                accepted=yes
+              else
+                echo BY_PUBLIC_GATE_FAILED=true
+              fi
+              break
+            fi
+            kill -0 "$child" 2>/dev/null || break
+            sleep 1
+          done
+          status=0
+          wait "$child" || status=$?
+          grep -E '^BY_(FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED=[0-9]+|FULL_SHARED_POLICY_COMMITTED=true|POLICY_FAILURE_TYPE=[A-Za-z]+) "$tmp/apply.log" || true
+          test "$status" -eq 0 && test "$accepted" = yes
+          grep -Fxq BY_FULL_SHARED_POLICY_COMMITTED=true "$tmp/apply.log"
+          python3 -B "$tmp/external.py" denied 2>"$tmp/denied.err"
+          test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy"
+          de "test -f $work/accepted && rm -rf -- $work"
+ "$tmp/apply.log" || true
+          test "$status" -eq 0 && test "$accepted" = yes
+          grep -Fxq BY_FULL_SHARED_POLICY_COMMITTED=true "$tmp/apply.log"
+          python3 -B "$tmp/external.py" denied 2>"$tmp/denied.err"
+          test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy"
+          de "test -f $work/accepted && rm -rf -- $work"
