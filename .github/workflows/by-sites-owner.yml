@@ -1,0 +1,37 @@
+name: Enable Sites in existing BY owner pilot
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-sites-owner.yml]
+permissions:
+  contents: read
+concurrency:
+  group: by-owner-pilot-grants
+  cancel-in-progress: false
+jobs:
+  owner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Verify and apply to the existing owner profile
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          python3 -B scripts/by-sites-owner.py --test
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          de(){
+            SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 "$@"
+          }
+          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-sites.XXXXXXXX')"
+          [[ "$work" =~ ^/var/lib/mnebydns/\.by-sites\.[A-Za-z0-9]{8}$ ]]
+          de "umask 077; cat > $work/stage.py" < scripts/by-sites-owner.py
+          de "timeout 150 python3 -B $work/stage.py $work stage"
