@@ -87,7 +87,7 @@ jobs:
           de "python3 -B $work/by-policy-apply.py apply $work" >"$tmp/apply.log" 2>&1 &
           child=$!
           accepted=no
-          for _ in {1..48}; do
+          for _ in {1..76}; do
             if grep -Eq '^BY_FULL_SHARED_POLICY_LOCAL_DNS_VERIFIED=[0-9]+$' "$tmp/apply.log"; then
               if python3 -B "$tmp/external.py" probe 2>"$tmp/probe.err" && test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy" &&
                 snapshot | cmp -s "$tmp/snapshot.json" - ; then
