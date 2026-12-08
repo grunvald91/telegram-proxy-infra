@@ -1,0 +1,63 @@
+name: BY Shorts follow-up media and QUIC probe
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-shorts-media-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify active QUIC service and measure a real public media response
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          opts=(-T -F /dev/null -o ConnectTimeout=10 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          SSHPASS="$DE_PASS" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 25 bash -s' <<'REMOTE'
+          set -eu
+          echo 'UDP443_PROCESS:'
+          ss -Hlunp 'sport = :443' | sed -E 's/pid=[0-9]+/pid=masked/g' || true
+          for unit in mnebydns-de89-public-quic-20261115.service mnebydns-youtube-quic-de-43612369808.service mnebydns-google-tcp-only-de89.service; do
+            echo "QUIC_UNIT $unit $(systemctl is-active "$unit" 2>/dev/null || true)"
+          done
+          echo QUIC_UNIT_NAMES
+          systemctl list-units --all --no-legend --plain '*quic*' | awk '{print $1,$3,$4}'
+          echo UDP443_RULES
+          iptables -w 3 -S INPUT | grep -E 'udp.*(dport|dports).*443' | sed -E 's/-s [^ ]+/-s masked/g' || true
+          echo NGINX_TRANSPORT_TIMEOUTS
+          nginx -T 2>/dev/null | grep -E '^[[:space:]]*(proxy_timeout|proxy_connect_timeout|proxy_buffer_size|proxy_download_rate|proxy_upload_rate|proxy_socket_keepalive)[[:space:]]' | sort -u | head -40 || true
+          REMOTE
+          host=storage.googleapis.com
+          for path in media-session/sintel/snow-fight.mp4 mediapipe-assets/pose.mp4 download.tensorflow.org/data/flower_photos.tgz; do
+            rc=0
+            direct="$(curl --noproxy '*' -sS -4 --http1.1 --connect-timeout 4 --max-time 12 --range 0-4194303 --max-filesize 4194304 -o /dev/null -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://$host/$path")" || rc=$?
+            echo "DIRECT $path $direct exit=$rc"
+            if [[ "$direct" =~ ^206[[:space:]][1-9] ]]; then
+              rc=0
+              edge="$(curl --noproxy '*' -sS -4 --http1.1 --connect-timeout 5 --max-time 20 --range 0-4194303 --max-filesize 4194304 --resolve "$host:443:89.125.90.101" -o /dev/null -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://$host/$path")" || rc=$?
+              echo "EDGE $path $edge exit=$rc"
+              break
+            fi
+          done
+          SSHPASS="$RU_PASS" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'timeout 55 bash -s' <<'REMOTE' || echo QUIC_REMOTE_PROBE_UNAVAILABLE=true
+          set -eu
+          dir=/tmp/mnebydns-youtube-quic-43612369808
+          if test -f "$dir/http3-probe.py" && test -d "$dir/deps"; then
+            export PYTHONPATH="$dir/deps"
+            YOUTUBE_QUIC_VIA=89.125.90.101 python3 -B "$dir/http3-probe.py" 2>&1 | grep -Ei 'PASS|FAIL|HTTP3|QUIC|status|timeout' | head -25
+          else
+            echo PREVIOUS_HTTP3_PROBE_NOT_PRESENT=true
+          fi
+          REMOTE
+          echo BY_MEDIA_FOLLOWUP_COMPLETE=true
