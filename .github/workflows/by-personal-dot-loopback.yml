@@ -1,0 +1,73 @@
+name: BY direct personal DNS loopback acceptance
+on:
+  pull_request:
+    paths: [.github/workflows/by-personal-dot-loopback.yml, scripts/by-personal-dot-loopback.sh]
+  push:
+    branches: [main]
+    paths: [.github/workflows/by-personal-dot-loopback.yml, scripts/by-personal-dot-loopback.sh]
+permissions:
+  contents: read
+concurrency:
+  group: by-personal-dot-loopback
+  cancel-in-progress: false
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate isolation and shell
+        run: |
+          bash -n scripts/by-personal-dot-loopback.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('scripts/by-personal-dot-loopback.sh').read_text()
+          compile(s.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0],'probe','exec')
+          assert all(x not in s for x in ('systemctl','nginx -s','iptables','ufw','--privileged','--publish'))
+          assert all(x in s for x in ('127.0.0.1','--pull','--read-only','--cap-drop','setTimeout(()=>process.exit(0),90000)'))
+          PY
+  runtime:
+    needs: syntax
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: e2a2ffeec86736c3d67d5d030eb60ba068e0142f
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: {node-version: '22.16.0'}
+      - name: Bundle only the reviewed runtime
+        run: |
+          set -Eeuo pipefail
+          cd candidate-source
+          test "$(git rev-parse HEAD)" = e2a2ffeec86736c3d67d5d030eb60ba068e0142f
+          npm install --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
+          tar -czf "$RUNNER_TEMP/by-pilot-source.tgz" package.json apps/service/src/belarus-personal-dot-pilot.ts \
+            apps/service/src/personal-dot-canary.ts packages/dns-policy/src node_modules
+          test -s "$RUNNER_TEMP/by-pilot-source.tgz"
+      - name: Run trusted DNS-over-TLS and revoke a synthetic grant on the candidate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o LogLevel=ERROR)
+          host=root@89.125.90.101
+          new="$(sshpass -e ssh -T "${opts[@]}" "$host" 'umask 077; mktemp /tmp/by-dot-canary.XXXXXXXX')"
+          [[ "$new" =~ ^/tmp/by-dot-canary\.[a-zA-Z0-9]{8}$ ]]
+          trap 'sshpass -e ssh -T "${opts[@]}" "$host" "rm -f -- $new" >/dev/null || true' EXIT
+          sshpass -e scp -q "${opts[@]}" "$RUNNER_TEMP/by-pilot-source.tgz" "$host:$new"
+          sshpass -e ssh -T "${opts[@]}" "$host" "bash -se -- $new" < scripts/by-personal-dot-loopback.sh
