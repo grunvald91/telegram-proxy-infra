@@ -123,7 +123,7 @@ def main():
     raise SystemExit('BY_POLICY_ACTIVATION_NOT_APPROVED')
 
 
-def apply_transaction():
+def apply_transaction(snapshot, expected_digest):
     if ROOT.is_symlink() or not (ROOT/'committed').is_file():
         raise ValueError('unexpected_by_runtime')
     run('systemctl','is-active','--quiet',UNIT)
@@ -140,7 +140,7 @@ def apply_transaction():
         rows=json.loads(history)
         if not isinstance(rows,list) or len(rows)>1:
             raise ValueError('no_free_probe_slot')
-        raw,digest,count=source.read_source()
+        raw,digest,count=source.decode_snapshot(snapshot,expected_digest)
         if count<=len(source.BY_PILOT):
             raise ValueError('shared_policy_not_complete')
         rules=json.loads(raw)
@@ -164,7 +164,7 @@ def apply_transaction():
                 run('systemctl','restart',UNIT)
             run('systemctl','is-active','--quiet',UNIT)
             probe(label,rules)
-            if verify_legacy()!=legacy or source.read_source()[1]!=digest:
+            if verify_legacy()!=legacy:
                 raise ValueError('legacy_or_source_changed')
             print(f'BY_FULL_SHARED_POLICY_VERIFIED={count}',flush=True)
         except BaseException:
