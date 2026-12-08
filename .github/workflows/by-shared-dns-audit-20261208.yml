@@ -1,4 +1,4 @@
-name: Audit the active BY and shared DE Smart DNS policy
+name: Audit BY remaining SNI rules and Threads certificates
 on:
   push:
     branches: [main]
@@ -130,6 +130,55 @@ jobs:
               except OSError:
                   return host,'connection'
           
+          def sni_regexes(config):
+              bodies=re.findall(r'(?ms)^[ \t]*map[ \t]+\$ssl_preread_server_name[ \t]+\$direct_mtproxy_backend[ \t]*\{(.*?)^[ \t]*\}',config)
+              if len(bodies)!=1:
+                  return [],0
+              result=[]
+              rejects=0
+              for line in bodies[0].splitlines():
+                  if not line.lstrip().startswith(('~','"~',"'~")):
+                      continue
+                  match=re.fullmatch(r'''\s*(?:"(~[^"]+)"|'(~[^']+)'|(~\S+))\s+([^;]+);(?:\s*\#.*)?\s*''',line)
+                  if not match:
+                      rejects+=1
+                      continue
+                  pattern=next(value for value in match.groups()[:3] if value)
+                  destination=match[4].strip()
+                  if destination in ('""',"''"):
+                      continue
+                  insensitive=pattern.startswith('~*')
+                  try:
+                      if len(pattern)>16384:
+                          raise ValueError()
+                      result.append(re.compile(pattern[2 if insensitive else 1:],re.I if insensitive else 0))
+                  except (re.error,ValueError):
+                      rejects+=1
+              return result,rejects
+
+          def verified_tls(host,address):
+              try:
+                  with socket.create_connection((address,443),timeout=4) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host):
+                          return 'ok'
+              except ssl.SSLCertVerificationError:
+                  return 'certificate'
+              except TimeoutError:
+                  return 'timeout'
+              except OSError:
+                  return 'connection'
+
+          def compare_threads(host):
+              from ipaddress import ip_address
+              edge=verified_tls(host,'89.125.90.101')
+              try:
+                  addresses=sorted({x[4][0] for x in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)})
+                  addresses=[addr for addr in addresses if ip_address(addr).is_global and addr not in ('89.125.90.101','188.120.254.223')]
+              except OSError:
+                  addresses=[]
+              origin=[verified_tls(host,addr) for addr in addresses[:2]]
+              return host,edge,','.join(origin) or 'no-independent-ip'
+
           def main():
               mode=sys.argv[1]
               if mode=='source':
@@ -155,6 +204,23 @@ jobs:
               print('BY_AUDIT_DE_SNI_MAP_FOUND='+str(found).lower(),flush=True)
               print('BY_AUDIT_DE_SNI_UNPARSED_ENTRIES='+str(unknown),flush=True)
               print('BY_AUDIT_DE_SNI_STATIC_RULES_CONFIRMED='+str(sum(known(rule,exact,families) for rule in rules)),flush=True)
+              residual=sorted(rule for rule in rules if not known(rule,exact,families))
+              regexes,rejects=sni_regexes(p.stdout.decode())
+              exact_regex=sum(any(regex.search(rule) for regex in regexes) for rule in residual if not rule.startswith('*.'))
+              wildcard_regex=sum(any(regex.search('qa.'+rule[2:]) for regex in regexes) for rule in residual if rule.startswith('*.'))
+              print('BY_AUDIT_REGEX_ROWS_INTERPRETED='+str(len(regexes)),flush=True)
+              print('BY_AUDIT_REGEX_ROWS_NOT_INTERPRETED='+str(rejects),flush=True)
+              print('BY_AUDIT_RESIDUAL_EXACT_REGEX_CANDIDATES='+str(exact_regex),flush=True)
+              print('BY_AUDIT_RESIDUAL_WILDCARD_SAMPLE_REGEX_CANDIDATES='+str(wildcard_regex),flush=True)
+              exact_residual=[rule for rule in residual if not rule.startswith('*.')]
+              # Fixed systematic sample; no arbitrary hosts or raw policy names in logs.
+              stride=max(1,len(exact_residual)//8)
+              sample=exact_residual[::stride][:8]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  outcomes=list(pool.map(lambda host: verified_tls(host,'89.125.90.101'),sample))
+              print('BY_AUDIT_RESIDUAL_TLS_VALID='+str(outcomes.count('ok'))+'/'+str(len(outcomes)),flush=True)
+              for host,edge,origin in map(compare_threads,('www.threads.net','threads.net','www.threads.com','threads.com')):
+                  print('BY_AUDIT_THREADS '+host+' edge='+edge+' origin='+origin,flush=True)
               public_samples=('www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com','gemini.google.com','flow.google','chatgpt.com','claude.ai','www.threads.net')
               with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                   for host,result in pool.map(tls_probe,public_samples):
@@ -186,4 +252,4 @@ jobs:
             printf '"\n'
             cat "$work/audit.py"
           } | SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" \
-            root@89.125.90.101 'timeout 60 python3 -B - egress'
+            root@89.125.90.101 'timeout 85 python3 -B - egress'
