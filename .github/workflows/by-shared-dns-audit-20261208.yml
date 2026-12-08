@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
       DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
@@ -21,15 +22,18 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          test -n "$DE_PASSWORD"
+          test -n "$DE_PASSWORD" && test -n "$RU_PASSWORD"
           test -s ops/mnebydns-owner-ssh-known_hosts
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
-          export SSHPASS="$DE_PASSWORD"
-          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes \
-            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
-            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 60 python3 -B -' <<'PYAUDIT'
+          work="$(mktemp -d)"
+          chmod 700 "$work"
+          trap 'rm -rf -- "$work"' EXIT
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          cat >"$work/audit.py" <<'PYAUDIT'
           import concurrent.futures
+          import base64
           import hashlib
           import http.client
           import json
@@ -40,6 +44,7 @@ jobs:
           import ssl
           import stat
           import subprocess
+          import sys
           
           class Engine(http.client.HTTPConnection):
               def connect(self):
@@ -126,7 +131,16 @@ jobs:
                   return host,'connection'
           
           def main():
-              rules=active_rules()
+              mode=sys.argv[1]
+              if mode=='source':
+                  raw=json.dumps(sorted(active_rules()),separators=(',',':')).encode('ascii')
+                  print(base64.b64encode(raw).decode('ascii'),flush=True)
+                  return
+              assert mode=='egress'
+              raw=base64.b64decode(SNAPSHOT,validate=True)
+              rules=set(json.loads(raw))
+              assert 3<len(rules)<=30000
+              assert all(len(rule)<=253 and re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule) for rule in rules)
               print('BY_AUDIT_ACTIVE_SHARED_RULES='+str(len(rules)),flush=True)
               print('BY_AUDIT_ACTIVE_SHARED_WILDCARDS='+str(sum(r.startswith('*.') for r in rules)),flush=True)
               assert subprocess.run(['systemctl','is-active','--quiet','mnebydns-by-dot.service'],timeout=5).returncode==0
@@ -153,3 +167,23 @@ jobs:
               print('BY_AUDIT_STOPPED='+type(error).__name__,flush=True)
               raise SystemExit(2)
           PYAUDIT
+          if ! SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" \
+            root@188.120.254.223 'timeout 20 python3 -B - source' <"$work/audit.py" >"$work/rules"; then
+            echo 'BY_AUDIT_ACTIVE_PERSONAL_SOURCE_UNAVAILABLE=true'
+            exit 2
+          fi
+          python3 - "$work/rules" <<'PYBOUND'
+          import base64,json,sys
+          from pathlib import Path
+          file=Path(sys.argv[1])
+          assert 10<file.stat().st_size<=700000
+          values=json.loads(base64.b64decode(file.read_text().strip(),validate=True))
+          assert isinstance(values,list) and all(isinstance(v,str) for v in values)
+          PYBOUND
+          {
+            printf 'SNAPSHOT = b"'
+            tr -d '\n' <"$work/rules"
+            printf '"\n'
+            cat "$work/audit.py"
+          } | SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" \
+            root@89.125.90.101 'timeout 60 python3 -B - egress'
