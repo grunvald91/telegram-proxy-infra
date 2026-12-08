@@ -1,0 +1,65 @@
+name: BY Sites collateral configuration audit
+on:
+  push:
+    branches: [diag/by-shorts-20261208]
+    paths: [.github/workflows/by-sites-collateral-audit.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare existing rollback snapshots with current configuration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          SSHPASS="$DE_PASS" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 25 python3 -B -' <<'PY'
+          import pathlib, json, re, subprocess, difflib, hashlib, datetime
+          root=pathlib.Path('/var/lib/mnebydns')
+          candidates=[p for p in root.glob('.by-sites.*') if (p/'accepted').is_file() and all((p/x).is_file() for x in ('nginx.before','nginx.after','drop.before','drop.after'))]
+          print('ACCEPTED_SNAPSHOT_COUNT='+str(len(candidates)))
+          if len(candidates)!=1:
+              raise SystemExit('AMBIGUOUS_SNAPSHOT')
+          p=candidates[0]
+          before=(p/'nginx.before').read_text()
+          after=(p/'nginx.after').read_text()
+          live=pathlib.Path('/etc/nginx/nginx.conf').read_text()
+          marker='# MNEBYDNS-BY-OWNER-SITES-20261208'
+          changes=[x for x in difflib.ndiff(before.splitlines(),after.splitlines()) if x.startswith(('+ ','- '))]
+          print('NGINX_ADDED_LINES='+str(sum(x.startswith('+ ') for x in changes)))
+          print('NGINX_REMOVED_LINES='+str(sum(x.startswith('- ') for x in changes)))
+          print('NGINX_ONLY_INTENDED_INSERT='+str(len(changes)==2 and all(x.startswith('+ ') for x in changes) and marker in changes[0] and 'chatgpt' in changes[1]))
+          print('NGINX_LIVE_MATCH_AFTER='+str(live==after))
+          print('NGINX_LIVE_MATCH_BEFORE='+str(live==before))
+          def policy(drop):
+              path=re.search(r'MNEBYDNS_BY_ROUTE_POLICY_FILE=([^\s]+)',drop).group(1)
+              raw=pathlib.Path(path).read_bytes()
+              expected=re.search(r'MNEBYDNS_BY_ROUTE_POLICY_SHA256=([a-f0-9]+)',drop).group(1)
+              if hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('digest')
+              return set(json.loads(raw))
+          old=policy((p/'drop.before').read_text())
+          new=policy((p/'drop.after').read_text())
+          current=pathlib.Path('/etc/systemd/system/mnebydns-by-dot.service.d/70-shared-de-policy.conf').read_text()
+          print('POLICY_ADDED_COUNT='+str(len(new-old)))
+          print('POLICY_REMOVED_COUNT='+str(len(old-new)))
+          print('POLICY_ONLY_SITES='+str(new-old=={'chatgpt.site','*.chatgpt.site'} and not old-new))
+          print('POLICY_LIVE_MATCH_AFTER='+str(current==(p/'drop.after').read_text()))
+          print('POLICY_LIVE_MATCH_BEFORE='+str(current==(p/'drop.before').read_text()))
+          for name in ('nginx.service','mnebydns-by-dot.service','mnebydns-de89-public-quic-20261115.service'):
+              result=subprocess.run(['systemctl','show',name,'-p','ActiveState','-p','ExecMainStartTimestamp','-p','ReloadResult'],capture_output=True,text=True,timeout=4)
+              print('SERVICE_STATE',name,result.stdout.replace('\n',' '))
+          j=subprocess.run(['journalctl','-u','nginx.service','--since','2026-12-08 12:00:00 UTC','-n','500','--no-pager','-o','cat'],capture_output=True,text=True,timeout=5)
+          for word in ('reload','failed','emerg','alert','error','warn'):
+              print('NGINX_EVENT_COUNT',word,len(re.findall(word,j.stdout,re.I)))
+          print('BY_COLLATERAL_AUDIT_COMPLETE=true')
+          PY
