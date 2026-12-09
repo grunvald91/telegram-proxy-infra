@@ -10,18 +10,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - name: Install isolated browser test dependency
         run: |
           python3 -m venv "$RUNNER_TEMP/by-browser"
           "$RUNNER_TEMP/by-browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
-      - name: Compare ordinary playback and media transport
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+      - name: Compare direct DE egress and DE Smart DNS playback
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         shell: bash
         run: |
           set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          work="$(mktemp -d)"
+          cleanup() {
+            if [[ -S "$work/control" ]]; then ssh -F /dev/null -S "$work/control" -O exit root@89.125.90.101 >/dev/null 2>&1 || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          sshpass -e ssh -F /dev/null -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR \
+            -M -S "$work/control" -fN -D 127.0.0.1:18089 root@89.125.90.101
+          unset SSHPASS
           "$RUNNER_TEMP/by-browser/bin/python" -u - <<'PY'
           from collections import Counter
           from time import monotonic
-          from urllib.parse import urlsplit
+          from urllib.parse import parse_qs, urlsplit
           import json, shutil
           from playwright.sync_api import sync_playwright
 
@@ -40,11 +57,12 @@ jobs:
                       frames:video.getVideoPlaybackQuality()?.totalVideoFrames || 0};
           }"""
 
-          def compare(playwright, mode, args):
+          def compare(playwright, mode, args, proxy=None):
               counts = Counter()
               result = {'playback':False, 'media':{}, 'max_seconds':0.0, 'decoded_frames':0}
               browser = playwright.chromium.launch(executable_path=shutil.which('google-chrome'),
-                                                  args=['--autoplay-policy=no-user-gesture-required', *args])
+                                                  args=['--autoplay-policy=no-user-gesture-required', *args],
+                                                  proxy=proxy)
               try:
                   context = browser.new_context(locale='en-US')
                   page = context.new_page()
@@ -53,12 +71,17 @@ jobs:
 
                   def observe(event):
                       resp = event['response']
-                      domain = urlsplit(resp['url']).hostname or ''
+                      url = urlsplit(resp['url'])
+                      domain = url.hostname or ''
                       if domain.endswith('.googlevideo.com'):
                           proto = resp.get('protocol', '')
                           wanted = ('h3', 'h2', 'http/1.1')
                           route = 'edge' if resp.get('remoteIPAddress')==EDGE else 'other'
-                          counts[(route, proto if proto in wanted else 'other', int(resp['status']))] += 1
+                          is_media = url.path.endswith('/videoplayback')
+                          signed_ip = parse_qs(url.query).get('ip') if is_media else None
+                          ip_scope = 'de' if signed_ip==[EDGE] else 'different' if signed_ip else 'none'
+                          counts[(route, proto if proto in wanted else 'other', int(resp['status']),
+                                  'video' if is_media else 'aux', ip_scope)] += 1
 
                   wire.on('Network.responseReceived', observe)
                   try:
@@ -68,7 +91,7 @@ jobs:
                           consent.first.click(timeout=5_000)
                       start=monotonic()
                       first=None
-                      while monotonic()-start<35:
+                      while monotonic()-start<27:
                           try:
                               state=page.evaluate(FIND_VIDEO)
                           except Exception:
@@ -86,8 +109,14 @@ jobs:
                           page.wait_for_timeout(1_000)
                   except Exception as error:
                       result['probe_error']=type(error).__name__
+                  try:
+                      visible=page.locator('body').inner_text(timeout=2_000).lower()
+                      result['bot_gate']='confirm you' in visible and 'not a bot' in visible
+                      result['unavailable']='video unavailable' in visible
+                  except Exception:
+                      pass
                   # Emit only classification, decoded counts, and HTTP statuses.
-                  result['media']={route+'_'+protocol+'_'+str(status):n for (route,protocol,status),n in sorted(counts.items())}
+                  result['media']={'_'.join((route,protocol,str(status),kind,ip_scope)):n for (route,protocol,status,kind,ip_scope),n in sorted(counts.items())}
               finally:
                   browser.close()
               print(mode+' '+json.dumps(result,sort_keys=True),flush=True)
@@ -95,7 +124,8 @@ jobs:
           if not shutil.which('google-chrome'):
               raise SystemExit('CHROME_UNAVAILABLE_ON_RUNNER')
           with sync_playwright() as playwright:
-              compare(playwright,'DIRECT_TCP',['--disable-quic'])
+              compare(playwright,'DE_EGRESS_TCP',['--disable-quic'],
+                      proxy={'server':'socks5://127.0.0.1:18089'})
               compare(playwright,'DE_ROUTE_TCP',[ROUTE,'--disable-quic'])
               compare(playwright,'DE_ROUTE_DEFAULT',[ROUTE])
           PY
