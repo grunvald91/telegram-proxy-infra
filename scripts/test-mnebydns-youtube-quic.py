@@ -5,6 +5,7 @@ import importlib.util
 import pathlib
 import struct
 import sys
+from unittest.mock import patch
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -100,11 +101,69 @@ def run():
     assert router.counters['emsgsize']==1
     import asyncio
     asyncio.run(test_local_response_path())
+    asyncio.run(test_public_udp_port_reuse())
     print('youtube_quic_local_two_hop_UDP_roundtrip=PASS')
     print('youtube_quic_fragmented_initial_v1_v2_'+str(len(targets))+'_domains=PASS')
     print('youtube_quic_synthetic_v1_v2_'+str(len(targets))+'_domains=PASS')
     print('youtube_quic_unapproved_hosts_rejected=PASS')
     print('youtube_quic_no_user_payloads_or_pcap_in_repo=true')
+
+
+async def test_public_udp_port_reuse():
+    """The next allowed connection must not inherit the previous CDN route."""
+    import asyncio
+
+    class OldTransport:
+        def __init__(self):
+            self.closed = False
+            self.sent = []
+
+        def sendto(self, packet):
+            self.sent.append(packet)
+
+        def close(self):
+            self.closed = True
+
+    router = mod.YoutubeRouter('de-public', '', '127.0.0.1')
+    source = ('127.0.0.1', 40000)
+    old = OldTransport()
+    flow = mod.Flow(transport=old)
+    flow.client_initial_id = b'previous'
+    router.flows[source] = flow
+    previous_backend = mod.ConnectedDatagram(router, source)
+    starts = []
+
+    async def record_route(address, name, candidate):
+        starts.append((address, name, candidate))
+
+    router.establish = record_route
+    first, rest, old_packet = (b'1' * 1200, b'2' * 1200, b'3' * 1200)
+    ids = {first: b'next', rest: b'next', old_packet: None}
+    fragments = {first: [(0, b'header')], rest: [(6, b'remainder')]}
+
+    with (patch.object(mod, 'initial_client_id', side_effect=ids.get, create=True),
+          patch.object(mod, 'initial_crypto_fragments', side_effect=fragments.get),
+          patch.object(mod, 'contiguous_hello', side_effect=[(b'', False), (b'hello', True)]),
+          patch.object(mod, 'tls_hello_sni', return_value='rr1.googlevideo.com')):
+        router.datagram_received(first, source)
+        assert router.flows[source] is flow and not old.closed
+        assert old.sent == [], 'new Initial was sent to the previous CDN connection'
+        router.datagram_received(old_packet, source)
+        assert old.sent == [old_packet]
+        router.datagram_received(rest, source)
+        await asyncio.sleep(0)
+
+    current = router.flows[source]
+    assert current is not flow and old.closed
+    assert starts == [(source, 'rr1.googlevideo.com', current)]
+    assert current.pending == [first, rest]
+    previous_backend.error_received(OSError('previous peer stopped'))
+    assert router.flows[source] is current
+    with (patch.object(mod, 'initial_client_id', return_value=b'previous'),
+          patch.object(mod, 'initial_crypto_fragments') as parse):
+        router.datagram_received(old_packet, source)
+        parse.assert_not_called()
+    assert router.flows[source] is current
 
 
 async def test_local_response_path():

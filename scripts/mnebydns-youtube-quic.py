@@ -107,6 +107,24 @@ def tls_hello_sni(hello: bytes) -> Optional[str]:
     return None
 
 
+def initial_client_id(packet: bytes) -> bytes | None:
+    """Return the visible client connection ID of a QUIC v1/v2 Initial."""
+    if not 1200 <= len(packet) <= MAX_DATAGRAM:
+        return None
+    version = packet[1:5]
+    if not ((packet[0] & 0xf0 == 0xc0 and version == b"\x00\x00\x00\x01") or
+            (packet[0] & 0xf0 == 0xd0 and version == b"\x6b\x33\x43\xcf")):
+        return None
+    destination_size = packet[5]
+    if not 1 <= destination_size <= 20:
+        return None
+    source_size_at = 6 + destination_size
+    source_size = packet[source_size_at]
+    if not 1 <= source_size <= 20:
+        return None
+    return packet[source_size_at + 1:source_size_at + 1 + source_size]
+
+
 def initial_crypto_fragments(packet: bytes) -> Optional[list[tuple[int, bytes]]]:
     """Extract authenticated QUIC Initial CRYPTO frame offsets and bytes.
 
@@ -227,6 +245,7 @@ class PendingInitial:
     pieces: dict[int, bytes] = field(default_factory=dict)
     packets: list[bytes] = field(default_factory=list)
     created: float = field(default_factory=time.monotonic)
+    client_initial_id: bytes | None = None
 
 
 @dataclass
@@ -234,16 +253,19 @@ class Flow:
     transport: asyncio.DatagramTransport | None = None
     pending: list[bytes] = field(default_factory=list)
     last: float = field(default_factory=time.monotonic)
+    client_initial_id: bytes | None = None
+    previous_initial_ids: tuple[bytes, ...] = ()
 
 
 class ConnectedDatagram(asyncio.DatagramProtocol):
-    def __init__(self, router: "YoutubeRouter", client: tuple[str, int]):
+    def __init__(self, router: "YoutubeRouter", client: tuple[str, int], flow: Flow | None = None):
         self.router = router
         self.client = client
+        self.flow = flow if flow is not None else router.flows.get(client)
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]):
         flow = self.router.flows.get(self.client)
-        if flow:
+        if flow is not None and flow is self.flow:
             flow.last = time.monotonic()
             self.router.counters['upstream_rx'] += 1
             self.router.transport.sendto(data, self.client)
@@ -255,7 +277,8 @@ class ConnectedDatagram(asyncio.DatagramProtocol):
         self.router.counters['socket_error'] += 1
         if isinstance(exc, OSError) and exc.errno == errno.EMSGSIZE:
             self.router.counters['emsgsize'] += 1
-        self.router.discard(self.client)
+        if self.router.flows.get(self.client) is self.flow:
+            self.router.discard(self.client)
 
 
 class YoutubeRouter(asyncio.DatagramProtocol):
@@ -296,7 +319,13 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             self.counters['peer_drop'] += 1
             return
         flow = self.flows.get(source)
-        if flow:
+        client_id = initial_client_id(packet) if self.role == 'de-public' else None
+        replacing = (flow is not None and flow.client_initial_id is not None and
+                     client_id is not None and client_id != flow.client_initial_id)
+        if replacing and client_id in flow.previous_initial_ids:
+            # A retransmission for a retired connection must not take over again.
+            return
+        if flow and not replacing:
             flow.last = time.monotonic()
             if flow.transport:
                 flow.transport.sendto(packet)
@@ -306,7 +335,7 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             else:
                 self.counters['overflow'] += 1
             return
-        if len(self.flows) >= MAX_FLOWS:
+        if flow is None and len(self.flows) >= MAX_FLOWS:
             self.counters['overflow'] += 1
             return
         fragments=initial_crypto_fragments(packet)
@@ -316,11 +345,11 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             self.assembling.pop(source,None)
             return
         waiting=self.assembling.get(source)
-        if waiting is None:
-            if len(self.assembling)>=MAX_FLOWS:
+        if waiting is None or waiting.client_initial_id != client_id:
+            if waiting is None and len(self.assembling)>=MAX_FLOWS:
                 self.counters['overflow']+=1
                 return
-            waiting=PendingInitial()
+            waiting=PendingInitial(client_initial_id=client_id)
             self.assembling[source]=waiting
         if len(waiting.packets)>=8 or sum(len(p) for p in waiting.packets)+len(packet)>MAX_PENDING_BYTES:
             self.assembling.pop(source,None)
@@ -346,7 +375,15 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             return
         if len(waiting.packets)>1:
             self.counters['fragmented_admitted']+=1
-        flow=Flow(pending=waiting.packets); self.flows[source]=flow
+        # A new Initial may arrive when a client reuses its UDP port. Keep the
+        # old flow until the new ClientHello has passed the host check.
+        previous_ids = ()
+        if replacing:
+            previous_ids = (*flow.previous_initial_ids, flow.client_initial_id)[-8:]
+            self.discard(source)
+        flow = Flow(pending=waiting.packets, client_initial_id=client_id,
+                    previous_initial_ids=previous_ids)
+        self.flows[source] = flow
         asyncio.create_task(self.establish(source,name,flow))
 
     async def destination_for(self, name: str) -> tuple[str, int]:
@@ -360,7 +397,7 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             host,port = await self.destination_for(name)
             loop=asyncio.get_running_loop()
             transport,_=await loop.create_datagram_endpoint(
-                lambda:ConnectedDatagram(self,source),
+                lambda:ConnectedDatagram(self,source,flow),
                 local_addr=('0.0.0.0',0),remote_addr=(host,port))
             if self.flows.get(source) is not flow:
                 transport.close();return
@@ -372,7 +409,8 @@ class YoutubeRouter(asyncio.DatagramProtocol):
             self.counters['admitted']+=1
         except Exception:
             self.counters['resolve_error']+=1
-            self.discard(source)
+            if self.flows.get(source) is flow:
+                self.discard(source)
 
     async def housekeeping(self):
         while True:
