@@ -14,8 +14,8 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@v4
         with:
-          ref: 11e013b90fcf4b0189957d5ec04f1d25ffd2957e
-          fetch-depth: 2
+          ref: d0e658df0fcc05b7924884ca54cefb81872d6385
+          fetch-depth: 3
           path: candidate
           persist-credentials: false
       - name: Test the running relay source and the patched copy in a root-only temporary directory
@@ -25,15 +25,15 @@ jobs:
         run: |
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
-          test "$(git -C candidate rev-parse HEAD)" = 11e013b90fcf4b0189957d5ec04f1d25ffd2957e
-          test "$(git -C candidate rev-parse HEAD^)" = 05b95e40bbbde272361cd5e5928556aff0419d9c
+          test "$(git -C candidate rev-parse HEAD)" = d0e658df0fcc05b7924884ca54cefb81872d6385
+          test "$(git -C candidate rev-parse HEAD^^)" = 05b95e40bbbde272361cd5e5928556aff0419d9c
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           umask 077
           mkdir -p "$work/scripts"
           cp candidate/scripts/test-mnebydns-youtube-quic.py "$work/scripts/"
-          git -C candidate diff HEAD^ HEAD -- scripts/mnebydns-youtube-quic.py >"$work/relay.patch"
+          git -C candidate diff HEAD^^ HEAD -- scripts/mnebydns-youtube-quic.py >"$work/relay.patch"
           cat >"$work/verify.py" <<'PY'
           import ast, asyncio, hashlib, importlib.util, os, re, subprocess, sys
           from pathlib import Path
@@ -56,12 +56,15 @@ jobs:
           assert live.is_file() and not live.is_symlink() and live.stat().st_uid==0
           raw=live.read_bytes()
           assert len(raw)<1_000_000
+          assert hashlib.sha256(raw).hexdigest()=='dd78155789ddcceb440131e6b3371df68216c29b952be3704032e66e607c1447'
           target=root/'scripts/mnebydns-youtube-quic.py'
           target.write_bytes(raw)
           print('DE_LIVE_RELAY_SOURCE_SHA256='+hashlib.sha256(raw).hexdigest(),flush=True)
           spec=importlib.util.spec_from_file_location('regression',root/'scripts/test-mnebydns-youtube-quic.py')
           test=importlib.util.module_from_spec(spec)
           spec.loader.exec_module(test)
+          asyncio.run(test.test_local_response_path())
+          print('ORIGINAL_LIVE_COPY_QUIC_COMPATIBILITY=PASS',flush=True)
           try:
               asyncio.run(test.test_public_udp_port_reuse())
           except AssertionError as error:
