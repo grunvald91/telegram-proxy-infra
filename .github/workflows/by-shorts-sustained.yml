@@ -1,4 +1,4 @@
-name: Identify the live DE89 transport path selected for Smart DNS and VPN
+name: Verify the actual DE89 YouTube media egress
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Check media routing and the VPN-only HTTPS redirect
+      - name: Follow three controlled TCP connections and verify the live QUIC proxy source
         shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
@@ -24,138 +24,73 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
             root@89.125.90.101 'timeout 30 python3 -u -B -' <<'PY'
-          import ipaddress,json,os,pwd,re,shlex,socket,ssl,subprocess
+          import hashlib, ipaddress, json, os, re, socket, ssl, subprocess
+          from pathlib import Path
           EDGE='89.125.90.101'
           RU='188.120.254.223'
           SAMPLES={'web':'www.youtube.com','player':'youtubei.googleapis.com',
                    'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
-          uid=pwd.getpwnam('mnebyvpn-xray').pw_uid
+          CTX=ssl.create_default_context()
 
-          def out(*command):
-              return subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                    text=True,check=True,timeout=8).stdout
+          def output(*args):
+              return subprocess.run(args,capture_output=True,text=True,timeout=8,check=True).stdout
 
-          def location(value):
-              host=value.split(':',1)[0].strip('[]')
-              if host==EDGE: return 'DE89_public'
-              if host==RU: return 'RU188_public'
-              if host.startswith('127.') or host=='localhost': return 'DE89_loopback'
-              if host.startswith('10.66.77.'): return 'WireGuard_peer'
-              if host.startswith('$'): return 'nginx_variable'
-              if host=='': return 'unknown'
-              try:
-                  return 'other_public' if ipaddress.ip_address(host).is_global else 'other_local'
-              except ValueError:
-                  return 'named_upstream'
+          def nginx_connections():
+              out=set()
+              for row in output('ss','-Htnp','state','established').splitlines():
+                  fields=row.split()
+                  if 'nginx' in row and len(fields)>=5:
+                      out.add((fields[2],fields[3]))
+              return out
 
-          def value(words,name,default=''):
-              return words[words.index(name)+1] if name in words else default
+          def endpoint(text):
+              host,port=text.rsplit(':',1)
+              return ipaddress.ip_address(host.strip('[]').split('%',1)[0]),int(port)
 
-          def redirects():
-              items=[]
-              for line in out('iptables-save','-c','-t','nat').splitlines():
-                  if '-A OUTPUT ' not in line or '--uid-owner ' not in line:
-                      continue
-                  words=shlex.split(line)
-                  if value(words,'--uid-owner') not in (str(uid),'mnebyvpn-xray'):
-                      continue
-                  if value(words,'--dport')!='443' or value(words,'-j')!='REDIRECT':
-                      continue
-                  target=value(words,'--to-ports')
-                  if not target.isdigit():
-                      continue
-                  packet=re.match(r'^\[(\d+):\d+\]',line)
-                  src=value(words,'-d')
-                  destination='any' if not src or src=='0.0.0.0/0' else location(src.split('/',1)[0])
-                  items.append({'packets':int(packet[1]) if packet else None,
-                                'target_port':int(target),'only_destination':destination})
-              return items
+          for role,host in SAMPLES.items():
+              expected={ipaddress.ip_address(item[4][0])
+                        for item in socket.getaddrinfo(host,443,0,socket.SOCK_STREAM)}
+              before=nginx_connections()
+              with socket.create_connection((EDGE,443),timeout=5) as conn:
+                  with CTX.wrap_socket(conn,server_hostname=host) as stream:
+                      own_port=stream.getsockname()[1]
+                      latest=nginx_connections()-before
+                      local_peer=False
+                      observed=[]
+                      for our,their in latest:
+                          try:
+                              address,port=endpoint(their)
+                              local,local_port=endpoint(our)
+                          except ValueError:
+                              continue
+                          if port==15449 and address.is_loopback:
+                              local_peer=True
+                          if port!=443 or local_port in (443,15449,own_port):
+                              continue
+                          if address==ipaddress.ip_address(RU):
+                              route='RU188'
+                          elif address in expected:
+                              route='resolved_google_origin'
+                          elif address.is_global:
+                              route='other_public_endpoint'
+                          else:
+                              route='other_private_endpoint'
+                          observed.append({'route':route,'source_is_DE89':str(local)==EDGE})
+                      print('TCP_EGRESS',role,json.dumps({'tls':stream.version(),'local_google_proxy':local_peer,
+                            'new_nginx_outbounds':observed},sort_keys=True),flush=True)
 
-          def nginx_maps(text):
-              rows=[]
-              mapping=None
-              for line in text.splitlines():
-                  line=line.strip()
-                  found=re.match(r'map\s+\$ssl_preread_server_name\s+(\$\w+)\s*\{',line)
-                  if found:
-                      mapping={'variable':found[1],'entries':{}}
-                      rows.append(mapping)
-                      continue
-                  if not mapping: continue
-                  if line=='}':
-                      mapping=None
-                      continue
-                  if not line.endswith(';') or line.startswith('#'):
-                      continue
-                  parts=shlex.split(line[:-1])
-                  if len(parts)==2:
-                      mapping['entries'][parts[0]]=parts[1]
-              return rows
-
-          def map_target(mapping,host):
-              entries=mapping['entries']
-              if host in entries: return entries[host]
-              for rule,target in entries.items():
-                  if rule.startswith('.') and (host==rule[1:] or host.endswith(rule)):
-                      return target
-                  if rule.startswith('*.') and host.endswith(rule[1:]):
-                      return target
-                  if rule.startswith('~'):
-                      try:
-                          if re.search(rule[2:] if rule.startswith('~*') else rule[1:],host,
-                                       re.I if rule.startswith('~*') else 0):
-                              return target
-                      except re.error:
-                          continue
-              return entries.get('default','')
-
-          original=redirects()
-          print('VPN_HTTPS_REDIRECT',json.dumps(original,sort_keys=True),flush=True)
-          nginx=out('nginx','-T')
-          for item in nginx_maps(nginx):
-              names={key:map_target(item,host) for key,host in SAMPLES.items()}
-              if not any(names.values()): continue
-              resolved={key:{'location':location(route),
-                             'port':int(route.rsplit(':',1)[-1]) if route.rsplit(':',1)[-1].isdigit() else None}
-                        for key,route in names.items()}
-              print('PUBLIC_NGINX_SNI_MAP',json.dumps(resolved,sort_keys=True),flush=True)
-          sockets=out('ss','-Hlnpt')
-          for port in sorted({443,15449,*[i['target_port'] for i in original]}):
-              listeners=[line for line in sockets.splitlines()
-                         if len(line.split())>=5 and line.split()[3].endswith(':'+str(port))]
-              names=sorted({n for line in listeners for n in re.findall(r'\("([A-Za-z0-9._-]{1,40})"',line)})
-              print('DE_LISTENER',port,json.dumps(names),flush=True)
-          for unit,size in [('mnebydns-de89-public-quic-20261115.service','udp'),
-                            ('mnebydns-googlepilot.service','tcp')]:
-              execs=out('systemctl','show','-p','ExecStart','--value',unit)
-              print('LOCAL_SERVICE_PATH',size,json.dumps({
-                  'de_public_role':bool(re.search(r'--role(?:=|\s+)de-public\b',execs)),
-                  'references_ru188':RU in execs,'references_wg':'10.66.77.' in execs}),flush=True)
-          env=out('systemctl','show','-p','Environment','--value','mnebydns-by-dot.service')
-          origin=next((x.split('=',1)[1] for x in shlex.split(env) if x.startswith('MNEBYDNS_BY_ORIGIN_DOT_IPV4=')),'')
-          print('BY_ORDINARY_DNS_UPSTREAM',location(origin),flush=True)
-
-          def run_probe(address,host):
-              try:
-                  with socket.create_connection((address,443),timeout=4) as raw:
-                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as stream:
-                          return stream.version()
-              except Exception as error:
-                  return type(error).__name__
-
-          for destination in ('edge','origin'):
-              child=os.fork()
-              if child==0:
-                  try:
-                      identity=pwd.getpwuid(uid)
-                      os.initgroups(identity.pw_name,identity.pw_gid)
-                      os.setgid(identity.pw_gid)
-                      os.setuid(uid)
-                      host=SAMPLES['cdn']
-                      print('VPN_CONTROL_TLS',destination,run_probe(EDGE if destination=='edge' else host,host),flush=True)
-                  finally:
-                      os._exit(0)
-              os.waitpid(child,0)
-              print('VPN_HTTPS_REDIRECT_AFTER_'+destination.upper(),
-                    json.dumps(redirects(),sort_keys=True),flush=True)
+          unit='mnebydns-de89-public-quic-20261115.service'
+          pid=output('systemctl','show','-p','MainPID','--value',unit).strip()
+          assert pid.isdecimal() and int(pid)>0
+          argv=Path('/proc/'+pid+'/cmdline').read_bytes().split(b'\0')
+          scripts=[Path(os.fsdecode(a)) for a in argv if a.endswith(b'/mnebydns-de89-public-quic-20261115.py')]
+          pinned_wrapper='aababd20e60e869480699615068cd58e39d92cd9edb0eae638b056bde63ad345'
+          pinned_parser='bde13ba42945a6489c7fdc235996ff9858961bde27e2881759dc24112122d46f'
+          relay=Path('/opt/mnebydns-youtube-quic-43612369808/relay.py')
+          print('QUIC_DE89_DIRECT_CODE',json.dumps({
+              'running_wrapper_matches_reviewed':len(scripts)==1 and
+                  hashlib.sha256(scripts[0].read_bytes()).hexdigest()==pinned_wrapper,
+              'relay_matches_reviewed':hashlib.sha256(relay.read_bytes()).hexdigest()==pinned_parser,
+              'public_udp_listener':any(EDGE+':443' in line and ('pid='+pid+',') in line
+                                        for line in output('ss','-Hlunp').splitlines())},sort_keys=True),flush=True)
           PY
