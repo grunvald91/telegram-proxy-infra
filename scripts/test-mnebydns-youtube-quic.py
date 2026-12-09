@@ -184,10 +184,17 @@ async def test_local_response_path():
     class Client(asyncio.DatagramProtocol):
         def __init__(self):
             self.data=None
+            self.replies=[]
             self.event=asyncio.Event()
         def datagram_received(self,data,addr):
             self.data=data
+            self.replies.append(data)
             self.event.set()
+
+        async def receive(self, count):
+            while len(self.replies) < count:
+                self.event.clear()
+                await self.event.wait()
 
     class IsolatedRouter(mod.YoutubeRouter):
         def __init__(self, role, destination):
@@ -241,8 +248,8 @@ async def test_local_response_path():
             assert not split_client.event.is_set()
             assert ru.counters['admitted']==version,ru.counters
             split_transport.sendto(followup,ru_transport.get_extra_info('sockname'))
-            await asyncio.wait_for(split_client.event.wait(),3.0)
-            assert split_client.data==mark+initial[:16]
+            await asyncio.wait_for(split_client.receive(2),3.0)
+            assert sorted(split_client.replies)==sorted((mark+initial[:16],mark+followup[:16]))
             assert ru.counters['fragmented_admitted']==version,ru.counters
             assert de.counters['fragmented_admitted']==version,de.counters
     finally:
