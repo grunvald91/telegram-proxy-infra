@@ -5,7 +5,7 @@ state=/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth
 phase=identity
 trap 'printf "FI_DNS_NODE_RESTORE_BLOCKED=%s\n" "$phase" >&2' ERR
 test "$(id -u)" = 0
-ip -o -4 address show | grep -q '217\.11\.167\.91/'
+ip -o -4 address show | grep '217\.11\.167\.91/' >/dev/null
 phase=committed_country_runtime
 for pair in 'country-dataplane.enable fi-dns-country-v2' 'customer-dataplane.enable fi-dns-customer-v1' 'public-dot.enable fi-public-dot-v1'; do
   read -r name content <<< "$pair"

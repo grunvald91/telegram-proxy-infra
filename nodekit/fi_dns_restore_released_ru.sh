@@ -7,7 +7,7 @@ expected_files=(mnebyvpn-fi-dns-meter.service mnebyvpn-fi-dns-publisher.service 
 phase=identity
 trap 'printf "FI_DNS_RU_RESTORE_BLOCKED=%s\n" "$phase" >&2' ERR
 test "$(id -u)" = 0
-ip -o -4 address show | grep -q '188\.120\.254\.223/'
+ip -o -4 address show | grep '188\.120\.254\.223/' >/dev/null
 phase=existing_approval
 test -f "$marker" && test ! -L "$marker"
 test "$(stat -c '%u:%a:%h' "$marker")" = 0:600:1
