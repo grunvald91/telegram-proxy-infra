@@ -34,11 +34,12 @@ jobs:
           gh api repos/grunvald91/telegram-proxy-infra/actions/runs/48335491325 \
             --jq '[.head_sha,.head_branch,.conclusion]|join(" ")' \
             | grep -Fx '40b9266197f59ffe6b04a67e92ba79fad20aa324 feat/by-customer-dns-20261209 failure' >/dev/null
-          gh api repos/grunvald91/telegram-proxy-infra/actions/jobs/148415272665/logs > "$RUNNER_TEMP/by-live-proof.log"
+          gh api --allow-escape-sequences repos/grunvald91/telegram-proxy-infra/actions/jobs/148415272665/logs > "$RUNNER_TEMP/by-live-proof.log"
           grep -E 'Z BY_DNS_EXTERNAL=DE_AND_FI_PAID;YOUTUBE_COUNTRY_ADDRESSES=PASS;ONE_QUOTA=2/2[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" >/dev/null
           grep -E 'Z BY_DNS_EXTERNAL=DE_AND_FI_REVOCATION_PASS[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" >/dev/null
           grep -E 'Z BY_DNS_(FI|DE)=ALIAS_DISABLED[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" | awk 'END {exit NR!=2}'
           rm -f -- "$RUNNER_TEMP/by-live-proof.log"
+          echo "BY_DNS_RELEASE_PROOF=VERIFIED"
           bash -n scripts/mnebyvpn-enable-belarus-dns-delivery.sh scripts/mnebyvpn-stage-install.sh \
             scripts/mnebyvpn-auto-web-promote.sh scripts/mnebyvpn-main-bot-promote.sh
       - name: Retire the expired fixture and restore the verified ingress configuration

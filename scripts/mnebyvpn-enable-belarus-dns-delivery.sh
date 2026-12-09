@@ -2,6 +2,8 @@
 # Called only after the external paid Germany/Finland canary and green main CI.
 set -Eeuo pipefail
 umask 077
+phase=controller_config
+trap 'printf "BY_DNS_DELIVERY_BLOCKED=%s\n" "$phase" >&2' ERR
 stage="$1"
 sha="$2"
 key=MNEBYDNS_BY_CUSTOMER_ISSUANCE_ENABLED
@@ -25,6 +27,7 @@ psql() {
   docker exec -i mnebyvpn-stage-postgres psql -XqAt -v ON_ERROR_STOP=1 \
     -U mnebyvpn_stage -d mnebyvpn_stage "$@"
 }
+phase=installed_meter_functions
 test "$(psql -c "SELECT (to_regprocedure('public.belarus_de_dns_meter(text,text,uuid)') IS NOT NULL AND \
  to_regprocedure('public.telegram_belarus_dns_paid(bigint)') IS NOT NULL AND \
  to_regprocedure('public.website_belarus_dns_paid(text,uuid)') IS NOT NULL)::text;")" = true
@@ -32,6 +35,7 @@ test "$(psql -c "SELECT (to_regprocedure('public.belarus_de_dns_meter(text,text,
 # shared-quota canary. Register the installed revision before ordinary staging.
 psql -c "INSERT INTO deployment_schema_migrations(file_name)
  VALUES('0160_belarus_de_dns_meter.sql') ON CONFLICT DO NOTHING;"
+phase=stage_image
 if ! docker image inspect "mnebyvpn-stage-web:$sha" >/dev/null 2>&1 ||
    test "$(cat "$root/staging/active_sha")" != "$sha"; then
   bash "$stage/mnebyvpn-stage-install.sh" "$stage/source.tar.gz" "$sha"
@@ -40,6 +44,7 @@ test "$(cat "$root/staging/active_sha")" = "$sha"
 grep -Fq "$key" "$root/releases/$sha/apps/web/src/server.ts"
 grep -Fq "$key" "$root/releases/$sha/apps/service/src/telegram-cabinet-server.ts"
 
+phase=promote_configuration
 cp -p "$web" "$stage/public.before"
 cp -p "$bot" "$stage/bot.before"
 changed_web=no
@@ -67,10 +72,13 @@ for channel in public bot; do
 done
 replace_file "$stage/public.after" "$web"
 replace_file "$stage/bot.after" "$bot"
+phase=website_canary
 changed_web=yes
 bash "$stage/mnebyvpn-auto-web-promote.sh" "$sha"
+phase=bot_canary
 changed_bot=yes
 bash "$stage/mnebyvpn-main-bot-promote.sh" "$sha"
+phase=verify_delivery
 for container in mnebyvpn-public-web mnebyvpn-bot-info; do
   test "$(docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$container")" = "true mnebyvpn-stage-web:$sha"
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" | grep -Fx "$key=yes" >/dev/null
