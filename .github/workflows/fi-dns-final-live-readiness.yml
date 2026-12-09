@@ -1,13 +1,13 @@
 name: Smart DNS live readiness and reviewed personal route refresh
 "on":
   pull_request:
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py", "nodekit/tests/test_google_personal_refresh.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/fleet_catalog_parity.py", "nodekit/tests/test_fleet_catalog_parity.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py", "nodekit/tests/test_google_personal_refresh.py"]
   push:
     branches: [main]
-    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py"]
+    paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/fleet_catalog_parity.py", "nodekit/tests/test_fleet_catalog_parity.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py"]
   workflow_dispatch:
   schedule:
-    - cron: "17 5 * * 2"
+    - cron: "17 5 * * *"
 permissions: {contents: read}
 concurrency:
   group: mnebyvpn-fleet-fi
@@ -39,6 +39,7 @@ jobs:
           python3 -B -m unittest discover -s nodekit/tests -p 'test_fi_dns_live_inventory.py' -v
           python3 -B -m unittest discover -s nodekit/tests -p 'test_google_flow_route_audit.py' -v
           python3 -B -m unittest discover -s nodekit/tests -p 'test_google_personal_refresh.py' -v
+          python3 -B -m unittest discover -s nodekit/tests -p 'test_fleet_catalog_parity.py' -v
   live-readiness:
     needs: offline
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -218,6 +219,7 @@ jobs:
           capture ru-personal ru_node "$personal"
           if [[ -n "$DE_PASSWORD" ]]; then
             capture de-core de_node 'test -f /opt/mnebydns-dot/Corefile && test "$(stat -c %s /opt/mnebydns-dot/Corefile)" -le 2000000 && cat /opt/mnebydns-dot/Corefile'
+            capture de-stable de_node 'set -eu; root=$(cat /opt/mnebydns-stable-checkpoints/current); (cd "$root" && sha256sum -c stable-manifest.sha256 >/dev/null); cmp -s "$root/dns.stable" /opt/mnebydns-dot/Corefile; cmp -s "$root/nginx.stable" /etc/nginx/nginx.conf; cmp -s "$root/proxy.stable" /etc/mnebydns-googlepilot/nginx.conf; sha256sum "$root/dns.stable" | cut -d " " -f 1'
             capture de-sni de_node 'nginx -T 2>/dev/null | head -c 2000001'
             capture de-personal de_node "$personal"
             if ! de_node 'python3 -' <<'DE_OWNER_PREFLIGHT' | tee -a "$GITHUB_STEP_SUMMARY"
@@ -267,6 +269,7 @@ jobs:
           capture fi-sni fi_node 'systemctl is-active --quiet mnebyvpn-fi-sni-routed-v3.service && head -c 500001 /run/credentials/mnebyvpn-fi-sni-routed-v3.service/nginx.conf'
           capture fi-origin fi_node 'systemctl is-active --quiet mnebyvpn-fi-dns-country.service && PYTHONPATH=/opt/mnebyvpn-fi-dns-country-v2 python3 -B - --fi-origin' < nodekit/google_flow_route_audit.py
           python3 -B nodekit/google_flow_route_audit.py "$audit" "$RUNNER_TEMP/google-flow-coverage.json" --live | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B nodekit/fleet_catalog_parity.py "$audit" "$RUNNER_TEMP/fleet-catalog-parity.json" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ -e "$audit/refresh-status" ]]; then
             test "$(cat "$audit/refresh-status")" = 0
           fi
@@ -276,5 +279,14 @@ jobs:
         with:
           name: google-flow-coverage
           path: ${{ runner.temp }}/google-flow-coverage.json
+          if-no-files-found: error
+          retention-days: 14
+  
+      - name: Publish redacted fleet catalog parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-catalog-parity
+          path: ${{ runner.temp }}/fleet-catalog-parity.json
           if-no-files-found: error
           retention-days: 14
