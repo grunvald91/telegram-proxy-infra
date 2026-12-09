@@ -79,7 +79,9 @@ jobs:
             matches "$unitfile" "$work/expected.service"
             systemctl is-active --quiet "$unit"
             systemctl is-enabled --quiet "$unit"
-            "$nftbin" list chain ip "$table" input | grep -Eq 'ip daddr 89\.125\.90\.101 udp dport (443|https) counter packets [0-9]+ bytes [0-9]+ reject( with icmp( type)? port-unreachable)?[[:space:]]*$'
+            local chain
+            chain="$("$nftbin" list chain ip "$table" input)"
+            grep -Eq 'ip daddr 89\.125\.90\.101 udp dport (443|https) counter packets [0-9]+ bytes [0-9]+ reject( with icmp( type)? port-unreachable)?[[:space:]]*$' <<<"$chain"
           }
           
           cleanup() {
