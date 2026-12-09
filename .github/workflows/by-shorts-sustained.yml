@@ -1,4 +1,4 @@
-name: Compare public YouTube playback on the German and Finnish ingress
+name: Correlate the owner playback test with recorded media transport counters
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -6,166 +6,73 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
+  correlate:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Install isolated browser test dependency
-        run: |
-          python3 -m venv "$RUNNER_TEMP/by-browser"
-          "$RUNNER_TEMP/by-browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
-          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
-      - name: Compare direct DE egress and DE Smart DNS playback
+      - name: Look up aggregate events for the actual test interval
+        shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
-        shell: bash
         run: |
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          de='89.125.90.101'
-          sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes \
-            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
-            -o ConnectTimeout=10 -o LogLevel=ERROR root@"$de" 'python3 -B -' >"$work/rules.json" <<'PYRULES'
-          import hashlib, json, os, re, shlex, stat, subprocess
-          from pathlib import Path
-          unit='mnebydns-by-dot.service'
-          root=Path('/var/lib/mnebydns/by-de89-owner-v1')
-          subprocess.run(['systemctl','is-active','--quiet',unit],check=True)
-          env=subprocess.check_output(['systemctl','show','-p','Environment','--value',unit],text=True)
-          values=dict(x.split('=',1) for x in shlex.split(env) if x.startswith('MNEBYDNS_BY_ROUTE_POLICY_'))
-          path=Path(values['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
-          expected=values['MNEBYDNS_BY_ROUTE_POLICY_SHA256']
-          if path.parent!=root or not re.fullmatch(r'policy-(?:shared|by-sites)-[0-9a-f]{64}[.]json',path.name) or root.is_symlink():
-              raise SystemExit('UNEXPECTED_BY_POLICY_PATH')
-          with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as source:
-              meta=os.fstat(source.fileno())
-              if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=0 or meta.st_mode&0o022:
-                  raise SystemExit('UNEXPECTED_BY_POLICY_MODE')
-              raw=source.read(700001)
-          if len(raw)>700000 or hashlib.sha256(raw).hexdigest()!=expected:
-              raise SystemExit('BY_POLICY_DIGEST_MISMATCH')
-          rules=json.loads(raw)
-          if not isinstance(rules,list) or not 1<=len(rules)<=30000 or any(
-              not isinstance(rule,str) or len(rule)>253 or not re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule)
-              for rule in rules):
-              raise SystemExit('BY_POLICY_INVALID_DOMAIN_RULES')
-          print(json.dumps(rules,separators=(',',':')))
-          PYRULES
-          export BY_TEST_ROUTE_FILE="$work/rules.json"
-          unset SSHPASS
-          "$RUNNER_TEMP/by-browser/bin/python" -u - <<'PY'
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 22 python3 -u -B -' <<'PY'
           from collections import Counter
-          from time import monotonic
-          from urllib.parse import parse_qs, urlsplit
-          import json, os, shutil
-          from pathlib import Path
-          from playwright.sync_api import sync_playwright
+          from datetime import datetime,timezone
+          import json,re,subprocess
+          SINCE='2026-12-09 08:52:45 UTC'
+          UNTIL='2026-12-09 08:55:40 UTC'
+          KEYS={'admitted','rx','to_upstream','upstream_rx','client_tx','expired','rejected',
+                'unreadable_initial','socket_error','resolve_error','overflow','undersize'}
 
-          DE = '89.125.90.101'
-          FI = '217.11.167.91'
-          WATCH = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ'
-          rules = set(json.loads(Path(os.environ['BY_TEST_ROUTE_FILE']).read_bytes()))
-          # The live BY resolver additionally maps the apex and all subdomains
-          # of Googlevideo before consulting the pinned policy.
-          rules.update(('googlevideo.com','*.googlevideo.com'))
-          def browser_route(edge):
-              return '--host-resolver-rules=' + ','.join('MAP '+domain+' '+edge for domain in sorted(rules))
-          PUBLIC_HOSTS = {'www.youtube.com','m.youtube.com','youtubei.googleapis.com',
-                          'youtube.googleapis.com','jnn-pa.googleapis.com',
-                          'youtubeembeddedplayer.googleapis.com','play.google.com',
-                          'accounts.google.com','googleads.g.doubleclick.net',
-                          'www.google.com','www.gstatic.com','i.ytimg.com'}
-          def mapped(host):
-              return host in rules or any('*.'+host.split('.',i)[-1] in rules for i in range(1,host.count('.')+1))
-          print('VERIFIED_ACTIVE_BY_RULES='+str(len(rules)),flush=True)
-          print('KNOWN_YOUTUBE_DNS_MATCH '+json.dumps({h:mapped(h) for h in sorted(PUBLIC_HOSTS)}),flush=True)
-          FIND_VIDEO = """() => {
-              const video = document.querySelector('video');
-              if (!video || video.closest('.ad-showing, .ad-interrupting')) return null;
-              video.muted = true;
-              if (video.paused && !video.ended) void video.play().catch(() => {});
-              return {time:video.currentTime, ready:video.readyState,
-                      error:video.error?.code || 0,
-                      frames:video.getVideoPlaybackQuality()?.totalVideoFrames || 0};
-          }"""
+          def journal(unit):
+              p=subprocess.run(['journalctl','--no-pager','-q','-u',unit,'--since',SINCE,'--until',UNTIL,
+                                '-n','1000','-o','json'],capture_output=True,text=True,timeout=4,check=True)
+              entries=[]
+              for line in p.stdout.splitlines():
+                  row=json.loads(line)
+                  if isinstance(row.get('MESSAGE'),str) and row.get('__REALTIME_TIMESTAMP','').isdigit():
+                      value=datetime.fromtimestamp(int(row['__REALTIME_TIMESTAMP'])/1e6,timezone.utc)
+                      entries.append((value,row['MESSAGE']))
+              return sorted(entries,key=lambda entry:entry[0])
 
-          def compare(playwright, mode, edge):
-              counts = Counter()
-              issuer = Counter()
-              result = {'playback':False, 'media':{}, 'max_seconds':0.0, 'decoded_frames':0}
-              browser = playwright.chromium.launch(executable_path=shutil.which('google-chrome'),
-                                                  args=['--autoplay-policy=no-user-gesture-required', browser_route(edge)])
-              try:
-                  context = browser.new_context(locale='en-US')
-                  page = context.new_page()
-                  wire = context.new_cdp_session(page)
-                  wire.send('Network.enable')
-
-                  def observe(event):
-                      resp = event['response']
-                      url = urlsplit(resp['url'])
-                      domain = url.hostname or ''
-                      if domain in PUBLIC_HOSTS:
-                          target='edge' if resp.get('remoteIPAddress')==edge else 'other'
-                          role='player' if url.path.startswith('/youtubei/v1/player') else 'aux'
-                          issuer[(domain,target,role,int(resp['status']))]+=1
-                      if domain.endswith('.googlevideo.com'):
-                          proto = resp.get('protocol', '')
-                          wanted = ('h3', 'h2', 'http/1.1')
-                          route = 'edge' if resp.get('remoteIPAddress')==edge else 'other'
-                          is_media = url.path.endswith('/videoplayback')
-                          signed_ip = parse_qs(url.query).get('ip') if is_media else None
-                          ip_scope = 'de' if signed_ip==[edge] else 'different' if signed_ip else 'none'
-                          counts[(route, proto if proto in wanted else 'other', int(resp['status']),
-                                  'video' if is_media else 'aux', ip_scope)] += 1
-
-                  wire.on('Network.responseReceived', observe)
-                  try:
-                      page.goto(WATCH,wait_until='domcontentloaded',timeout=15_000)
-                      consent=page.get_by_role('button',name='Reject all',exact=True)
-                      if consent.count() and consent.first.is_visible():
-                          consent.first.click(timeout=5_000)
-                      start=monotonic()
-                      first=None
-                      while monotonic()-start<27:
-                          try:
-                              state=page.evaluate(FIND_VIDEO)
-                          except Exception:
-                              state=None
-                          if state:
-                              result['max_seconds']=max(result['max_seconds'],round(state['time'],1))
-                              result['decoded_frames']=max(result['decoded_frames'], state['frames'])
-                              if state['error']:
-                                  result['media_error']=state['error']
-                              if state['time']>=0.2 and state['ready']>=2 and first is None:
-                                  first=state['time']
-                              if first is not None and state['time']-first>=8 and state['frames']>=30:
-                                  result['playback']=True
-                                  break
-                          page.wait_for_timeout(1_000)
-                  except Exception as error:
-                      result['probe_error']=type(error).__name__
-                  try:
-                      visible=page.locator('body').inner_text(timeout=2_000).lower()
-                      result['bot_gate']='confirm you' in visible and 'not a bot' in visible
-                      result['unavailable']='video unavailable' in visible
-                  except Exception:
-                      pass
-                  # Emit only classification, decoded counts, and HTTP statuses.
-                  result['observed_dependencies']={' '.join((host,target,role,str(status))):n
-                                                   for (host,target,role,status),n in sorted(issuer.items())}
-                  result['media']={'_'.join((route,protocol,str(status),kind,ip_scope)):n for (route,protocol,status,kind,ip_scope),n in sorted(counts.items())}
-              finally:
-                  browser.close()
-              print(mode+' '+json.dumps(result,sort_keys=True),flush=True)
-
-          if not shutil.which('google-chrome'):
-              raise SystemExit('CHROME_UNAVAILABLE_ON_RUNNER')
-          with sync_playwright() as playwright:
-              compare(playwright,'DE_INGRESS',DE)
-              compare(playwright,'FI_INGRESS',FI)
+          previous=None
+          for at,message in journal('mnebydns-de89-public-quic-20261115.service'):
+              if not message.startswith('youtube_quic_de-public_active='):
+                  continue
+              current={k:int(v) for k,v in re.findall(r'([\w-]+)=(\d+)',message) if k in KEYS}
+              if previous and current:
+                  last_at,last=previous
+                  diff={k:current[k]-last[k] for k in sorted(current.keys() & last.keys())
+                        if current[k]>last[k]}
+                  if diff:
+                      print('QUIC',last_at.strftime('%H:%M:%S'),at.strftime('%H:%M:%S'),
+                            json.dumps(diff,sort_keys=True),flush=True)
+              if current:
+                  previous=at,current
+          print('QUIC_COUNTERS_AVAILABLE='+str(previous is not None).lower(),flush=True)
+          video=re.compile(r'(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+[.])*googlevideo[.]com(?![A-Za-z0-9._-])',re.I)
+          player=re.compile(r'(?<![A-Za-z0-9._-])(?:(?:[A-Za-z0-9-]+[.])*youtube[.]com|youtubei[.]googleapis[.]com)(?![A-Za-z0-9._-])',re.I)
+          for service,unit in [('vpn','mnebyvpn-vpn-provisioner.service'),('xray','xray.service'),
+                               ('https_proxy','mnebydns-googlepilot.service'),('by_dns','mnebydns-by-dot.service')]:
+              rows=journal(unit)
+              bins={}
+              for at,message in rows:
+                  label=at.replace(second=at.second//10*10,microsecond=0).strftime('%H:%M:%S')
+                  row=bins.setdefault(label,Counter())
+                  if video.search(message):
+                      row['video_markers']+=1
+                  if player.search(message):
+                      row['player_markers']+=1
+                  if re.search(r'\b(?:timeout|timed out|unreachable|connection reset|failed)\b',message,re.I):
+                      row['transport_error_markers']+=1
+              print('JOURNAL_SOURCE',service,'rows',len(rows),
+                    'markers',json.dumps({k:dict(v) for k,v in bins.items() if v},sort_keys=True),flush=True)
           PY
