@@ -1,0 +1,117 @@
+name: DE89 90-second TCP control and automatic QUIC restore
+on:
+  push:
+    branches: [diag/by-youtube-browser-playback-20261209]
+    paths: [.github/workflows/by-tcp-90s-control.yml]
+permissions:
+  contents: read
+concurrency:
+  group: de89-public-quic-owner-canary
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Activate exact 90-second DE89 TCP window
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -m venv "$RUNNER_TEMP/de89-quic-check"
+          "$RUNNER_TEMP/de89-quic-check/bin/pip" -q --disable-pip-version-check install aioquic==1.2.0
+          cat >"$RUNNER_TEMP/de89-check-quic.py" <<'PY'
+          import asyncio, ssl
+          from aioquic.asyncio.client import connect
+          from aioquic.asyncio.protocol import QuicConnectionProtocol
+          from aioquic.h3.connection import H3_ALPN
+          from aioquic.quic.configuration import QuicConfiguration
+          class HandshakeOnly(QuicConnectionProtocol):
+              def quic_event_received(self, event):
+                  pass
+          async def probe():
+              cfg=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,server_name='www.youtube.com',
+                                    verify_mode=ssl.CERT_REQUIRED,idle_timeout=6)
+              async with asyncio.timeout(8):
+                  async with connect('89.125.90.101',443,configuration=cfg,create_protocol=HandshakeOnly):
+                      print('EXTERNAL_QUIC_HANDSHAKE=PASS',flush=True)
+          asyncio.run(probe())
+          PY
+          "$RUNNER_TEMP/de89-quic-check/bin/python" "$RUNNER_TEMP/de89-check-quic.py"
+          curl --noproxy '*' -Ss --resolve www.youtube.com:443:89.125.90.101 \
+            --max-time 10 -o /dev/null -w 'EXTERNAL_YOUTUBE_HTTPS=%{http_code}\n' https://www.youtube.com/generate_204
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 25 bash -se' <<'DE89'
+          set -Eeuo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          table=mneby_de89_tcp_probe
+          timer=mneby-de89-tcp-probe-cleanup
+          nftbin="$(command -v nft)"
+          [[ "$nftbin" == /usr/sbin/nft || "$nftbin" == /sbin/nft ]]
+          systemctl is-active --quiet mnebydns-de89-public-quic-20261115.service
+          if "$nftbin" list table ip "$table" >/dev/null 2>&1 ||
+             systemctl is-active --quiet "$timer.timer"; then
+            echo 'Existing diagnostic state; did not change it.' >&2
+            exit 1
+          fi
+          # Stage an inert rule. Only the single time-limited set member enables a reject.
+          rules='table ip mneby_de89_tcp_probe {
+              set edge {
+                  type ipv4_addr
+                  flags timeout
+              }
+              chain input_probe {
+                  type filter hook input priority -5; policy accept;
+                  ip daddr @edge udp dport 443 counter reject with icmp type port-unreachable
+              }
+          }'
+          printf '%s\n' "$rules" | "$nftbin" -c -f -
+          printf '%s\n' "$rules" | "$nftbin" -f -
+          trap '"$nftbin" delete table ip "$table" >/dev/null 2>&1 || true' ERR
+          systemd-run --quiet --unit="$timer" --on-active=110s --timer-property=AccuracySec=1s "$nftbin" delete table ip "$table"
+          systemctl is-active --quiet "$timer.timer"
+          "$nftbin" "add element ip $table edge { 89.125.90.101 timeout 90s }"
+          "$nftbin" get element ip "$table" edge '{ 89.125.90.101 }' >/dev/null
+          echo 'TCP_ONLY_WINDOW_STARTED'
+          date -u +TCP_ONLY_WINDOW_UTC=%FT%TZ
+          DE89
+      - name: Check TCP and verify automatic QUIC restoration
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          curl --noproxy '*' -Ss --resolve www.youtube.com:443:89.125.90.101 \
+            --max-time 10 -o /dev/null -w 'EXTERNAL_YOUTUBE_HTTPS=%{http_code}\n' https://www.youtube.com/generate_204
+          sleep 56
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'nft list chain ip mneby_de89_tcp_probe input_probe 2>/dev/null | sed -nE "s/.*counter packets ([0-9]+) bytes ([0-9]+).*/UDP443_TEMP_REJECT_PACKETS=\1/p"'
+          sleep 54
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 10 bash -se' <<'DE89'
+          set -eu
+          if nft list table ip mneby_de89_tcp_probe >/dev/null 2>&1; then
+              echo 'Temporary firewall table cleanup not confirmed.' >&2
+              exit 1
+          fi
+          systemctl is-active --quiet mnebydns-de89-public-quic-20261115.service
+          ss -H -4 -lun 'sport = :443' | grep -q '89.125.90.101:443'
+          echo 'UDP443_RESTORED=true'
+          DE89
+          curl --noproxy '*' -Ss --resolve www.youtube.com:443:89.125.90.101 \
+            --max-time 10 -o /dev/null -w 'EXTERNAL_YOUTUBE_HTTPS=%{http_code}\n' https://www.youtube.com/generate_204
+          "$RUNNER_TEMP/de89-quic-check/bin/python" "$RUNNER_TEMP/de89-check-quic.py"
