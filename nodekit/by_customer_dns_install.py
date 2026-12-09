@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Stage paid Belarus DoT aliases on the three existing release hosts."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CONTROLLER = '188.120.254.223'
+DE = '89.125.90.101'
+FI = '217.11.167.91'
+WG_DEVICE = 'tg-relay'
+WG_RU = '10.66.77.2'
+WG_DE = '10.66.77.1'
+METER_PORT = 18865
+DE_PORT = 18859
+DB_ROLE = 'mnebyvpn_by_de_dns_node'
+ROOT = Path('/etc/systemd/system')
+RU_STATE = Path('/root/mnebyvpn-controller/config')
+CRED = RU_STATE / 'by-de-dns-meter.dsn'
+PROXY = 'mnebyvpn-by-de-dns-meter'
+OWNER = Path('/var/lib/mnebydns/by-de89-owner-v1')
+DE_ROOT = Path('/var/lib/mnebydns/by-de89-customers-v1')
+DE_SERVICE = 'mnebydns-by-de-customer.service'
+FI_SERVICE = 'mnebyvpn-fi-dns-country.service'
+FI_OVERRIDE = ROOT / (FI_SERVICE + '.d') / '20-customer-runtime.conf'
+FI_ROOT = Path('/opt/mnebyvpn-fi-dns-customers-by-v1')
+FI_STATE = Path('/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth')
+FI_MARKER = FI_STATE / 'belarus-customer-dataplane.enable'
+NGINX = Path('/etc/mnebydns/personal-sni/nginx.conf')
+
+
+class Blocked(ValueError): pass
+
+
+def need(value, reason):
+    if not value:
+        raise Blocked(reason)
+
+
+def run(*argv, data=None, timeout=25):
+    return subprocess.run(argv, input=data, capture_output=True, check=True, timeout=timeout).stdout
+
+
+def active(unit):
+    return subprocess.run(['systemctl','is-active','--quiet',unit],
+                          capture_output=True,timeout=8).returncode == 0
+
+
+def prop(unit, key):
+    return run('systemctl','show','-p',key,'--value',unit).decode().strip()
+
+
+def trusted(path, max_size=1_000_000):
+    m = path.lstat()
+    need(stat.S_ISREG(m.st_mode) and m.st_uid == 0 and not m.st_mode&0o022
+         and m.st_nlink == 1 and 0 < m.st_size <= max_size,'untrusted_file')
+    return path.read_bytes()
+
+
+def write(path, data, mode=0o600):
+    need(not path.is_symlink(),'unexpected_symlink')
+    fd, name = tempfile.mkstemp(prefix='.mnebydns-by-',dir=path.parent)
+    try:
+        os.fchmod(fd,mode)
+        with os.fdopen(fd,'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name,path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def immutable(path, data, mode=0o600):
+    if not path.exists() and not path.is_symlink():
+        write(path,data,mode)
+    need(trusted(path)==data,'retained_file_drift')
+
+
+def on_host(address):
+    lines = run('ip','-o','-4','address','show').decode().splitlines()
+    need(os.geteuid()==0 and any(row.split()[3].partition('/')[0]==address for row in lines),
+         'wrong_host')
+
+
+def wg_address(address, fixed_device=None):
+    rows = run('ip','-o','-4','address','show').decode().splitlines()
+    devices = [line.split()[1] for line in rows if line.split()[3].partition('/')[0]==address]
+    active_wg = run('wg','show','interfaces').decode().split()
+    need(len(devices)==1 and devices[0] in active_wg
+         and (fixed_device is None or devices[0]==fixed_device),'private_wireguard_unavailable')
+
+
+def sql(query):
+    return run('docker','exec','-i','mnebyvpn-stage-postgres','psql','-XqAt',
+               '-v','ON_ERROR_STOP=1','-U','mnebyvpn_stage','-d','mnebyvpn_stage',
+               data=query.encode()).decode().strip()
+
+
+def install_controller(stage):
+    on_host(CONTROLLER)
+    wg_address(WG_RU,WG_DEVICE)
+    binding = json.loads(run('docker','inspect','--format','{{json .HostConfig.PortBindings}}',
+                             'mnebyvpn-stage-postgres'))
+    need(binding.get('5432/tcp') == [{'HostIp':'127.0.0.1','HostPort':'55433'}],
+         'canonical_database_not_private')
+    need(sql("SELECT enabled FROM public.fi_dns_meter_gate WHERE singleton;")=='t','finland_gate_closed')
+    if sql("SELECT to_regprocedure('public.belarus_de_dns_meter(text,text,uuid)') IS NULL;")=='t':
+        sql(trusted(stage/'0160_belarus_de_dns_meter.sql').decode())
+    existing = sql(f"SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='{DB_ROLE}');")=='t'
+    if not CRED.exists() and not CRED.is_symlink():
+        need(not existing,'scoped_database_identity_has_no_credential')
+        pwd=secrets.token_hex(32)
+        write(CRED,f'postgresql://{DB_ROLE}:{pwd}@{WG_RU}:{METER_PORT}/mnebyvpn_stage\n'.encode())
+    raw=trusted(CRED,256)
+    pattern=rf'postgresql://{DB_ROLE}:([a-f0-9]{{64}})@{re.escape(WG_RU)}:{METER_PORT}/mnebyvpn_stage\n'
+    match=re.fullmatch(pattern,raw.decode())
+    need(match and stat.S_IMODE(CRED.stat().st_mode)==0o600,'unexpected_scoped_database_credential')
+    if not existing:
+        sql(f"""BEGIN;
+          CREATE ROLE {DB_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+            CONNECTION LIMIT 12 PASSWORD '{match[1]}';
+          GRANT CONNECT ON DATABASE mnebyvpn_stage TO {DB_ROLE};
+          GRANT mnebyvpn_by_de_dns_meter TO {DB_ROLE};
+        COMMIT;""")
+    need(sql(f"""SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+      AND has_function_privilege('{DB_ROLE}','public.belarus_de_dns_meter(text,text,uuid)','EXECUTE')
+      AND NOT has_function_privilege('{DB_ROLE}','public.reserve_personal_dns_query(text,uuid)','EXECUTE')
+      AND NOT has_table_privilege('{DB_ROLE}','public.orders','SELECT')
+      AND NOT has_table_privilege('{DB_ROLE}','public.personal_dns_credentials','SELECT')
+      FROM pg_roles WHERE rolname='{DB_ROLE}';""")=='t','database_scope_unverified')
+
+    proxy = Path('/usr/lib/systemd/systemd-socket-proxyd')
+    need(proxy.is_file(),'systemd_proxy_missing')
+    immutable(ROOT/(PROXY+'.socket'),f"""[Unit]
+Description=Belarus DE DNS accounting over the private WireGuard link
+After=network-online.target
+Wants=network-online.target
+
+[Socket]
+ListenStream={WG_RU}:{METER_PORT}
+BindToDevice={WG_DEVICE}
+IPAddressDeny=any
+IPAddressAllow={WG_DE}/32
+
+[Install]
+WantedBy=sockets.target
+""".encode(),0o644)
+    immutable(ROOT/(PROXY+'.service'),f"""[Unit]
+Description=Forward the scoped Belarus DE meter to the loopback database
+
+[Service]
+ExecStart={proxy} --connections-max=12 127.0.0.1:55433
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow={WG_DE}/32
+IPAddressAllow=127.0.0.1/32
+""".encode(),0o644)
+    if Path('/usr/sbin/ufw').exists() and b'Status: active' in run('/usr/sbin/ufw','status'):
+        run('/usr/sbin/ufw','allow','in','on',WG_DEVICE,'from',WG_DE,'to',WG_RU,
+            'port',str(METER_PORT),'proto','tcp','comment','MNEBYDNS BY DE accounting')
+    run('systemctl','daemon-reload')
+    run('systemctl','enable','--now',PROXY+'.socket',timeout=40)
+    need(active(PROXY+'.socket'),'private_meter_socket_inactive')
+    print('BY_DNS_CONTROLLER=SCOPED_METER_READY',flush=True)
+
+
+def install_de(stage):
+    on_host(DE)
+    wg_address(WG_DE)
+    need(active('mnebydns-by-dot.service') and active('mnebydns-personal-sni-stream.service'),
+         'existing_german_dns_unavailable')
+    env = prop('mnebydns-by-dot.service','Environment')
+    match = re.search(r'(?:^| )MNEBYDNS_BY_ROUTE_POLICY_FILE=([^ ]+)',env)
+    digest = re.search(r'(?:^| )MNEBYDNS_BY_ROUTE_POLICY_SHA256=([a-f0-9]{64})(?: |$)',env)
+    need(match and digest,'existing_german_policy_missing')
+    policy = Path(match[1])
+    need(policy.parent==OWNER,'unexpected_german_policy_path')
+    rules = trusted(policy,65_536)
+    need(hashlib.sha256(rules).hexdigest()==digest[1],'unverified_german_policy')
+    key_path = '/var/lib/mnebydns/acme-by-owner-pilot-v1/install/privkey.pem'
+    credential = prop('mnebydns-by-dot.service','LoadCredential')
+    paths = re.findall(r'by-key:(/[^ ;}]+)',credential)
+    if paths:
+        key_path=paths[0]
+    else:
+        original_unit=trusted(ROOT/'mnebydns-by-dot.service',10000).decode()
+        found=re.search(r'^LoadCredential=by-key:(/[^ \n]+)$',original_unit,re.M)
+        need(found,'existing_german_tls_missing')
+        key_path=found[1]
+    need(Path(key_path).is_file() and not Path(key_path).is_symlink(),'existing_german_key_missing')
+    node = OWNER/'source/.by-node22'
+    need(run(str(node),'--version').strip()==b'v22.16.0','existing_node_changed')
+    DE_ROOT.mkdir(mode=0o755,exist_ok=True)
+    need(not DE_ROOT.is_symlink() and DE_ROOT.stat().st_uid==0,'untrusted_de_dir')
+    immutable(DE_ROOT/'meter.dsn',trusted(stage/'meter.dsn',256))
+    immutable(DE_ROOT/'policy.json',rules,0o644)
+    version = trusted(stage/'source.sha',100).decode().strip()
+    need(re.fullmatch(r'[a-f0-9]{40}',version),'unverified_source_revision')
+    source = DE_ROOT/version
+    if not source.exists():
+        target = Path(tempfile.mkdtemp(prefix='.source-',dir=DE_ROOT))
+        try:
+            run('tar','-xzf',str(stage/'source.tgz'),'-C',str(target),
+                '--no-same-owner','--no-same-permissions',timeout=55)
+            target.chmod(0o755)
+            need((target/'node_modules/pg/package.json').is_file(),'meter_dependency_missing')
+            os.rename(target,source)
+        finally:
+            if target.exists(): shutil.rmtree(target)
+    wrapper = DE_ROOT/'start'
+    immutable(wrapper,(f'#!/bin/sh\nset -eu\n'
+        'export MNEBYDNS_BY_TLS_KEY_FILE="$CREDENTIALS_DIRECTORY/tls-key"\n'
+        'export MNEBYDNS_BY_METER_DSN_FILE="$CREDENTIALS_DIRECTORY/meter-dsn"\n'
+        f'exec {node} --experimental-strip-types {source}/apps/service/src/belarus-personal-dot-customer.ts\n').encode(),0o755)
+    immutable(ROOT/DE_SERVICE,f"""[Unit]
+Description=Paid Belarus Smart DNS German DoT resolver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+ExecStart={wrapper}
+LoadCredential=tls-key:{key_path}
+LoadCredential=meter-dsn:{DE_ROOT}/meter.dsn
+Environment=MNEBYVPN_ENV=production
+Environment=MNEBYDNS_BY_DE_BACKEND_ENABLED=yes
+Environment=MNEBYDNS_BY_PRIVATE_PORT={DE_PORT}
+Environment=MNEBYDNS_BY_TLS_CERT_FILE={OWNER}/cert.pem
+Environment=MNEBYDNS_BY_VERIFIED_INGRESS_IPV4={DE}
+Environment=MNEBYDNS_BY_ORIGIN_DOT_IPV4=9.9.9.9
+Environment=MNEBYDNS_BY_ORIGIN_DOT_TLS_NAME=dns.quad9.net
+Environment=MNEBYDNS_BY_ROUTE_POLICY_FILE={DE_ROOT}/policy.json
+Environment=MNEBYDNS_BY_ROUTE_POLICY_SHA256={digest[1]}
+Restart=on-failure
+RestartSec=5s
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+""".encode(),0o644)
+    run('systemctl','daemon-reload')
+    run('systemctl','enable','--now',DE_SERVICE,timeout=35)
+    for _ in range(10):
+        if active(DE_SERVICE) and f'127.0.0.1:{DE_PORT}' in run('ss','-H','-ltn','sport = :'+str(DE_PORT)).decode():
+            break
+        time.sleep(1)
+    else:
+        raise Blocked('paid_german_listener_not_ready')
+
+    original = trusted(NGINX,100000)
+    text = original.decode()
+    alias = f'    "~^by-[a-z0-9]{{12}}[.]by[.]mnebyvpn[.]site$" 127.0.0.1:{DE_PORT};\n'
+    if alias not in text:
+        owner = list(re.finditer(r'^.*"~\^\[a-z0-9\]\{12\}\[\.\]by\[\.\]mnebyvpn\[\.\]site\$".*\n',text,re.M))
+        need(len(owner)==1 and 'map $ssl_preread_server_name $personal_dot_target' in text,
+             'existing_german_sni_mapping_changed')
+        result=(text[:owner[0].start()]+alias+text[owner[0].start():]).encode()
+        candidate=DE_ROOT/'candidate.nginx'
+        backup=DE_ROOT/'before.nginx'
+        immutable(backup,original)
+        write(candidate,result,0o644)
+        run('nginx','-t','-c',str(candidate))
+        need(trusted(NGINX,100000)==original,'german_sni_changed_concurrently')
+        try:
+            write(NGINX,result,stat.S_IMODE(NGINX.stat().st_mode))
+            run('nginx','-s','reload','-c',str(NGINX))
+        except BaseException:
+            write(NGINX,original,stat.S_IMODE(NGINX.stat().st_mode))
+            run('nginx','-s','reload','-c',str(NGINX))
+            raise
+    print('BY_DNS_DE=PAID_LISTENER_READY',flush=True)
+
+
+def install_fi(stage):
+    on_host(FI)
+    old=Path(prop(FI_SERVICE,'WorkingDirectory'))
+    override=trusted(FI_OVERRIDE,4096)
+    marker=b'fi-dns-belarus-customer-v1\n'
+    if old==FI_ROOT:
+        need(active(FI_SERVICE),'retained_finnish_alias_not_ready')
+        immutable(FI_MARKER,marker)
+        print('BY_DNS_FI=PAID_LISTENER_READY',flush=True)
+        return
+    need(re.fullmatch(r'/opt/mnebyvpn-fi-dns-customers-v(?:1|2-[a-f0-9]{12})',str(old)),
+         'unexpected_finnish_runtime')
+    need(active(FI_SERVICE) and active('mnebyvpn-fi-public-dot.socket'),'existing_finnish_dns_unavailable')
+    need(trusted(FI_STATE/'customer-dataplane.enable',64)==b'fi-dns-customer-v1\n',
+         'finnish_customer_gate_closed')
+    need(override.count(bytes(old))==2 and b'ExecStart=/usr/bin/python3 ' in override,
+         'unexpected_finnish_service_override')
+    if not FI_ROOT.exists():
+        target=Path(tempfile.mkdtemp(prefix='.mnebyvpn-fi-dns-by-',dir='/opt'))
+        try:
+            for path in old.glob('*.py'):
+                immutable(target/path.name,trusted(path,250000))
+            for name in ('fi_dns_signed_grants.py','fi_dns_customer_policy.py'):
+                content=trusted(stage/name,250000)
+                need(b'fi.dns.mnebyvpn.site' not in content and br'fi\.dns\.mnebyvpn\.site' not in content,
+                     'unbuilt_finnish_hostname')
+                write(target/name,content)
+            run('/usr/bin/python3','-m','compileall','-q',str(target))
+            os.rename(target,FI_ROOT)
+        finally:
+            if target.exists(): shutil.rmtree(target)
+    for name in ('fi_dns_signed_grants.py','fi_dns_customer_policy.py'):
+        need(trusted(FI_ROOT/name)==trusted(stage/name,250000),'retained_finnish_module_drift')
+    backup=FI_ROOT/'before.conf'
+    immutable(backup,override)
+    immutable(FI_MARKER,marker)
+    try:
+        need(trusted(FI_OVERRIDE,4096)==override,'finnish_override_changed_concurrently')
+        write(FI_OVERRIDE,override.replace(bytes(old),bytes(FI_ROOT)),stat.S_IMODE(FI_OVERRIDE.stat().st_mode))
+        run('systemctl','daemon-reload')
+        run('systemctl','restart',FI_SERVICE,timeout=48)
+        for _ in range(25):
+            if active(FI_SERVICE) and '127.0.0.1:18854' in run('ss','-H','-ltn','sport = :18854').decode():
+                break
+            time.sleep(1)
+        else:
+            raise Blocked('finnish_alias_listener_not_ready')
+    except BaseException:
+        write(FI_OVERRIDE,override,stat.S_IMODE(FI_OVERRIDE.stat().st_mode))
+        FI_MARKER.unlink(missing_ok=True)
+        run('systemctl','daemon-reload')
+        run('systemctl','restart',FI_SERVICE,timeout=48)
+        raise
+    print('BY_DNS_FI=PAID_LISTENER_READY',flush=True)
+
+
+def disable_de(_stage):
+    on_host(DE)
+    target=trusted(NGINX,100000)
+    candidate=trusted(DE_ROOT/'candidate.nginx',100000)
+    original=trusted(DE_ROOT/'before.nginx',100000)
+    if target!=original:
+        need(target==candidate,'german_sni_changed_concurrently')
+        run('nginx','-t','-c',str(DE_ROOT/'before.nginx'))
+        write(NGINX,original,stat.S_IMODE(NGINX.stat().st_mode))
+        run('nginx','-s','reload','-c',str(NGINX))
+    print('BY_DNS_DE=ALIAS_DISABLED',flush=True)
+
+
+def disable_fi(_stage):
+    on_host(FI)
+    need(trusted(FI_MARKER,64)==b'fi-dns-belarus-customer-v1\n','unexpected_finnish_alias_marker')
+    FI_MARKER.unlink()
+    print('BY_DNS_FI=ALIAS_DISABLED',flush=True)
+
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:
+        need(len(sys.argv)==3 and sys.argv[1] in ('controller','de','fi','disable-de','disable-fi'),'invalid_stage_mode')
+        stage=Path(sys.argv[2])
+        need(stage.resolve()==stage and stage.parent==Path('/run') and
+             re.fullmatch(r'by-customer-dns-[0-9]+-[0-9]+',stage.name),'invalid_stage_path')
+        with open('/run/lock/mnebyvpn-by-customer-dns.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            {'controller':install_controller,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi}[sys.argv[1]](stage)
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError) as error:
+        print('BY_DNS_INSTALL_BLOCKED='+(str(error) if isinstance(error,Blocked) else type(error).__name__),file=sys.stderr)
+        sys.exit(2)

@@ -25,6 +25,7 @@ NODE = "fi-test-01"
 COUNTRY = "FI"
 SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 TOKEN_HOST = re.compile(r"([a-z0-9]{12})\.fi\.dns\.mnebyvpn\.site\Z")
+BELARUS_TOKEN_HOST = re.compile(r"by-([a-z0-9]{12})\.fi\.dns\.mnebyvpn\.site\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 SIGNATURE = re.compile(r"[A-Za-z0-9_-]{86}\Z")
 UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\Z")
@@ -87,11 +88,15 @@ def uuid_ok(value: object) -> bool:
         return False
 
 
+def is_belarus_hostname(hostname: str) -> bool:
+    return isinstance(hostname, str) and BELARUS_TOKEN_HOST.fullmatch(hostname) is not None
+
+
 def hostname_digest(hostname: str) -> str:
     """Hash EXACTLY like regional-personal-dot-identity.ts on RU188."""
     if not isinstance(hostname, str):
         fail()
-    match = TOKEN_HOST.fullmatch(hostname)
+    match = TOKEN_HOST.fullmatch(hostname) or BELARUS_TOKEN_HOST.fullmatch(hostname)
     if not match:
         fail()
     return hashlib.sha256(
@@ -208,6 +213,8 @@ def meter_policy(snapshot: dict, hostname: str, *, now: float | None = None) -> 
         for grant in snapshot["grants"]:
             if grant["tokenSha256"] == digest:
                 if utc_seconds(grant["expiresAt"]) <= current:
+                    return None
+                if is_belarus_hostname(hostname) and grant["state"] != "ACTIVE":
                     return None
                 return {"ACTIVE": "LEGACY", "ACTIVE_TRIAL": "TRIAL"}.get(grant["state"])
     except (TypeError, ValueError, KeyError):

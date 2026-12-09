@@ -1,0 +1,164 @@
+name: Release both paid Belarus Smart DNS routes
+"on":
+  push:
+    branches: [feat/by-customer-dns-20261209]
+    paths: ['.github/workflows/by-customer-dns-release.yml','nodekit/by_customer_dns_install.py','nodekit/by_customer_dns_canary.py']
+permissions: {contents: read, actions: read}
+concurrency:
+  group: mnebyvpn-fleet-fi
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 13
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 74c97d958a7cf34995beb3d7ef6f6234f6f0ce94
+          path: app
+          persist-credentials: false
+      - name: Verify the tested app revision and package the German resolver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          sha=$(git -C app rev-parse HEAD)
+          test "$sha" = 74c97d958a7cf34995beb3d7ef6f6234f6f0ce94
+          gh api 'repos/grunvald91/Mnebyvpn/actions/workflows/offline-contracts.yml/runs?head_sha=74c97d958a7cf34995beb3d7ef6f6234f6f0ce94&status=success' \
+            --jq '.workflow_runs[] | .conclusion' | grep -Fx success >/dev/null
+          python3 -m py_compile nodekit/by_customer_dns_{install,canary}.py
+          python3 -m py_compile nodekit/fi_dns_{signed_grants,customer_policy}.py
+          python3 - <<'PYFI'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0,'nodekit')
+          from fi_country_build import convert
+          out=Path('fi-stage')
+          out.mkdir()
+          for f in ('fi_dns_signed_grants.py','fi_dns_customer_policy.py'):
+              (out/f).write_text(convert((Path('nodekit')/f).read_text()))
+          PYFI
+          npm --prefix app install --omit=dev --ignore-scripts --package-lock=false --no-audit --no-fund
+          tar -czf "$RUNNER_TEMP/by-source.tgz" -C app apps/service/src packages node_modules package.json
+          printf '%s\n' "$sha" > "$RUNNER_TEMP/source.sha"
+      - name: Install existing-route aliases and verify the shared live quota
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ -n "$RU_PASSWORD" && -n "$FI_PASSWORD" && "$FI_USER" == root ]] || exit 2
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/by-customer-dns"
+          mkdir -m 0700 "$work"
+          cat > "$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            ServerAliveInterval 10
+            ServerAliveCountMax 3
+            LogLevel ERROR
+          CFG
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller \
+            'cat /root/mnebyvpn-controller/fi-known_hosts' > "$work/fi-known"
+          [[ "$(wc -l < "$work/fi-known")" == 1 ]] || exit 2
+          grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/]+={0,2}$' "$work/fi-known"
+          cat > "$work/fi.cfg" <<CFG
+          Host fi-node
+            HostName 217.11.167.91
+            User root
+            UserKnownHostsFile $work/fi-known
+            HostKeyAlias fi.mnebyvpn.site
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            ServerAliveInterval 10
+            ServerAliveCountMax 3
+            LogLevel ERROR
+          CFG
+          fi_node(){ SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F "$work/fi.cfg" fi-node "$@"; }
+          [[ -n "$DE_PASSWORD" ]]
+          cat > "$work/de.cfg" <<CFG
+          Host de-node
+            HostName 89.125.90.101
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PreferredAuthentications password
+            PubkeyAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          de(){ SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F "$work/de.cfg" de-node "$@"; }
+          stage="/run/by-customer-dns-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$stage" =~ ^/run/by-customer-dns-[0-9]+-[0-9]+$ ]]
+          cleanup(){
+            if [[ "$stage" =~ ^/run/by-customer-dns-[0-9]+-[0-9]+$ ]]; then
+              ru "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+              de "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+              fi_node "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          ru "umask 077; mkdir -m 0700 '$stage'"
+          de "umask 077; mkdir -m 0700 '$stage'"
+          fi_node "umask 077; mkdir -m 0700 '$stage'"
+          SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ru.cfg" nodekit/by_customer_dns_install.py \
+            app/db/migrations/0160_belarus_de_dns_meter.sql "ru-controller:$stage/"
+          ru "timeout 110s python3 '$stage/by_customer_dns_install.py' controller '$stage'"
+          ru 'cat /root/mnebyvpn-controller/config/by-de-dns-meter.dsn' > "$work/meter.dsn"
+          chmod 0600 "$work/meter.dsn"
+          SSHPASS="$DE_PASSWORD" sshpass -e scp -F "$work/de.cfg" nodekit/by_customer_dns_install.py \
+            "$RUNNER_TEMP/source.sha" "$work/meter.dsn" "de-node:$stage/"
+          SSHPASS="$DE_PASSWORD" sshpass -e scp -F "$work/de.cfg" \
+            "$RUNNER_TEMP/by-source.tgz" "de-node:$stage/source.tgz"
+          rm -f -- "$work/meter.dsn"
+          de "timeout 115s python3 '$stage/by_customer_dns_install.py' de '$stage'"
+          SSHPASS="$FI_PASSWORD" sshpass -e scp -F "$work/fi.cfg" nodekit/by_customer_dns_install.py \
+            fi-stage/fi_dns_signed_grants.py fi-stage/fi_dns_customer_policy.py "fi-node:$stage/"
+          fi_node "timeout 115s python3 '$stage/by_customer_dns_install.py' fi '$stage'"
+          if ! python3 -B nodekit/by_customer_dns_canary.py "$work/fi-known"; then
+            de "timeout 45s python3 '$stage/by_customer_dns_install.py' disable-de '$stage'" || true
+            fi_node "timeout 45s python3 '$stage/by_customer_dns_install.py' disable-fi '$stage'" || true
+            exit 2
+          fi
