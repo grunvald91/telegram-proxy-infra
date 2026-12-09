@@ -1,0 +1,49 @@
+name: Check isolated DE89 TCP control prerequisites
+on:
+  push:
+    branches: [diag/by-youtube-browser-playback-20261209]
+    paths: [.github/workflows/by-tcp-control-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Inspect public IPv4 and TCP/UDP listener scope only
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 22 python3 -u -B -' <<'PY'
+          import ipaddress,json,subprocess
+          def run(*a):
+              return subprocess.run(a,capture_output=True,check=True,timeout=6,text=True).stdout
+          configured=set()
+          for interface in json.loads(run('ip','-j','address','show','up')):
+              for addr in interface.get('addr_info',[]):
+                  if addr.get('family')=='inet' and ipaddress.IPv4Address(addr['local']).is_global:
+                      configured.add(addr['local'])
+          def ipv4_listener_addresses(flag):
+              out=set()
+              for row in run('ss','-H','-4',flag,'sport','=','443').splitlines():
+                  p=row.split()
+                  if len(p)>=4:
+                      out.add(p[3].rsplit(':',1)[0])
+              return out
+          tcp=ipv4_listener_addresses('-ltn')
+          udp=ipv4_listener_addresses('-lun')
+          def bound(ip,addrs):
+              return ip in addrs or '*' in addrs or '0.0.0.0' in addrs
+          edge='89.125.90.101'
+          alternates=configured-{edge}
+          print('DE89_TCP_CONTROL_PREFLIGHT',json.dumps({'public_ipv4_count':len(configured),'other_public_ipv4_count':len(alternates),'existing_tcp_only_alt_count':sum(bound(x,tcp) and not bound(x,udp) for x in alternates),'edge_tcp443_bound':bound(edge,tcp),'edge_udp443_bound':bound(edge,udp)},sort_keys=True),flush=True)
+          PY
