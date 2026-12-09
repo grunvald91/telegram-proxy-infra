@@ -1,4 +1,4 @@
-name: Keep the verified DE89 TCP transport for the active BY pilot
+name: Permanently keep Smart DNS HTTPS on TCP at DE89
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Apply the verified TCP fallback until the existing BY pilot expires
+      - name: Persist the proven DE89 UDP 443 fallback and verify TCP access
         shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
@@ -28,83 +28,139 @@ jobs:
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
           de() { sshpass -e ssh "${opts[@]}" root@89.125.90.101 "$@"; }
-          de 'timeout 30 bash -se' <<'DE89'
+          de 'set -eu; umask 077; tmp=$(mktemp); trap "rm -f -- $tmp" EXIT; cat >"$tmp"; timeout 55 bash "$tmp" apply' >"$RUNNER_TEMP/de89-tcp.result" <<'STAGE'
+          #!/usr/bin/env bash
           set -Eeuo pipefail
           export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-          table=mneby_de89_tcp_pilot
-          timer=mneby-de89-tcp-pilot-cleanup
+          umask 077
+          
+          unit=mnebydns-de89-tcp-https.service
+          table=mneby_de89_tcp_https
+          rule=/etc/mnebydns/de89-tcp-https.nft
+          unitfile=/etc/systemd/system/$unit
+          lock=/run/lock/mnebydns-de89-tcp-https.lock
           nftbin="$(command -v nft)"
           [[ "$nftbin" == /usr/sbin/nft || "$nftbin" == /sbin/nft ]]
-          systemctl is-active --quiet mnebydns-de89-public-quic-20261115.service
-          systemctl is-active --quiet mnebydns-by-dot.service
-          for existing in "$table" mneby_de89_tcp_probe; do
-            if "$nftbin" list table ip "$existing" >/dev/null 2>&1; then
-              echo DE89_EXISTING_TCP_RULE_REQUIRES_REVIEW >&2
-              exit 1
+          exec 9>"$lock"
+          flock -x 9
+          
+          write_config() {
+            cat <<'NFT'
+          add table ip mneby_de89_tcp_https
+          flush table ip mneby_de89_tcp_https
+          add chain ip mneby_de89_tcp_https input { type filter hook input priority -5; policy accept; }
+          add rule ip mneby_de89_tcp_https input ip daddr 89.125.90.101 udp dport 443 counter reject with icmp type port-unreachable
+          NFT
+          }
+          
+          write_unit() {
+            cat <<UNIT
+          [Unit]
+          Description=Keep the DE89 public Smart DNS HTTPS ingress on TCP
+          After=nftables.service
+          PartOf=nftables.service
+          
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=$nftbin -f $rule
+          ExecReload=$nftbin -f $rule
+          ExecStop=-$nftbin delete table ip $table
+          
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          }
+          
+          matches() { [[ -f "$1" && ! -L "$1" ]] && cmp -s -- "$1" "$2"; }
+          
+          verify() {
+            matches "$rule" "$work/expected.nft"
+            matches "$unitfile" "$work/expected.service"
+            systemctl is-active --quiet "$unit"
+            systemctl is-enabled --quiet "$unit"
+            "$nftbin" list chain ip "$table" input | grep -Eq 'ip daddr 89\.125\.90\.101 udp dport (443|https) counter packets [0-9]+ bytes [0-9]+ reject( with icmp( type)? port-unreachable)?[[:space:]]*$'
+          }
+          
+          cleanup() {
+            if [[ -e "$unitfile" || -L "$unitfile" ]]; then
+              matches "$unitfile" "$work/expected.service" || return 1
+              systemctl disable --now "$unit" >/dev/null
+              rm -- "$unitfile"
             fi
-          done
-          if systemctl is-active --quiet "$timer.timer"; then
-            echo DE89_EXISTING_TCP_TIMER_REQUIRES_REVIEW >&2
-            exit 1
-          fi
-          deadline="$(python3 -B - <<'PY'
-          from datetime import datetime
-          import json,re,subprocess,time
-          from pathlib import Path
-          pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',
-                                       'mnebydns-de89-public-quic-20261115.service'],text=True,timeout=4).strip()
-          assert pid.isdecimal() and int(pid)>0
-          argv=(Path('/proc')/pid/'cmdline').read_bytes().split(b'\0')
-          paths=[Path(a.decode()).parent for a in argv if
-                 re.fullmatch(rb'/opt/\.mnebydns-de89-quic-canary\.[a-z0-9_]{8}/public\.py',a)]
-          assert len(paths)==1 and (paths[0]/'accepted').is_file()
-          rollback=datetime.fromisoformat((paths[0]/'rollback_utc').read_text())
-          assert rollback.tzinfo is not None
-          grant=Path('/var/lib/mnebydns/by-de89-owner-v1/grants.json')
-          assert not grant.is_symlink() and grant.stat().st_uid==0 and grant.stat().st_size<2048
-          entries=json.loads(grant.read_bytes())
-          assert isinstance(entries,list) and len(entries)==1
-          row=entries[0]
-          now=time.time_ns()//1_000_000
-          assert (isinstance(row,dict) and set(row)=={'digest','issuedAt','expiresAt'} and
-                  type(row['issuedAt']) is int and type(row['expiresAt']) is int and
-                  row['issuedAt']<=now<row['expiresAt'] and row['expiresAt']-row['issuedAt']<=86_400_000)
-          end=min(row['expiresAt']//1000,int(rollback.timestamp()))
-          assert 120<end-int(time.time())<=86400
-          print(end)
-          PY
-          )"
-          [[ "$deadline" =~ ^[0-9]{10}$ ]]
-          rules='table ip mneby_de89_tcp_pilot {
-              set edge {
-                  type ipv4_addr
-                  flags timeout
-              }
-              chain input_pilot {
-                  type filter hook input priority -5; policy accept;
-                  ip daddr @edge udp dport 443 counter reject with icmp type port-unreachable
-              }
-          }'
-          printf '%s\n' "$rules" | "$nftbin" -c -f -
-          printf '%s\n' "$rules" | "$nftbin" -f -
-          trap '"$nftbin" delete table ip "$table" >/dev/null 2>&1 || true' ERR
-          ttl=$((deadline - $(date +%s)))
-          ((ttl > 100 && ttl <= 86400))
-          systemd-run --quiet --unit="$timer" --on-active="$((ttl+20))s" \
-            --timer-property=AccuracySec=1s "$nftbin" delete table ip "$table"
-          systemctl is-active --quiet "$timer.timer"
-          ttl=$((deadline - $(date +%s)))
-          ((ttl > 90 && ttl <= 86400))
-          "$nftbin" "add element ip $table edge { 89.125.90.101 timeout ${ttl}s }"
-          "$nftbin" get element ip "$table" edge '{ 89.125.90.101 }' >/dev/null
-          echo DE89_TCP_PILOT_ACTIVE=true
-          date -u -d "@$deadline" +DE89_TCP_PILOT_END_UTC=%FT%TZ
-          DE89
+            if "$nftbin" list table ip "$table" >/dev/null 2>&1; then
+              "$nftbin" delete table ip "$table"
+            fi
+            if [[ -e "$rule" || -L "$rule" ]]; then
+              matches "$rule" "$work/expected.nft" || return 1
+              rm -- "$rule"
+            fi
+            systemctl daemon-reload
+            rm -rf -- "$work"
+            echo DE89_PERMANENT_TCP_ROLLED_BACK=true
+          }
+          
+          apply() {
+            [[ ! -e "$unitfile" && ! -L "$unitfile" && ! -e "$rule" && ! -L "$rule" ]]
+            ! "$nftbin" list table ip "$table" >/dev/null 2>&1
+            [[ -d /etc/mnebydns && ! -L /etc/mnebydns ]]
+            "$nftbin" get element ip mneby_de89_tcp_pilot edge '{ 89.125.90.101 }' >/dev/null
+            systemctl is-active --quiet mnebydns-by-dot.service
+            work="$(mktemp -d /run/mnebydns-de89-stable-tcp.XXXXXXXX)"
+            write_config > "$work/expected.nft"
+            write_unit > "$work/expected.service"
+            cp -- "$0" "$work/recover.sh"
+            chmod 700 "$work/recover.sh"
+            "$nftbin" -c -f "$work/expected.nft"
+            local timer="mnebydns-de89-stable-tcp-recover-${work##*.}"
+            systemd-run --quiet --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s \
+              --property=Restart=on-failure --property=RestartSec=5s \
+              /bin/bash "$work/recover.sh" rollback "$work"
+            systemctl is-active --quiet "$timer.timer"
+            local rule_tmp unit_tmp
+            rule_tmp="$(mktemp /etc/mnebydns/.de89-https.XXXXXXXX)"
+            unit_tmp="$(mktemp /etc/systemd/system/.de89-https.XXXXXXXX)"
+            trap 'rm -f -- "${rule_tmp:-}" "${unit_tmp:-}"; cleanup' ERR
+            install -m 0644 "$work/expected.nft" "$rule_tmp"
+            install -m 0644 "$work/expected.service" "$unit_tmp"
+            ln -- "$rule_tmp" "$rule"
+            ln -- "$unit_tmp" "$unitfile"
+            rm -- "$rule_tmp" "$unit_tmp"
+            systemctl daemon-reload
+            systemctl enable --now "$unit" >/dev/null
+            verify
+            trap - ERR
+            echo DE89_PERMANENT_TCP_STAGED=true
+            echo "DE89_PERMANENT_TCP_WORK=$work"
+          }
+          
+          case "${1:-}" in
+            apply) [[ $# == 1 ]]; apply ;;
+            accept|rollback)
+              [[ $# == 2 && "$2" =~ ^/run/mnebydns-de89-stable-tcp\.[A-Za-z0-9]{8}$ ]]
+              work="$2"
+              if [[ "$1" == rollback && ! -e "$work" ]]; then exit 0; fi
+              [[ -d "$work" && ! -L "$work" && "$(stat -c %u "$work")" == 0 ]]
+              if [[ "$1" == accept ]]; then
+                verify
+                touch "$work/accepted"
+                systemctl stop "mnebydns-de89-stable-tcp-recover-${work##*.}.timer"
+                rm -rf -- "$work"
+                echo DE89_PERMANENT_TCP_ACTIVE_AND_BOOT_ENABLED=true
+              elif [[ ! -e "$work/accepted" ]]; then
+                cleanup
+              fi
+              ;;
+            *) exit 2 ;;
+          esac
+          STAGE
+          cat "$RUNNER_TEMP/de89-tcp.result"
+          work="$(sed -n 's/^DE89_PERMANENT_TCP_WORK=//p' "$RUNNER_TEMP/de89-tcp.result")"
+          [[ "$work" =~ ^/run/mnebydns-de89-stable-tcp\.[A-Za-z0-9]{8}$ ]]
           if ! (
-            set -Eeuo pipefail
             code="$(curl --noproxy '*' --http1.1 -Ss --resolve www.youtube.com:443:89.125.90.101 \
               --max-time 10 -o /dev/null -w '%{http_code}' https://www.youtube.com/generate_204)" || exit 1
-            test "$code" = 204 || exit 1
+            [[ "$code" == 204 ]] || exit 1
             python3 - <<'PY'
           import secrets,socket,ssl
           host=secrets.token_hex(6)+'.by.mnebyvpn.site'
@@ -114,6 +170,7 @@ jobs:
           print('DE89_TCP_HTTPS_AND_BY_DOT=PASS',flush=True)
           PY
           ); then
-            de 'systemctl stop mneby-de89-tcp-pilot-cleanup.timer; nft delete table ip mneby_de89_tcp_pilot'
+            de "bash $work/recover.sh rollback $work"
             exit 1
           fi
+          de "bash $work/recover.sh accept $work"
