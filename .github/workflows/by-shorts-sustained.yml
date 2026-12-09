@@ -1,4 +1,4 @@
-name: Replace DE89 QUIC canary with the reviewed handshake fix
+name: Keep the verified DE89 TCP transport for the active BY pilot
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -9,414 +9,111 @@ concurrency:
   group: de89-public-quic-owner-canary
   cancel-in-progress: false
 jobs:
-  deploy:
+  apply:
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: actions/checkout@v4
-        with:
-          ref: 3e7197b10bbebc361c16e887aa4555ddb2f8dd99
-          fetch-depth: 4
-          path: candidate
-          persist-credentials: false
-      - name: Replace accepted DE89 QUIC canary and verify the external path
+      - name: Apply the verified TCP fallback until the existing BY pilot expires
         shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         run: |
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
-          test "$(git -C candidate rev-parse HEAD)" = 3e7197b10bbebc361c16e887aa4555ddb2f8dd99
-          test "$(git -C candidate rev-parse HEAD^^^)" = 05b95e40bbbde272361cd5e5928556aff0419d9c
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          umask 077
-          git -C candidate diff HEAD^^^ HEAD -- scripts/mnebydns-youtube-quic.py >"$work/relay.patch"
-          test "$(git -C candidate rev-parse HEAD^)" = d0e658df0fcc05b7924884ca54cefb81872d6385
-          git -C candidate diff HEAD^^^ HEAD^ -- scripts/mnebydns-youtube-quic.py >"$work/previous.patch"
-          python3 -m venv "$work/venv"
-          "$work/venv/bin/pip" -q --disable-pip-version-check install aioquic==1.2.0
-          "$work/venv/bin/python" -B candidate/scripts/test-mnebydns-youtube-quic.py
-          cat >"$work/canary.py" <<'PY'
-          #!/usr/bin/env python3
-          """Run the approved public DE89 QUIC canary for 24 hours with automatic recovery."""
-          import ast
-          import fcntl
-          import hashlib
-          import os
-          import re
-          import shutil
-          import subprocess
-          import sys
-          import tempfile
-          import time
-          from datetime import datetime, timedelta, timezone
-          from pathlib import Path
-          
-          UNIT = 'mnebydns-de89-public-quic-20261115.service'
-          SYSTEM = Path('/etc/systemd/system')
-          DROPDIR = SYSTEM / (UNIT + '.d')
-          DROP = DROPDIR / '97-owner-quic-port-reuse-canary.conf'
-          LOCK = '/run/lock/mnebydns-de89-public-quic-canary.lock'
-          BASELINE = Path('/opt/mnebydns-youtube-quic-43612369808/relay.py')
-          BASE_HASH = 'dd78155789ddcceb440131e6b3371df68216c29b952be3704032e66e607c1447'
-          WRAPPER_HASH = '337399416270a635a166b64bf5d128e8df74bcce06c79f3889e8b69759a21b66'
-          WORK_PATTERN = r'/opt/\.mnebydns-de89-quic-canary\.[a-z0-9_]{8}'
-          
-          
-          def run(*command):
-              return subprocess.run(command, capture_output=True, timeout=18, check=True).stdout
-          
-          
-          def digest(content):
-              return hashlib.sha256(content).hexdigest()
-          
-          
-          def main_pid():
-              pid = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).strip()
-              if not pid.isdigit() or int(pid) == 0:
-                  raise ValueError('public_quic_not_running')
-              return pid.decode()
-          
-          
-          def main_args():
-              return [os.fsdecode(arg) for arg in (Path('/proc') / main_pid() / 'cmdline').read_bytes().split(b'\0') if arg]
-          
-          
-          def active_wrapper():
-              args = main_args()
-              files = [Path(arg) for arg in args if arg.startswith('/opt/') and arg.endswith('/public.py')]
-              if len(files) != 1 or files[0].is_symlink() or digest(files[0].read_bytes()) != WRAPPER_HASH:
-                  raise ValueError('unexpected_public_wrapper')
-              if not args[0].startswith('/usr/bin/python3') or any(
-                      arg not in (str(files[0]), '-B', '-u', '-I') for arg in args[1:]):
-                  raise ValueError('unexpected_public_arguments')
-              return args, files[0]
-          
-          
-          def wait_public_process(expected=None):
-              end = time.monotonic() + 14
-              while time.monotonic() < end:
-                  try:
-                      if expected is None:
-                          active_wrapper()
-                      elif str(expected) not in main_args():
-                          raise ValueError('waiting_for_canary_exec')
-                      pid = main_pid()
-                      listeners = run('ss', '-Hlunp')
-                      if any(b'89.125.90.101:443' in line and ('pid='+pid+',').encode() in line
-                             for line in listeners.splitlines()):
-                          return
-                  except (OSError, ValueError, subprocess.SubprocessError):
-                      pass
-                  time.sleep(.2)
-              raise ValueError('public_quic_process_not_ready')
-
-
-          def publish(path, content):
-              fd, temp = tempfile.mkstemp(prefix='.owner-quic.', dir=path.parent)
-              try:
-                  with os.fdopen(fd, 'wb') as f:
-                      f.write(content)
-                      f.flush()
-                      os.fsync(f.fileno())
-                  os.chmod(temp, 0o644)
-                  os.link(temp, path)
-              finally:
-                  Path(temp).unlink(missing_ok=True)
-          
-          
-          def prepare(work, patch):
-              args, original_wrapper = active_wrapper()
-              data = BASELINE.read_bytes()
-              if BASELINE.is_symlink() or BASELINE.stat().st_uid != 0 or digest(data) != BASE_HASH:
-                  raise ValueError('unexpected_relay_source')
-              original_tree = work / 'scripts'
-              original_tree.mkdir()
-              transplanted = original_tree / 'mnebydns-youtube-quic.py'
-              transplanted.write_bytes(data)
-              run('patch', '--batch', '--forward', '--fuzz=0', '-d', str(work), '-p1', '-i', str(patch))
-              candidate = work / 'relay.py'
-              transplanted.rename(candidate)
-              shutil.rmtree(original_tree)
-              old_wrapper = original_wrapper.read_text()
-              if old_wrapper.count(str(BASELINE)) != 1:
-                  raise ValueError('wrapper_does_not_name_checked_relay')
-              wrapper = old_wrapper.replace(str(BASELINE), str(candidate)).replace(BASE_HASH, digest(candidate.read_bytes()))
-              ast.parse(wrapper)
-              ast.parse(candidate.read_bytes())
-              launcher = work / 'public.py'
-              launcher.write_text(wrapper)
-              launcher.chmod(0o644)
-              candidate.chmod(0o644)
-              args = [str(launcher) if arg == str(original_wrapper) else arg for arg in args]
-              if any(not re.fullmatch(r'[A-Za-z0-9/._-]+', arg) for arg in args):
-                  raise ValueError('unsafe_canary_exec_path')
-              override = ('[Service]\nExecStart=\nExecStart=' + ' '.join(args) + '\n').encode()
-              (work / 'expected.conf').write_bytes(override)
-              return override
-          
-          
-          def timer_name(work):
-              return 'mnebydns-de89-quic-revert-' + work.name.rsplit('.', 1)[1]
-          
-          
-          def rollback(work):
-              if not work.exists():
-                  return
-              if work.is_symlink():
-                  raise ValueError('unsafe_canary_workdir')
-              expected = (work / 'expected.conf').read_bytes()
-              pending = work / 'reload_pending'
-              if DROP.exists() or DROP.is_symlink():
-                  if DROP.is_symlink() or DROP.read_bytes() != expected:
-                      raise ValueError('canary_dropin_drift')
-                  pending.touch()
-                  DROP.unlink()
-              if pending.exists():
-                  run('systemctl', 'daemon-reload')
-                  run('systemctl', 'restart', UNIT)
-                  run('systemctl', 'is-active', '--quiet', UNIT)
-                  wait_public_process()
-                  pending.unlink()
-              timer = timer_name(work)
-              timer_path = SYSTEM / (timer + '.timer')
-              service_path = SYSTEM / (timer + '.service')
-              for path in (timer_path, service_path):
-                  if path.exists() or path.is_symlink():
-                      if path.is_symlink() or path.read_bytes() != (work / path.name).read_bytes():
-                          raise ValueError('canary_recovery_unit_drift')
-              if timer_path.exists():
-                  run('systemctl', 'disable', '--now', timer + '.timer')
-              timer_path.unlink(missing_ok=True)
-              service_path.unlink(missing_ok=True)
-              run('systemctl', 'daemon-reload')
-              shutil.rmtree(work)
-              print('DE89_PUBLIC_QUIC_CANARY_ROLLED_BACK=true', flush=True)
-          
-          
-          def arm(work):
-              runner = work / 'recover.py'
-              runner.write_bytes(Path(__file__).read_bytes())
-              runner.chmod(0o600)
-              name = timer_name(work)
-              deadline = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
-              calendar = deadline.strftime('%Y-%m-%d %H:%M:%S UTC')
-              service = ('[Unit]\nDescription=Restore original DE89 public QUIC relay\nStartLimitIntervalSec=0\n'
-                         '[Service]\nType=oneshot\nRestart=on-failure\nRestartSec=10s\n'
-                         f'ExecStart=/usr/bin/python3 -B {runner} rollback {work}\n').encode()
-              timer = ('[Unit]\nDescription=Revert the DE89 public QUIC canary after 24 hours\n'
-                       f'[Timer]\nOnCalendar={calendar}\nAccuracySec=1s\nPersistent=true\nUnit={name}.service\n'
-                       '[Install]\nWantedBy=timers.target\n').encode()
-              for ext, text in (('.service', service), ('.timer', timer)):
-                  path = SYSTEM / (name + ext)
-                  (work / path.name).write_bytes(text)
-                  publish(path, text)
-              run('systemctl', 'daemon-reload')
-              run('systemctl', 'enable', '--now', name + '.timer')
-              run('systemctl', 'is-active', '--quiet', name + '.timer')
-              run('systemctl', 'is-enabled', '--quiet', name + '.timer')
-              next_run = run('systemctl', 'show', '-p', 'NextElapseUSecRealtime', '--value', name + '.timer').strip()
-              if not next_run or next_run in (b'n/a', b'0'):
-                  raise ValueError('persistent_rollback_not_armed')
-              run('systemd-run', '--quiet', '--unit=' + name + '-unverified', '--on-active=150s',
-                  '--timer-property=AccuracySec=1s', '/usr/bin/python3', '-B', str(runner), 'verify_timeout', str(work))
-              (work / 'rollback_utc').write_text(deadline.isoformat())
-              return deadline
-          
-          
-          def verify_candidate(work):
-              if DROP.is_symlink() or DROP.read_bytes() != (work / 'expected.conf').read_bytes():
-                  raise ValueError('unexpected_enabled_quic_dropin')
-              wait_public_process(work / 'public.py')
-              run('systemctl', 'is-active', '--quiet', timer_name(work) + '.timer')
-              run('systemctl', 'is-enabled', '--quiet', timer_name(work) + '.timer')
-          
-          
-          def cleanup_failed_canary():
-              for previous in Path('/opt').glob('.mnebydns-de89-quic-canary.*'):
-                  if (not re.fullmatch(WORK_PATTERN, str(previous)) or previous.is_symlink()
-                          or previous.stat().st_uid != 0
-                          or (previous / 'accepted').exists()
-                          or not (previous / 'expected.conf').is_file()):
-                      raise ValueError('unexpected_previous_canary_state')
-                  wait_public_process()
-                  (previous / 'reload_pending').unlink(missing_ok=True)
-                  subprocess.run(['systemctl','stop',timer_name(previous)+'-unverified.timer'],
-                                 capture_output=True,timeout=10)
-                  rollback(previous)
-
-
-          def stage(patch):
-              if DROP.exists() or DROP.is_symlink() or DROPDIR.is_symlink():
-                  raise ValueError('existing_public_quic_canary')
-              cleanup_failed_canary()
-              work = Path(tempfile.mkdtemp(prefix='.mnebydns-de89-quic-canary.', dir='/opt'))
-              work.chmod(0o755)
-              try:
-                  override = prepare(work, patch)
-              except BaseException:
-                  shutil.rmtree(work)
-                  raise
-              try:
-                  deadline = arm(work)
-                  DROPDIR.mkdir(parents=True, exist_ok=True)
-                  if DROPDIR.is_symlink():
-                      raise ValueError('unsafe_public_quic_dropin_dir')
-                  publish(DROP, override)
-                  run('systemctl', 'daemon-reload')
-                  run('systemctl', 'restart', UNIT)
-                  verify_candidate(work)
-              except BaseException:
-                  rollback(work)
-                  raise
-              print('DE89_PUBLIC_QUIC_CANARY_ACTIVE=true', flush=True)
-              print('DE89_QUIC_CANARY_DIR=' + str(work), flush=True)
-              print('DE89_QUIC_CANARY_ROLLBACK_UTC=' + deadline.isoformat(), flush=True)
-          
-          
-          def probe_patch(patch):
-              data = BASELINE.read_bytes()
-              if BASELINE.is_symlink() or BASELINE.stat().st_uid != 0 or digest(data) != BASE_HASH:
-                  raise ValueError('unexpected_relay_source')
-              with tempfile.TemporaryDirectory() as directory:
-                  tree = Path(directory)
-                  (tree / 'scripts').mkdir()
-                  relay = tree / 'scripts/mnebydns-youtube-quic.py'
-                  relay.write_bytes(data)
-                  run('patch', '--batch', '--forward', '--fuzz=0', '-d', str(tree), '-p1', '-i', str(patch))
-                  result = relay.read_bytes()
-                  ast.parse(result)
-                  return digest(result)
-
-
-          def replace_accepted(patch):
-              probe_patch(patch)
-              if not DROP.exists() and not DROP.is_symlink():
-                  return stage(patch)
-              previous = list(Path('/opt').glob('.mnebydns-de89-quic-canary.*'))
-              if len(previous) != 1:
-                  raise ValueError('ambiguous_existing_canary')
-              old = previous[0]
-              required = ('accepted', 'expected.conf', 'public.py', 'relay.py')
-              if (not re.fullmatch(WORK_PATTERN, str(old)) or old.is_symlink() or old.stat().st_uid != 0
-                      or DROPDIR.is_symlink()
-                      or any((old / name).is_symlink() or not (old / name).is_file()
-                             or (old / name).stat().st_uid != 0 for name in required)):
-                  raise ValueError('unexpected_existing_canary')
-              if digest((old / 'relay.py').read_bytes()) != probe_patch(patch.with_name('previous.patch')):
-                  raise ValueError('unexpected_existing_relay_version')
-              verify_candidate(old)
-              rollback(old)
-              stage(patch)
-
-
-          def main():
-              if len(sys.argv) != 3:
-                  raise SystemExit(2)
-              action, arg = sys.argv[1:]
-              if action != 'replace' and not re.fullmatch(WORK_PATTERN, arg):
-                  raise SystemExit(2)
-              path = Path(arg)
-              flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-              with os.fdopen(os.open(LOCK, flags, 0o600), 'w') as lock:
-                  fcntl.flock(lock, fcntl.LOCK_EX)
-                  if action == 'replace':
-                      replace_accepted(path.resolve(strict=True))
-                  elif action == 'rollback':
-                      rollback(path)
-                  elif action == 'verify_timeout':
-                      if path.exists() and not (path / 'accepted').exists():
-                          rollback(path)
-                  elif action == 'accept':
-                      verify_candidate(path)
-                      (path / 'accepted').touch()
-                      print('DE89_QUIC_CANARY_ACCEPTED=true', flush=True)
-                      print('DE89_QUIC_CANARY_ROLLBACK_UTC=' + (path / 'rollback_utc').read_text(), flush=True)
-                  else:
-                      raise SystemExit(2)
-          
-          
-          if __name__ == '__main__':
-              main()
-          PY
-          cat >"$work/verify.py" <<'PY'
-          import asyncio, secrets, socket, ssl, struct
-          from aioquic.asyncio.client import connect
-          from aioquic.asyncio.protocol import QuicConnectionProtocol
-          from aioquic.h3.connection import H3_ALPN
-          from aioquic.quic.configuration import QuicConfiguration
-
-          EDGE='89.125.90.101'
-          HOSTS={'youtube':'www.youtube.com','player':'youtubei.googleapis.com',
-                 'googlevideo':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
-
-          class HandshakeOnly(QuicConnectionProtocol):
-              def quic_event_received(self, event):
-                  pass
-
-          async def quic(host):
-              config=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,
-                                       server_name=host,verify_mode=ssl.CERT_REQUIRED,idle_timeout=6)
-              async with asyncio.timeout(7):
-                  async with connect(EDGE,443,configuration=config,create_protocol=HandshakeOnly):
-                      return True
-
-          def read_exact(conn,count):
-              data=b''
-              while len(data)<count:
-                  chunk=conn.recv(count-len(data))
-                  if not chunk:
-                      raise OSError('truncated_dns_frame')
-                  data+=chunk
-              return data
-
-          def dot(host, expected):
-              question=b'\x07example\x03org\x00\x00\x01\x00\x01'
-              ident=secrets.randbelow(65536)
-              payload=struct.pack('!HHHHHH',ident,256,1,0,0,0)+question
-              with socket.create_connection((EDGE,853),timeout=4) as raw:
-                  with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as stream:
-                      stream.sendall(struct.pack('!H',len(payload))+payload)
-                      n=struct.unpack('!H',read_exact(stream,2))[0]
-                      reply=read_exact(stream,n)
-              rid,flags,qd,an,_,_=struct.unpack_from('!HHHHHH',reply)
-              if rid!=ident or not flags&0x8000 or qd!=1 or flags&15!=expected:
-                  raise ValueError('unexpected_dot_answer')
-              if expected==0 and an==0:
-                  raise ValueError('ordinary_lookup_empty')
-
-          async def main():
-              synthetic=secrets.token_hex(6)+'.by.mnebyvpn.site'
-              results=await asyncio.gather(*(quic(host) for host in HOSTS.values()),
-                  asyncio.to_thread(dot,'dns.mnebyvpn.site',0),asyncio.to_thread(dot,synthetic,2),
-                  return_exceptions=True)
-              labels=(*HOSTS.keys(),'ordinary_dot','by_dot_closed')
-              failures=[label+'='+type(result).__name__ for label,result in zip(labels,results)
-                        if isinstance(result,BaseException)]
-              if failures:
-                  print('EXTERNAL_CHECKS_FAILED '+' '.join(failures),flush=True)
-                  raise SystemExit(2)
-              print('EXTERNAL_QUIC_AND_DOT_CHECKS=PASS',flush=True)
-
-          asyncio.run(main())
-          PY
-          python3 -m py_compile "$work/canary.py" "$work/verify.py"
           opts=(-T -F /dev/null -o ConnectTimeout=12
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
           de() { sshpass -e ssh "${opts[@]}" root@89.125.90.101 "$@"; }
-          "$work/venv/bin/python" -u "$work/verify.py"
-          tar -C "$work" -cf - canary.py relay.patch previous.patch |
-            de 'set -eu; umask 077; tmp=$(mktemp -d); trap "rm -rf -- $tmp" EXIT; cd "$tmp"; tar -xf -; timeout 155 python3 -B canary.py replace relay.patch' |
-            tee "$work/stage.receipt"
-          remote="$(sed -n 's/^DE89_QUIC_CANARY_DIR=//p' "$work/stage.receipt")"
-          [[ "$remote" =~ ^/opt/\.mnebydns-de89-quic-canary\.[a-z0-9_]{8}$ ]]
-          if ! "$work/venv/bin/python" -u "$work/verify.py"; then
-            de "python3 -B $remote/recover.py rollback $remote"
+          de 'timeout 30 bash -se' <<'DE89'
+          set -Eeuo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          table=mneby_de89_tcp_pilot
+          timer=mneby-de89-tcp-pilot-cleanup
+          nftbin="$(command -v nft)"
+          [[ "$nftbin" == /usr/sbin/nft || "$nftbin" == /sbin/nft ]]
+          systemctl is-active --quiet mnebydns-de89-public-quic-20261115.service
+          systemctl is-active --quiet mnebydns-by-dot.service
+          for existing in "$table" mneby_de89_tcp_probe; do
+            if "$nftbin" list table ip "$existing" >/dev/null 2>&1; then
+              echo DE89_EXISTING_TCP_RULE_REQUIRES_REVIEW >&2
+              exit 1
+            fi
+          done
+          if systemctl is-active --quiet "$timer.timer"; then
+            echo DE89_EXISTING_TCP_TIMER_REQUIRES_REVIEW >&2
             exit 1
           fi
-          de "python3 -B $remote/recover.py accept $remote"
+          deadline="$(python3 -B - <<'PY'
+          from datetime import datetime
+          import json,re,subprocess,time
+          from pathlib import Path
+          pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',
+                                       'mnebydns-de89-public-quic-20261115.service'],text=True,timeout=4).strip()
+          assert pid.isdecimal() and int(pid)>0
+          argv=(Path('/proc')/pid/'cmdline').read_bytes().split(b'\0')
+          paths=[Path(a.decode()).parent for a in argv if
+                 re.fullmatch(rb'/opt/\.mnebydns-de89-quic-canary\.[a-z0-9_]{8}/public\.py',a)]
+          assert len(paths)==1 and (paths[0]/'accepted').is_file()
+          rollback=datetime.fromisoformat((paths[0]/'rollback_utc').read_text())
+          assert rollback.tzinfo is not None
+          grant=Path('/var/lib/mnebydns/by-de89-owner-v1/grants.json')
+          assert not grant.is_symlink() and grant.stat().st_uid==0 and grant.stat().st_size<2048
+          entries=json.loads(grant.read_bytes())
+          assert isinstance(entries,list) and len(entries)==1
+          row=entries[0]
+          now=time.time_ns()//1_000_000
+          assert (isinstance(row,dict) and set(row)=={'digest','issuedAt','expiresAt'} and
+                  type(row['issuedAt']) is int and type(row['expiresAt']) is int and
+                  row['issuedAt']<=now<row['expiresAt'] and row['expiresAt']-row['issuedAt']<=86_400_000)
+          end=min(row['expiresAt']//1000,int(rollback.timestamp()))
+          assert 120<end-int(time.time())<=86400
+          print(end)
+          PY
+          )"
+          [[ "$deadline" =~ ^[0-9]{10}$ ]]
+          rules='table ip mneby_de89_tcp_pilot {
+              set edge {
+                  type ipv4_addr
+                  flags timeout
+              }
+              chain input_pilot {
+                  type filter hook input priority -5; policy accept;
+                  ip daddr @edge udp dport 443 counter reject with icmp type port-unreachable
+              }
+          }'
+          printf '%s\n' "$rules" | "$nftbin" -c -f -
+          printf '%s\n' "$rules" | "$nftbin" -f -
+          trap '"$nftbin" delete table ip "$table" >/dev/null 2>&1 || true' ERR
+          ttl=$((deadline - $(date +%s)))
+          ((ttl > 100 && ttl <= 86400))
+          systemd-run --quiet --unit="$timer" --on-active="$((ttl+20))s" \
+            --timer-property=AccuracySec=1s "$nftbin" delete table ip "$table"
+          systemctl is-active --quiet "$timer.timer"
+          ttl=$((deadline - $(date +%s)))
+          ((ttl > 90 && ttl <= 86400))
+          "$nftbin" "add element ip $table edge { 89.125.90.101 timeout ${ttl}s }"
+          "$nftbin" get element ip "$table" edge '{ 89.125.90.101 }' >/dev/null
+          echo DE89_TCP_PILOT_ACTIVE=true
+          date -u -d "@$deadline" +DE89_TCP_PILOT_END_UTC=%FT%TZ
+          DE89
+          if ! (
+            set -Eeuo pipefail
+            code="$(curl --noproxy '*' --http1.1 -Ss --resolve www.youtube.com:443:89.125.90.101 \
+              --max-time 10 -o /dev/null -w '%{http_code}' https://www.youtube.com/generate_204)" || exit 1
+            test "$code" = 204 || exit 1
+            python3 - <<'PY'
+          import secrets,socket,ssl
+          host=secrets.token_hex(6)+'.by.mnebyvpn.site'
+          with socket.create_connection(('89.125.90.101',853),timeout=4) as raw:
+              with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as stream:
+                  assert stream.version()
+          print('DE89_TCP_HTTPS_AND_BY_DOT=PASS',flush=True)
+          PY
+          ); then
+            de 'systemctl stop mneby-de89-tcp-pilot-cleanup.timer; nft delete table ip mneby_de89_tcp_pilot'
+            exit 1
+          fi
