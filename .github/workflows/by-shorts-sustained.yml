@@ -1,4 +1,4 @@
-name: Compare public YouTube playback through the DE Smart DNS route
+name: Trace public YouTube media egress with the live BY DNS policy
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -34,19 +34,61 @@ jobs:
             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
             -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR \
             -M -S "$work/control" -fN -D 127.0.0.1:18089 root@89.125.90.101
+          de='89.125.90.101'
+          sshpass -e ssh -F /dev/null -S "$work/control" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 -o LogLevel=ERROR root@"$de" 'python3 -B -' >"$work/rules.json" <<'PYRULES'
+          import hashlib, json, os, re, shlex, stat, subprocess
+          from pathlib import Path
+          unit='mnebydns-by-dot.service'
+          root=Path('/var/lib/mnebydns/by-de89-owner-v1')
+          subprocess.run(['systemctl','is-active','--quiet',unit],check=True)
+          env=subprocess.check_output(['systemctl','show','-p','Environment','--value',unit],text=True)
+          values=dict(x.split('=',1) for x in shlex.split(env) if x.startswith('MNEBYDNS_BY_ROUTE_POLICY_'))
+          path=Path(values['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
+          expected=values['MNEBYDNS_BY_ROUTE_POLICY_SHA256']
+          if path.parent!=root or not re.fullmatch(r'policy-(?:shared|by-sites)-[0-9a-f]{64}[.]json',path.name) or root.is_symlink():
+              raise SystemExit('UNEXPECTED_BY_POLICY_PATH')
+          with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as source:
+              meta=os.fstat(source.fileno())
+              if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=0 or meta.st_mode&0o022:
+                  raise SystemExit('UNEXPECTED_BY_POLICY_MODE')
+              raw=source.read(700001)
+          if len(raw)>700000 or hashlib.sha256(raw).hexdigest()!=expected:
+              raise SystemExit('BY_POLICY_DIGEST_MISMATCH')
+          rules=json.loads(raw)
+          if not isinstance(rules,list) or not 1<=len(rules)<=30000 or any(
+              not isinstance(rule,str) or len(rule)>253 or not re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule)
+              for rule in rules):
+              raise SystemExit('BY_POLICY_INVALID_DOMAIN_RULES')
+          print(json.dumps(rules,separators=(',',':')))
+          PYRULES
+          export BY_TEST_ROUTE_FILE="$work/rules.json"
           unset SSHPASS
           "$RUNNER_TEMP/by-browser/bin/python" -u - <<'PY'
           from collections import Counter
           from time import monotonic
           from urllib.parse import parse_qs, urlsplit
-          import json, shutil
+          import json, os, shutil
+          from pathlib import Path
           from playwright.sync_api import sync_playwright
 
           EDGE = '89.125.90.101'
           WATCH = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ'
-          DOMAINS = ('youtube.com', '*.youtube.com', 'youtubei.googleapis.com',
-                     '*.googlevideo.com', '*.ytimg.com')
-          ROUTE = '--host-resolver-rules=' + ','.join('MAP '+domain+' '+EDGE for domain in DOMAINS)
+          rules = set(json.loads(Path(os.environ['BY_TEST_ROUTE_FILE']).read_bytes()))
+          # The live BY resolver additionally maps the apex and all subdomains
+          # of Googlevideo before consulting the pinned policy.
+          rules.update(('googlevideo.com','*.googlevideo.com'))
+          ROUTE = '--host-resolver-rules=' + ','.join('MAP '+domain+' '+EDGE for domain in sorted(rules))
+          PUBLIC_HOSTS = {'www.youtube.com','m.youtube.com','youtubei.googleapis.com',
+                          'youtube.googleapis.com','jnn-pa.googleapis.com',
+                          'youtubeembeddedplayer.googleapis.com','play.google.com',
+                          'accounts.google.com','googleads.g.doubleclick.net',
+                          'www.google.com','www.gstatic.com','i.ytimg.com'}
+          def mapped(host):
+              return host in rules or any('*.'+host.split('.',i)[-1] in rules for i in range(1,host.count('.')+1))
+          print('VERIFIED_ACTIVE_BY_RULES='+str(len(rules)),flush=True)
+          print('KNOWN_YOUTUBE_DNS_MATCH '+json.dumps({h:mapped(h) for h in sorted(PUBLIC_HOSTS)}),flush=True)
           FIND_VIDEO = """() => {
               const video = document.querySelector('video');
               if (!video || video.closest('.ad-showing, .ad-interrupting')) return null;
@@ -59,6 +101,7 @@ jobs:
 
           def compare(playwright, mode, args, proxy=None):
               counts = Counter()
+              issuer = Counter()
               result = {'playback':False, 'media':{}, 'max_seconds':0.0, 'decoded_frames':0}
               browser = playwright.chromium.launch(executable_path=shutil.which('google-chrome'),
                                                   args=['--autoplay-policy=no-user-gesture-required', *args],
@@ -73,6 +116,10 @@ jobs:
                       resp = event['response']
                       url = urlsplit(resp['url'])
                       domain = url.hostname or ''
+                      if domain in PUBLIC_HOSTS:
+                          target='edge' if resp.get('remoteIPAddress')==EDGE else 'other'
+                          role='player' if url.path.startswith('/youtubei/v1/player') else 'aux'
+                          issuer[(domain,target,role,int(resp['status']))]+=1
                       if domain.endswith('.googlevideo.com'):
                           proto = resp.get('protocol', '')
                           wanted = ('h3', 'h2', 'http/1.1')
@@ -116,6 +163,8 @@ jobs:
                   except Exception:
                       pass
                   # Emit only classification, decoded counts, and HTTP statuses.
+                  result['observed_dependencies']={' '.join((host,target,role,str(status))):n
+                                                   for (host,target,role,status),n in sorted(issuer.items())}
                   result['media']={'_'.join((route,protocol,str(status),kind,ip_scope)):n for (route,protocol,status,kind,ip_scope),n in sorted(counts.items())}
               finally:
                   browser.close()
