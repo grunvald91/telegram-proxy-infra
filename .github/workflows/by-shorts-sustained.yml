@@ -1,4 +1,4 @@
-name: Verify the actual DE89 YouTube media egress
+name: Verify the actual DE89 QUIC media egress against Google
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Follow three controlled TCP connections and verify the live QUIC proxy source
+      - name: Observe only the QUIC relay outbound sockets during fixed public requests
         shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
@@ -20,77 +20,90 @@ jobs:
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python3 -m venv "$work/venv"
+          "$work/venv/bin/pip" -q --disable-pip-version-check install aioquic==1.2.0
+          umask 077
           sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 30 python3 -u -B -' <<'PY'
-          import hashlib, ipaddress, json, os, re, socket, ssl, subprocess
+            root@89.125.90.101 'timeout 32 python3 -u -B -' >"$work/socket-summary" <<'PY' &
+          import hashlib, ipaddress, json, os, re, socket, subprocess, time
           from pathlib import Path
           EDGE='89.125.90.101'
           RU='188.120.254.223'
           SAMPLES={'web':'www.youtube.com','player':'youtubei.googleapis.com',
                    'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
-          CTX=ssl.create_default_context()
-
-          def output(*args):
-              return subprocess.run(args,capture_output=True,text=True,timeout=8,check=True).stdout
-
-          def nginx_connections():
-              out=set()
-              for row in output('ss','-Htnp','state','established').splitlines():
-                  fields=row.split()
-                  if 'nginx' in row and len(fields)>=5:
-                      out.add((fields[2],fields[3]))
-              return out
-
-          def endpoint(text):
-              host,port=text.rsplit(':',1)
-              return ipaddress.ip_address(host.strip('[]').split('%',1)[0]),int(port)
-
-          for role,host in SAMPLES.items():
-              expected={ipaddress.ip_address(item[4][0])
-                        for item in socket.getaddrinfo(host,443,0,socket.SOCK_STREAM)}
-              before=nginx_connections()
-              with socket.create_connection((EDGE,443),timeout=5) as conn:
-                  with CTX.wrap_socket(conn,server_hostname=host) as stream:
-                      own_port=stream.getsockname()[1]
-                      latest=nginx_connections()-before
-                      local_peer=False
-                      observed=[]
-                      for our,their in latest:
-                          try:
-                              address,port=endpoint(their)
-                              local,local_port=endpoint(our)
-                          except ValueError:
-                              continue
-                          if port==15449 and address.is_loopback:
-                              local_peer=True
-                          if port!=443 or local_port in (443,15449,own_port):
-                              continue
-                          if address==ipaddress.ip_address(RU):
-                              route='RU188'
-                          elif address in expected:
-                              route='resolved_google_origin'
-                          elif address.is_global:
-                              route='other_public_endpoint'
-                          else:
-                              route='other_private_endpoint'
-                          observed.append({'route':route,'source_is_DE89':str(local)==EDGE})
-                      print('TCP_EGRESS',role,json.dumps({'tls':stream.version(),'local_google_proxy':local_peer,
-                            'new_nginx_outbounds':observed},sort_keys=True),flush=True)
-
+          def run(*cmd):
+              return subprocess.run(cmd,capture_output=True,text=True,check=True,timeout=4).stdout
           unit='mnebydns-de89-public-quic-20261115.service'
-          pid=output('systemctl','show','-p','MainPID','--value',unit).strip()
+          pid=run('systemctl','show','-p','MainPID','--value',unit).strip()
           assert pid.isdecimal() and int(pid)>0
           argv=Path('/proc/'+pid+'/cmdline').read_bytes().split(b'\0')
-          scripts=[Path(os.fsdecode(a)) for a in argv if a.endswith(b'/mnebydns-de89-public-quic-20261115.py')]
-          pinned_wrapper='aababd20e60e869480699615068cd58e39d92cd9edb0eae638b056bde63ad345'
-          pinned_parser='bde13ba42945a6489c7fdc235996ff9858961bde27e2881759dc24112122d46f'
-          relay=Path('/opt/mnebydns-youtube-quic-43612369808/relay.py')
-          print('QUIC_DE89_DIRECT_CODE',json.dumps({
-              'running_wrapper_matches_reviewed':len(scripts)==1 and
-                  hashlib.sha256(scripts[0].read_bytes()).hexdigest()==pinned_wrapper,
-              'relay_matches_reviewed':hashlib.sha256(relay.read_bytes()).hexdigest()==pinned_parser,
-              'public_udp_listener':any(EDGE+':443' in line and ('pid='+pid+',') in line
-                                        for line in output('ss','-Hlunp').splitlines())},sort_keys=True),flush=True)
+          scripts=[Path(os.fsdecode(a)) for a in argv if a.startswith((b'/opt/',b'/var/lib/mnebydns/')) and a.endswith(b'.py')]
+          for path in scripts[:2]:
+              if path.is_file() and path.stat().st_size<1_000_000 and re.fullmatch(r'[A-Za-z0-9._-]+',path.name):
+                  print('LIVE_RELAY_ENTRY',path.name,hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
+          expected={key:{item[4][0] for item in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_DGRAM)}
+                    for key,host in SAMPLES.items()}
+
+          def sockets():
+              result=set()
+              for row in run('ss','-Huanp').splitlines():
+                  if ('pid='+pid+',') not in row:
+                      continue
+                  fields=row.split()
+                  if len(fields)<6 or not fields[4].endswith(':443'):
+                      continue
+                  local=fields[3].rsplit(':',1)[0].strip('[]')
+                  remote=fields[4].rsplit(':',1)[0].strip('[]')
+                  try: ip=ipaddress.ip_address(remote)
+                  except ValueError: continue
+                  matches=tuple(sorted(key for key,addresses in expected.items() if remote in addresses))
+                  route='RU188' if remote==RU else 'google_origin' if matches else 'other_public' if ip.is_global else 'private'
+                  result.add((fields[3],fields[4],local==EDGE,route,matches))
+              return result
+
+          baseline=sockets()
+          print('QUIC_OBSERVER_ACTIVE',flush=True)
+          end=time.monotonic()+22
+          seen=set()
+          while time.monotonic()<end:
+              seen.update(sockets()-baseline)
+              time.sleep(.25)
+          for route,source,matches in sorted({(x[3],x[2],x[4]) for x in seen}):
+              count=sum((x[3],x[2],x[4])==(route,source,matches) for x in seen)
+              print('QUIC_OUTBOUND',json.dumps({'route':route,'source_is_DE89':source,
+                    'sample_roles':matches,'count':count},sort_keys=True),flush=True)
+          print('QUIC_OBSERVER_COMPLETE',flush=True)
           PY
+          observer=$!
+          for n in {1..18}; do
+            grep -Fxq QUIC_OBSERVER_ACTIVE "$work/socket-summary" && break
+            kill -0 "$observer" 2>/dev/null || break
+            sleep 1
+          done
+          grep -Fxq QUIC_OBSERVER_ACTIVE "$work/socket-summary"
+          "$work/venv/bin/python" -u - <<'PY'
+          import asyncio
+          from aioquic.asyncio.client import connect
+          from aioquic.h3.connection import H3_ALPN
+          from aioquic.quic.configuration import QuicConfiguration
+          SAMPLES={'web':'www.youtube.com','player':'youtubei.googleapis.com',
+                   'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
+          async def probe(label,host):
+              cfg=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,server_name=host,idle_timeout=7)
+              try:
+                  async with asyncio.timeout(7):
+                      async with connect('89.125.90.101',443,configuration=cfg):
+                          print('PUBLIC_QUIC_TLS',label,'verified',flush=True)
+                          await asyncio.sleep(3)
+              except Exception as error:
+                  print('PUBLIC_QUIC_TLS',label,type(error).__name__,flush=True)
+          async def main():
+              await asyncio.gather(*(probe(label,host) for label,host in SAMPLES.items()))
+          asyncio.run(main())
+          PY
+          wait "$observer"
+          grep -E '^(LIVE_RELAY_ENTRY |QUIC_OUTBOUND |QUIC_OBSERVER_COMPLETE)' "$work/socket-summary"
