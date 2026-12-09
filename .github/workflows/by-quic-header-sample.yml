@@ -1,4 +1,4 @@
-name: Classify live DE89 QUIC headers without saving packets
+name: Classify DE89 QUIC Initial parsing without saving packets
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -23,14 +23,15 @@ jobs:
           sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 125 python3 -u -B -' <<'PY'
+            root@89.125.90.101 'timeout 185 python3 -u -B -' <<'PY'
           from collections import Counter
           import ctypes as C
-          import ipaddress,json,re,socket,struct,subprocess,time
+          import importlib.util,ipaddress,json,os,re,socket,struct,subprocess,sys,time
+          from pathlib import Path
           
           DE='89.125.90.101'
           UNIT='mnebydns-de89-public-quic-20261115.service'
-          DURATION=85
+          DURATION=140
           class Insn(C.Structure):
               _fields_=[('code',C.c_ushort),('jt',C.c_ubyte),('jf',C.c_ubyte),('k',C.c_uint32)]
           class Program(C.Structure):
@@ -39,7 +40,7 @@ jobs:
               # IPv4 destination address and UDP destination port; reject noninitial IP fragments.
               rows=[(0x20,0,0,16),(0x15,0,6,int(ipaddress.IPv4Address(DE))),
                     (0x28,0,0,6),(0x45,4,0,8191),(0xb1,0,0,0),
-                    (0x48,0,0,2),(0x15,0,1,443),(0x06,0,0,54),(0x06,0,0,0)]
+                    (0x48,0,0,2),(0x15,0,1,443),(0x06,0,0,8220),(0x06,0,0,0)]
               ins=(Insn*len(rows))(*(Insn(*row) for row in rows))
               p=Program(len(rows),ins)
               libc=C.CDLL(None,use_errno=True)
@@ -52,6 +53,23 @@ jobs:
               if not re.fullmatch(r'[0-9a-f]{32}',ident):
                   raise ValueError('missing active invocation')
               return ident
+          def running_parser():
+              pid=run('systemctl','show','-p','MainPID','--value',UNIT).strip()
+              if not pid.isdigit() or pid=='0':
+                  raise ValueError('missing running relay')
+              argv=(Path('/proc')/pid/'cmdline').read_bytes().split(b'\0')
+              launch=[Path(os.fsdecode(a)) for a in argv if
+                      re.fullmatch(rb'/opt/\.mnebydns-de89-quic-canary\.[a-z0-9_]{8}/public\.py',a)]
+              if len(launch)!=1:
+                  raise ValueError('not an accepted canary')
+              src=launch[0].parent/'relay.py'
+              if src.is_symlink() or src.stat().st_uid!=0 or not (src.parent/'accepted').is_file():
+                  raise ValueError('unexpected relay source')
+              spec=importlib.util.spec_from_file_location('de89_running_relay',src)
+              module=importlib.util.module_from_spec(spec)
+              sys.modules[spec.name]=module
+              spec.loader.exec_module(module)
+              return module
           def counters(ident):
               text=run('journalctl','--no-pager','-q','-o','cat','-n','24','_SYSTEMD_INVOCATION_ID='+ident)
               keys={'admitted','rx','rejected','unreadable_initial','pending_expired','expired','resolve_error','socket_error','overflow'}
@@ -77,6 +95,7 @@ jobs:
           def main():
               before_id=invocation()
               before=counters(before_id)
+              parser=running_parser()
               agg=Counter()
               initial_ports=set()
               short_seen={}
@@ -87,9 +106,11 @@ jobs:
                   end=time.monotonic()+DURATION
                   print('HEADER_SAMPLE_STARTED',flush=True)
                   while time.monotonic()<end:
-                      try: h=sock.recv(54)
+                      try: header=sock.recv(54,socket.MSG_PEEK)
                       except TimeoutError: continue
-                      result=classify(h)
+                      result=classify(header)
+                      is_initial=result is not None and result[0]=='initial'
+                      h=sock.recv(8220 if is_initial else 54)
                       if result is None: continue
                       kind,prefix=result
                       agg[kind]+=1
@@ -101,6 +122,11 @@ jobs:
                       key=(addr,port)
                       if kind=='initial':
                           initial_ports.add(key)
+                          packet=h[ihl+8:]
+                          if not packet[0]&64:
+                              agg['initial_fixed_bit_clear']+=1
+                          crypto=parser.initial_crypto_fragments(packet)
+                          agg['initial_crypto_recognized' if crypto else 'initial_crypto_not_recognized']+=1
                       elif kind=='short':
                           agg['short_at_port_without_initial_in_sample']+=key not in initial_ports
                           token=(addr,prefix)
