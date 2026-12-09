@@ -1,21 +1,21 @@
-name: BY video live aggregate transport counters
+name: Observe aggregate Smart DNS transport during a paired owner test
 on:
   push:
-    branches: [diag/by-shorts-20261208]
+    branches: [diag/by-youtube-browser-playback-20261209]
     paths: [.github/workflows/by-live-transport-observe.yml]
 permissions:
   contents: read
 jobs:
   observe:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 6
     env:
       DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Observe aggregate network counters for four minutes
+      - name: Observe only aggregate counters for the paired playback test
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -23,7 +23,7 @@ jobs:
           SSHPASS="$DE_PASS" sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
             -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 260 python3 -u -B -' <<'PY'
+            root@89.125.90.101 'timeout 250 python3 -u -B -' <<'PY'
           import subprocess,time,datetime,re
           def cmd(*a):
               p=subprocess.run(a,capture_output=True,text=True,timeout=4)
@@ -47,16 +47,26 @@ jobs:
               return len(values),sum(int(x[0]) for x in values),sum(int(x[1]) for x in values)
           def stamp():
               return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
-          keys=('TcpInSegs','TcpOutSegs','TcpRetransSegs','TcpExtTCPTimeouts','TcpExtTCPAbortOnTimeout','UdpInDatagrams','UdpOutDatagrams','UdpInErrors','UdpRcvbufErrors','UdpSndbufErrors','UdpNoPorts')
-          a=stats();b=relay()
+          keys=('TcpRetransSegs','TcpExtTCPTimeouts','UdpNoPorts')
+          def observe_window(phase,seconds):
+              a,b=stats(),relay()
+              first=queues()
+              started=stamp()
+              time.sleep(seconds)
+              c,d=stats(),relay()
+              delta={k:c[k]-a[k] for k in keys if k in a and k in c and c[k]>=a[k]}
+              rdelta={k:d[k]-b[k] for k in d if k in b and k!='youtube_quic_de-public_active' and d[k]>=b[k]}
+              print('PHASE',phase,started,stamp(),'transport_delta',delta,'relay_delta',rdelta,
+                    'tcp_current_recvq_sendq_start',first,'tcp_current_recvq_sendq_end',queues(),flush=True)
+          start_at=1796806415
+          if time.time()>start_at+5:
+              raise SystemExit('MISSED_OWNER_TEST_WINDOW')
+          print('WAITING_FOR_PAIRED_TEST_UTC',datetime.datetime.fromtimestamp(start_at,datetime.timezone.utc).isoformat(),flush=True)
+          time.sleep(max(0,start_at-time.time()))
           print('OBSERVATION_STARTED_UTC',stamp(),flush=True)
-          t=time.monotonic()
-          for i in range(24):
-              time.sleep(max(0,t+(i+1)*10-time.monotonic()))
-              c=stats();d=relay();q=queues()
-              delta={k:c[k]-a[k] for k in keys if k in a and k in c}
-              rdelta={k:d[k]-b[k] for k in d if k in b and k!='youtube_quic_de-public_active'}
-              print('SAMPLE',stamp(),'tcp_udp_delta',delta,'relay_delta',rdelta,'active',d.get('youtube_quic_de-public_active'),'tcp_sessions_recvq_sendq',q,flush=True)
-              a,b=c,d
+          observe_window('baseline',20)
+          observe_window('profile_only',40)
+          time.sleep(20)
+          observe_window('profile_and_vpn',40)
           print('OBSERVATION_FINISHED_UTC',stamp(),flush=True)
           PY
