@@ -1,4 +1,4 @@
-name: Compare the reported YouTube Short across the current DE89 paths
+name: Check complete mobile playback of the reported YouTube Short
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -17,7 +17,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/by-browser"
           "$RUNNER_TEMP/by-browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
-      - name: Compare the exact Short through BY QUIC, BY TCP and the full DE89 egress
+      - name: Play the exact Short in mobile Chrome and compare QUIC with TCP
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         shell: bash
@@ -116,11 +116,12 @@ jobs:
               failures=Counter()
               transferred=0
               video_requests=set()
+              transport_details=Counter()
               current={}
               browser=playwright.chromium.launch(executable_path=shutil.which('google-chrome'),
                   args=['--autoplay-policy=no-user-gesture-required',*args],proxy=proxy)
               try:
-                  ctx=browser.new_context(locale='en-US')
+                  ctx=browser.new_context(locale='en-US',**playwright.devices['Pixel 7'])
                   page=ctx.new_page()
                   wire=ctx.new_cdp_session(page)
                   wire.send('Network.enable')
@@ -143,6 +144,17 @@ jobs:
                       ip=parse_qs(u.query).get('ip')
                       affinity='de89' if ip==[EDGE] else 'different' if ip else 'empty'
                       status[endpoint+'_'+transport+'_'+str(code)+'_'+affinity]+=1
+                      headers={k.lower():str(value) for k,value in resp.get('headers',{}).items()}
+                      media_type=headers.get('content-type','').split(';',1)[0].lower()
+                      if media_type.startswith(('video/','audio/')):
+                          kind='media'
+                      elif media_type.startswith('text/'):
+                          kind='text'
+                      elif not media_type:
+                          kind='missing'
+                      else:
+                          kind='other'
+                      transport_details[transport+'_'+str(code)+'_'+kind+('_partial' if 'content-range' in headers else '')]+=1
                       current[event['requestId']]=code
 
                   def observe_finish(event):
@@ -165,7 +177,7 @@ jobs:
                       consent=page.get_by_role('button',name='Reject all',exact=True)
                       if consent.count() and consent.first.is_visible():
                           consent.first.click(timeout=5_000)
-                      deadline=monotonic()+31
+                      deadline=monotonic()+57
                       while monotonic()<deadline:
                           try:
                               state=page.evaluate(INSPECT,CLIP)
@@ -181,7 +193,7 @@ jobs:
                                   duration=state.get('duration',0)
                                   if duration:
                                       result['duration']=round(duration,2)
-                                  threshold=min(8,duration*.8) if duration else 8
+                                  threshold=max(0.1,duration-1.0) if duration else 28
                                   if state['seconds']>=threshold and state['frames']>=12:
                                       result['played']=True
                                       break
@@ -195,6 +207,7 @@ jobs:
                       result['probe_error']=type(error).__name__
                   result['media']=dict(sorted(status.items()))
                   result['media_request_count']=len(video_requests)
+                  result['transport_details']=dict(sorted(transport_details.items()))
                   result['media_bytes_completed']=transferred
                   result['media_errors']=dict(sorted(failures.items()))
                   print(label+' '+json.dumps(result,sort_keys=True),flush=True)
@@ -206,10 +219,9 @@ jobs:
               raise SystemExit('CHROME_UNAVAILABLE_ON_RUNNER')
           print('VERIFIED_ACTIVE_BY_RULES='+str(len(domains)),flush=True)
           with sync_playwright() as pw:
-              by=browser_case(pw,'BY_SHORT_DEFAULT',SHORT,[ROUTE])
-              browser_case(pw,'BY_SHORT_TCP',SHORT,[ROUTE,'--disable-quic'])
-              browser_case(pw,'DE_FULL_EGRESS_SHORT',SHORT,['--disable-quic'],
-                           proxy={'server':'socks5://127.0.0.1:18089'})
-              if not by['played']:
-                  browser_case(pw,'BY_WATCH_DEFAULT',WATCH,[ROUTE])
+              by=browser_case(pw,'MOBILE_BY_SHORT_DEFAULT',SHORT,[ROUTE])
+              tcp=browser_case(pw,'MOBILE_BY_SHORT_TCP',SHORT,[ROUTE,'--disable-quic'])
+              if not by['played'] and not tcp['played']:
+                  browser_case(pw,'MOBILE_DE_FULL_EGRESS',SHORT,['--disable-quic'],
+                               proxy={'server':'socks5://127.0.0.1:18089'})
           PY
