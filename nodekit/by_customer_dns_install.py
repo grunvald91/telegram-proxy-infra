@@ -225,6 +225,7 @@ def install_de(stage):
     on_host(DE)
     need(active('mnebydns-by-dot.service') and active('mnebydns-personal-sni-stream.service'),
          'existing_german_dns_unavailable')
+    print('BY_DNS_DE_STAGE=EXISTING_EDGE_VERIFIED',flush=True)
     env = prop('mnebydns-by-dot.service','Environment')
     match = re.search(r'(?:^| )MNEBYDNS_BY_ROUTE_POLICY_FILE=([^ ]+)',env)
     digest = re.search(r'(?:^| )MNEBYDNS_BY_ROUTE_POLICY_SHA256=([a-f0-9]{64})(?: |$)',env)
@@ -244,6 +245,7 @@ def install_de(stage):
         need(found,'existing_german_tls_missing')
         key_path=found[1]
     need(Path(key_path).is_file() and not Path(key_path).is_symlink(),'existing_german_key_missing')
+    print('BY_DNS_DE_STAGE=TLS_AND_POLICY_VERIFIED',flush=True)
     node = OWNER/'source/.by-node22'
     need(run(str(node),'--version').strip()==b'v22.16.0','existing_node_changed')
     for _ in range(12):
@@ -252,6 +254,7 @@ def install_de(stage):
         time.sleep(1)
     else:
         raise Blocked('encrypted_meter_transport_not_ready')
+    print('BY_DNS_DE_STAGE=LOOPBACK_METER_PRESENT',flush=True)
     DE_ROOT.mkdir(mode=0o755,exist_ok=True)
     need(not DE_ROOT.is_symlink() and DE_ROOT.stat().st_uid==0,'untrusted_de_dir')
     immutable(DE_ROOT/'meter.dsn',trusted(stage/'meter.dsn',256))
@@ -269,6 +272,12 @@ def install_de(stage):
             os.rename(target,source)
         finally:
             if target.exists(): shutil.rmtree(target)
+    need(source.is_dir() and not source.is_symlink() and source.stat().st_uid==0,
+         'german_release_source_unsafe')
+    # The source contains only reviewed application code and public npm
+    # dependencies. The credential is outside it and remains root-only.
+    run('chmod','-R','a+rX',str(source))
+    print('BY_DNS_DE_STAGE=SOURCE_READABLE_BY_SERVICE',flush=True)
     wrapper = DE_ROOT/'start'
     immutable(wrapper,(f'#!/bin/sh\nset -eu\n'
         'export MNEBYDNS_BY_TLS_KEY_FILE="$CREDENTIALS_DIRECTORY/tls-key"\n'
@@ -309,7 +318,19 @@ UMask=0077
 WantedBy=multi-user.target
 """.encode(),0o644)
     run('systemctl','daemon-reload')
-    run('systemctl','enable','--now',DE_SERVICE,timeout=35)
+    print('BY_DNS_DE_STAGE=STARTING_SCOPED_SERVICE',flush=True)
+    try:
+        run('systemctl','enable','--now',DE_SERVICE,timeout=35)
+    except subprocess.CalledProcessError:
+        info=run('journalctl','-u',DE_SERVICE,'-n','16','--no-pager','-o','cat').decode(errors='replace')
+        reasons={'Failed to set up credentials':'credential_setup',
+                 'Failed at step USER':'dynamic_user',
+                 'Failed at step EXEC':'service_executable',
+                 'could not be found':'missing_unit_dependency'}
+        print('BY_DNS_DE_SERVICE_FAILURE='+next((v for k,v in reasons.items() if k in info),'systemd_start'),
+              flush=True)
+        raise
+    print('BY_DNS_DE_STAGE=SCOPED_SERVICE_STARTED',flush=True)
     for _ in range(10):
         if active(DE_SERVICE) and f'127.0.0.1:{DE_PORT}' in run('ss','-H','-ltn','sport = :'+str(DE_PORT)).decode():
             break
@@ -317,6 +338,7 @@ WantedBy=multi-user.target
     else:
         raise Blocked('paid_german_listener_not_ready')
 
+    print('BY_DNS_DE_STAGE=REGISTERING_SNI_ALIAS',flush=True)
     original = trusted(NGINX,100000)
     text = original.decode()
     alias = f'    "~^by-[a-z0-9]{{12}}[.]by[.]mnebyvpn[.]site$" 127.0.0.1:{DE_PORT};\n'
@@ -429,5 +451,10 @@ if __name__=='__main__':
             {'controller':install_controller,'de-transport':install_de_transport,
              'start-transport':start_transport,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi}[sys.argv[1]](stage)
     except (OSError,ValueError,TypeError,subprocess.SubprocessError) as error:
-        print('BY_DNS_INSTALL_BLOCKED='+(str(error) if isinstance(error,Blocked) else type(error).__name__),file=sys.stderr)
+        label=str(error) if isinstance(error,Blocked) else type(error).__name__
+        if isinstance(error,subprocess.CalledProcessError):
+            binary=Path(error.cmd[0]).name
+            if re.fullmatch(r'[A-Za-z0-9._-]+',binary):
+                label+='_'+binary
+        print('BY_DNS_INSTALL_BLOCKED='+label,file=sys.stderr)
         sys.exit(2)
