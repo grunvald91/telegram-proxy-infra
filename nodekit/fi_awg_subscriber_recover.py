@@ -36,11 +36,12 @@ def property_value(prop):
     return call("systemctl", "show", "-p", prop, "--value", UNIT)
 
 
-def protected_file(path, mode):
+def protected_file(path, mode, phase):
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
-            and stat.S_IMODE(meta.st_mode) == mode and meta.st_nlink == 1
-            and 0 < meta.st_size < 125000, "file_metadata")
+            and (mode is None or stat.S_IMODE(meta.st_mode) == mode)
+            and not meta.st_mode & 0o022 and meta.st_nlink == 1
+            and 0 < meta.st_size < 125000, phase)
     return path.read_bytes()
 
 
@@ -59,12 +60,12 @@ def start_worker():
             property_value("DropInPaths") == str(DROPIN) and
             property_value("WorkingDirectory") == str(RELEASE),
             "systemd_release")
-    base = protected_file(BASE, 0o644)
+    base = protected_file(BASE, None, "unit_file_metadata")
     for line in (b"ConditionPathExists=" + bytes(APPROVAL),
                  b"EnvironmentFile=" + bytes(WORKER), b"ProtectSystem=strict",
                  b"NoNewPrivileges=yes", b"IPAddressDeny=any"):
         require(base.count(line) == 1, "systemd_unit")
-    override = protected_file(DROPIN, 0o644)
+    override = protected_file(DROPIN, 0o644, "dropin_file_metadata")
     require(override.count(bytes(RELEASE)) == 2, "systemd_override")
     exec_start = property_value("ExecStart")
     worker_path = str(RELEASE / next(iter(SOURCE)))
@@ -72,7 +73,7 @@ def start_worker():
             "argv[]=" + NODE + " --experimental-strip-types " + worker_path in exec_start,
             "systemd_execution")
     for path, digest in SOURCE.items():
-        raw = protected_file(RELEASE / path, 0o600)
+        raw = protected_file(RELEASE / path, 0o600, "source_file_metadata")
         header = f"blob {len(raw)}\0".encode()
         require(hashlib.sha1(header + raw).hexdigest() == digest, "approved_source")
     require((RELEASE / "node_modules/pg/package.json").is_file() and
@@ -94,7 +95,7 @@ def start_worker():
             "signed_pool_and_release")
     print("FI_AWG_SUB_RECOVERY=FRESH_SIGNED_POOL", flush=True)
 
-    require(protected_file(APPROVAL, 0o600) == MARKER, "owner_marker")
+    require(protected_file(APPROVAL, 0o600, "approval_file_metadata") == MARKER, "owner_marker")
     require(WANTS.is_symlink() and WANTS.resolve(strict=True) == BASE, "existing_boot_link")
     state = property_value("ActiveState")
     result = property_value("Result")
