@@ -31,6 +31,7 @@ OWNER = Path('/var/lib/mnebydns/by-de89-owner-v1')
 DE_ROOT = Path('/var/lib/mnebydns/by-de89-customers-v1')
 DE_SERVICE = 'mnebydns-by-de-customer.service'
 FI_SERVICE = 'mnebyvpn-fi-dns-country.service'
+FI_SOCKET = 'mnebyvpn-fi-public-dot.socket'
 FI_OVERRIDE = ROOT / (FI_SERVICE + '.d') / '20-customer-runtime.conf'
 FI_ROOT = Path('/opt/mnebyvpn-fi-dns-customers-by-v1')
 FI_STATE = Path('/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth')
@@ -376,11 +377,13 @@ def install_fi(stage):
     if old==FI_ROOT:
         need(active(FI_SERVICE),'retained_finnish_alias_not_ready')
         immutable(FI_MARKER,marker)
+        run('systemctl','start',FI_SOCKET,timeout=35)
+        need(active(FI_SOCKET),'finnish_public_dot_socket_inactive')
         print('BY_DNS_FI=PAID_LISTENER_READY',flush=True)
         return
     need(re.fullmatch(r'/opt/mnebyvpn-fi-dns-customers-v(?:1|2-[a-f0-9]{12})',str(old)),
          'unexpected_finnish_runtime')
-    need(active(FI_SERVICE) and active('mnebyvpn-fi-public-dot.socket'),'existing_finnish_dns_unavailable')
+    need(active(FI_SERVICE) and active(FI_SOCKET),'existing_finnish_dns_unavailable')
     need(trusted(FI_STATE/'customer-dataplane.enable',64)==b'fi-dns-customer-v1\n',
          'finnish_customer_gate_closed')
     need(override.count(bytes(old))==2 and b'ExecStart=/usr/bin/python3 ' in override,
@@ -415,11 +418,16 @@ def install_fi(stage):
             time.sleep(1)
         else:
             raise Blocked('finnish_alias_listener_not_ready')
+        # BindsTo normally stops the existing public socket when replacing
+        # its resolver. Restore that committed listener after loopback health.
+        run('systemctl','start',FI_SOCKET,timeout=35)
+        need(active(FI_SOCKET),'finnish_public_dot_socket_inactive')
     except BaseException:
         write(FI_OVERRIDE,override,stat.S_IMODE(FI_OVERRIDE.stat().st_mode))
         FI_MARKER.unlink(missing_ok=True)
         run('systemctl','daemon-reload')
         run('systemctl','restart',FI_SERVICE,timeout=48)
+        run('systemctl','start',FI_SOCKET,timeout=35)
         raise
     print('BY_DNS_FI=PAID_LISTENER_READY',flush=True)
 
@@ -444,17 +452,69 @@ def disable_fi(_stage):
     print('BY_DNS_FI=ALIAS_DISABLED',flush=True)
 
 
+def resume_de(_stage):
+    on_host(DE)
+    need(active(DE_SERVICE) and active('mnebydns-personal-sni-stream.service'),
+         'verified_german_service_inactive')
+    current=trusted(NGINX,100000)
+    prepared=trusted(DE_ROOT/'candidate.nginx',100000)
+    base=trusted(DE_ROOT/'before.nginx',100000)
+    alias=f'    "~^by-[a-z0-9]{{12}}[.]by[.]mnebyvpn[.]site$" 127.0.0.1:{DE_PORT};\n'.encode()
+    need(prepared.count(alias)==1 and prepared.replace(alias,b'')==base,
+         'tested_german_mapping_drift')
+    need(current in (base,prepared),'german_sni_changed_concurrently')
+    run('nginx','-t','-c',str(DE_ROOT/'candidate.nginx'))
+    if current!=prepared:
+        mode=stat.S_IMODE(NGINX.stat().st_mode)
+        try:
+            write(NGINX,prepared,mode)
+            run('nginx','-s','reload','-c',str(NGINX))
+        except BaseException:
+            write(NGINX,current,mode)
+            run('nginx','-s','reload','-c',str(NGINX))
+            raise
+    print('BY_DNS_DE=VERIFIED_PAID_ROUTE_RESTORED',flush=True)
+
+
+def retire_fixture(_stage):
+    on_host(CONTROLLER)
+    # This provider name is used only by the release canary. Preserve any
+    # accounting or provisioning records linked by production background jobs.
+    safe_filter = """o.provider='by_dns_release_canary' AND o.product='smart_dns'
+        AND o.amount_minor=0 AND o.created_at>timestamptz '2026-12-09 15:20:00 UTC'
+        AND a.telegram_user_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM public.verified_payment_events v WHERE v.order_id=o.id)"""
+    need(sql(f"""BEGIN;
+      CREATE TEMP TABLE closed_by_fixture ON COMMIT DROP AS
+      SELECT e.id AS entitlement_id,o.id AS order_id FROM public.orders o
+      JOIN public.accounts a ON a.id=o.account_id
+      JOIN public.entitlements e ON e.source_order_id=o.id AND e.account_id=a.id
+      WHERE {safe_filter} AND e.product='smart_dns';
+      UPDATE public.entitlements e SET state='CANCELLED'
+        FROM closed_by_fixture g WHERE e.id=g.entitlement_id AND e.state='ACTIVE';
+      UPDATE public.orders o SET state='CANCELLED'
+        FROM closed_by_fixture g WHERE o.id=g.order_id AND o.state='PAID';
+      UPDATE public.personal_dns_credentials c SET revoked_at=COALESCE(c.revoked_at,clock_timestamp())
+        FROM closed_by_fixture g WHERE c.entitlement_id=g.entitlement_id;
+      UPDATE public.fi_dns_regional_credentials c SET revoked_at=COALESCE(c.revoked_at,clock_timestamp())
+        FROM closed_by_fixture g WHERE c.entitlement_id=g.entitlement_id;
+      SELECT CASE WHEN count(*)>=1 THEN 'CANCELLED' ELSE 'NOT_FOUND' END FROM closed_by_fixture;
+      COMMIT;""")=='CANCELLED','expired_synthetic_fixture_not_retired')
+    print('BY_DNS_CONTROLLER=SYNTHETIC_ORDER_CANCELLED',flush=True)
+
+
 if __name__=='__main__':
     os.umask(0o077)
     try:
-        need(len(sys.argv)==3 and sys.argv[1] in ('controller','de-transport','start-transport','de','fi','disable-de','disable-fi'),'invalid_stage_mode')
+        need(len(sys.argv)==3 and sys.argv[1] in ('controller','de-transport','start-transport','de','fi','disable-de','disable-fi','resume-de','retire-fixture'),'invalid_stage_mode')
         stage=Path(sys.argv[2])
         need(stage.resolve()==stage and stage.parent==Path('/run') and
              re.fullmatch(r'by-customer-dns-[0-9]+-[0-9]+',stage.name),'invalid_stage_path')
         with open('/run/lock/mnebyvpn-by-customer-dns.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             {'controller':install_controller,'de-transport':install_de_transport,
-             'start-transport':start_transport,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi}[sys.argv[1]](stage)
+             'start-transport':start_transport,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi,
+             'resume-de':resume_de,'retire-fixture':retire_fixture}[sys.argv[1]](stage)
     except (OSError,ValueError,TypeError,subprocess.SubprocessError) as error:
         label=str(error) if isinstance(error,Blocked) else type(error).__name__
         if isinstance(error,subprocess.CalledProcessError):

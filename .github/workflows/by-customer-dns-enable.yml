@@ -1,0 +1,188 @@
+name: Enable the verified Belarus profiles in paid Smart DNS delivery
+"on":
+  push:
+    branches: [ops/by-customer-dns-delivery-20261209]
+    paths: ['.github/workflows/by-customer-dns-enable.yml', 'scripts/mnebyvpn-enable-belarus-dns-delivery.sh']
+permissions: {contents: read, actions: read}
+concurrency:
+  group: mnebyvpn-auto-public-deploy
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 7f5a433ed1f2ba12bc2d66accbf8a43335681efe
+          path: app
+          persist-credentials: false
+      - name: Require exact green main source CI and live paid-node proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          sha=$(git -C app rev-parse HEAD)
+          test "$sha" = 7f5a433ed1f2ba12bc2d66accbf8a43335681efe
+          gh api repos/grunvald91/Mnebyvpn/actions/runs/48334150702 \
+            --jq '[.head_sha,.head_branch,.event,.conclusion]|join(" ")' \
+            | grep -Fx "$sha main push success" >/dev/null
+          gh api repos/grunvald91/telegram-proxy-infra/actions/runs/48335491325 \
+            --jq '[.head_sha,.head_branch,.conclusion]|join(" ")' \
+            | grep -Fx '40b9266197f59ffe6b04a67e92ba79fad20aa324 feat/by-customer-dns-20261209 failure' >/dev/null
+          gh api repos/grunvald91/telegram-proxy-infra/actions/jobs/148415272665/logs > "$RUNNER_TEMP/by-live-proof.log"
+          grep -E 'Z BY_DNS_EXTERNAL=DE_AND_FI_PAID;YOUTUBE_COUNTRY_ADDRESSES=PASS;ONE_QUOTA=2/2[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" >/dev/null
+          grep -E 'Z BY_DNS_EXTERNAL=DE_AND_FI_REVOCATION_PASS[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" >/dev/null
+          grep -E 'Z BY_DNS_(FI|DE)=ALIAS_DISABLED[[:space:]]*$' "$RUNNER_TEMP/by-live-proof.log" | awk 'END {exit NR!=2}'
+          rm -f -- "$RUNNER_TEMP/by-live-proof.log"
+          bash -n scripts/mnebyvpn-enable-belarus-dns-delivery.sh scripts/mnebyvpn-stage-install.sh \
+            scripts/mnebyvpn-auto-web-promote.sh scripts/mnebyvpn-main-bot-promote.sh
+      - name: Retire the expired fixture and restore the verified ingress configuration
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ -n "$RU_PASSWORD" && -n "$FI_PASSWORD" && "$FI_USER" == root ]] || exit 2
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/by-customer-dns"
+          mkdir -m 0700 "$work"
+          cat > "$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            ServerAliveInterval 10
+            ServerAliveCountMax 3
+            LogLevel ERROR
+          CFG
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller \
+            'cat /root/mnebyvpn-controller/fi-known_hosts' > "$work/fi-known"
+          [[ "$(wc -l < "$work/fi-known")" == 1 ]] || exit 2
+          grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/]+={0,2}$' "$work/fi-known"
+          cat > "$work/fi.cfg" <<CFG
+          Host fi-node
+            HostName 217.11.167.91
+            User root
+            UserKnownHostsFile $work/fi-known
+            HostKeyAlias fi.mnebyvpn.site
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            ServerAliveInterval 10
+            ServerAliveCountMax 3
+            LogLevel ERROR
+          CFG
+          fi_node(){ SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F "$work/fi.cfg" fi-node "$@"; }
+          [[ -n "$DE_PASSWORD" ]]
+          cat > "$work/de.cfg" <<CFG
+          Host de-node
+            HostName 89.125.90.101
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PreferredAuthentications password
+            PubkeyAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          de(){ SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F "$work/de.cfg" de-node "$@"; }
+          stage="/run/by-customer-dns-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$stage" =~ ^/run/by-customer-dns-[0-9]+-[0-9]+$ ]]
+          cleanup(){
+            if [[ "$stage" =~ ^/run/by-customer-dns-[0-9]+-[0-9]+$ ]]; then
+              ru "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+              de "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+              fi_node "rm -rf -- '$stage'" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          ru "umask 077; mkdir -m 0700 '$stage'"
+          de "umask 077; mkdir -m 0700 '$stage'"
+          fi_node "umask 077; mkdir -m 0700 '$stage'"
+          SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ru.cfg" nodekit/by_customer_dns_install.py "ru-controller:$stage/"
+          SSHPASS="$DE_PASSWORD" sshpass -e scp -F "$work/de.cfg" nodekit/by_customer_dns_install.py "de-node:$stage/"
+          SSHPASS="$FI_PASSWORD" sshpass -e scp -F "$work/fi.cfg" nodekit/by_customer_dns_install.py "fi-node:$stage/"
+          ru "timeout 45s python3 '$stage/by_customer_dns_install.py' retire-fixture '$stage'"
+          de "timeout 45s python3 '$stage/by_customer_dns_install.py' resume-de '$stage'"
+          fi_node "timeout 55s python3 '$stage/by_customer_dns_install.py' fi '$stage'"
+          PYTHONPATH=nodekit python3 - <<'PY'
+          import secrets
+          from fi_external_customer_e2e import denied
+          label="by-"+secrets.token_hex(6)
+          for suffix in (".by.mnebyvpn.site",".fi.mnebyvpn.site"):
+              if not denied(label+suffix,"example.com"):
+                  raise SystemExit("Unexpected public authorization")
+          print("BY_DNS_PUBLIC=TLS_VERIFIED_AND_UNKNOWN_DENIED")
+          PY
+      - name: Use the existing verified web and bot promotion entry points
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          if ! command -v sshpass >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          fi
+          sha=$(git -C app rev-parse HEAD)
+          stage="/run/by-dns-delivery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$stage" =~ ^/run/by-dns-delivery-[0-9]+-[0-9]+$ ]]
+          test -n "$RU_PASSWORD"
+          export SSHPASS="$RU_PASSWORD"
+          target=root@188.120.254.223
+          options=(-F /dev/null -o CheckHostIP=yes -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes
+            -o ControlMaster=no -o PubkeyAuthentication=no
+            -o PreferredAuthentications=password -o ConnectTimeout=15 -o LogLevel=ERROR)
+          sshpass -e ssh -T "${options[@]}" "$target" "umask 077; mkdir -m 0700 '$stage'"
+          trap 'sshpass -e ssh -T "${options[@]}" "$target" "rm -rf -- '\''$stage'\''" >/dev/null 2>&1 || true' EXIT
+          tar -czf "$RUNNER_TEMP/by-app.tar.gz" --exclude=.git -C app .
+          sshpass -e scp "${options[@]}" "$RUNNER_TEMP/by-app.tar.gz" "$target:$stage/source.tar.gz"
+          sshpass -e scp "${options[@]}" scripts/mnebyvpn-enable-belarus-dns-delivery.sh \
+            scripts/mnebyvpn-stage-install.sh scripts/mnebyvpn-auto-web-promote.sh \
+            scripts/mnebyvpn-main-bot-promote.sh "$target:$stage/"
+          sshpass -e ssh -T "${options[@]}" "$target" \
+            "timeout 760s bash '$stage/mnebyvpn-enable-belarus-dns-delivery.sh' '$stage' '$sha'"
