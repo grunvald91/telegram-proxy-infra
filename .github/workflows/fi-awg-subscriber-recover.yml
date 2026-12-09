@@ -1,0 +1,46 @@
+name: Restore the approved FI VPN subscription worker
+on:
+  push:
+    branches: [ops/fi-awg-subscriber-recovery-20261209]
+    paths:
+      - .github/workflows/fi-awg-subscriber-recover.yml
+      - nodekit/fi_awg_subscriber_recover.py
+permissions:
+  contents: read
+concurrency: fi-awg-subscriber-recovery
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore only the approved RU188 subscription worker
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/fi-awg-subscriber-recover.py"
+          sed '/^if __name__=="__main__":/,$d' nodekit/fi_awg_subscription_runtime_inventory.py > "$bundle"
+          cat nodekit/fi_awg_subscriber_recover.py >> "$bundle"
+          python3 -m py_compile "$bundle"
+          test -n "$RU_PASSWORD"
+          if ! command -v sshpass >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          fi
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T \
+            -o HostKeyAlgorithms=ssh-ed25519 \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o BatchMode=no -o PasswordAuthentication=yes \
+            -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o ForwardAgent=no -o ClearAllForwardings=yes -o ProxyCommand=none \
+            -o ConnectTimeout=12 -o LogLevel=ERROR root@188.120.254.223 \
+            timeout 205s python3 - < "$bundle" | tee "$RUNNER_TEMP/recovery.out"
+          grep -Fxq 'FI_AWG_SUB_RECOVERY=ACTIVE_LINKS_VERIFIED' "$RUNNER_TEMP/recovery.out"
