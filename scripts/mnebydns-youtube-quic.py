@@ -342,7 +342,10 @@ class YoutubeRouter(asyncio.DatagramProtocol):
         if not fragments:
             self.counters['rejected']+=1
             self.counters['unreadable_initial']+=1
-            self.assembling.pop(source,None)
+            # An unrelated or undecodable datagram must not erase already
+            # validated CRYPTO fragments on the Belarus entry point.
+            if self.role != 'de-public':
+                self.assembling.pop(source,None)
             return
         waiting=self.assembling.get(source)
         if waiting is None or waiting.client_initial_id != client_id:

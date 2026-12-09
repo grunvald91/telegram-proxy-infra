@@ -102,6 +102,7 @@ def run():
     import asyncio
     asyncio.run(test_local_response_path())
     asyncio.run(test_public_udp_port_reuse())
+    asyncio.run(test_public_fragment_survives_unrelated_packet())
     print('youtube_quic_local_two_hop_UDP_roundtrip=PASS')
     print('youtube_quic_fragmented_initial_v1_v2_'+str(len(targets))+'_domains=PASS')
     print('youtube_quic_synthetic_v1_v2_'+str(len(targets))+'_domains=PASS')
@@ -164,6 +165,31 @@ async def test_public_udp_port_reuse():
         router.datagram_received(old_packet, source)
         parse.assert_not_called()
     assert router.flows[source] is current
+
+
+async def test_public_fragment_survives_unrelated_packet():
+    """A discarded datagram must not erase an in-progress ClientHello."""
+    import asyncio
+
+    host = 'www.youtube.com'
+    for version in (1, 2):
+        router = mod.YoutubeRouter('de-public', '', '127.0.0.1')
+        source = ('127.0.0.1', 40000)
+        admitted = []
+
+        async def record_route(address, name, flow):
+            admitted.append((address, name, flow.pending))
+
+        router.establish = record_route
+        head, tail = (fixture_sni(host, version, i) for i in (0, 1))
+        router.datagram_received(head, source)
+        assert not router.flows
+        router.datagram_received(b'\x40' + bytes(63), source)
+        assert router.counters['unreadable_initial'] == 1
+        router.datagram_received(tail, source)
+        await asyncio.sleep(0)
+        assert admitted == [(source, host, [head, tail])]
+    print('youtube_quic_interleaved_datagram_v1_v2=PASS')
 
 
 async def test_local_response_path():
