@@ -1,0 +1,52 @@
+name: Read current DE89 QUIC invocation counters
+on:
+  push:
+    branches: [diag/by-youtube-browser-playback-20261209]
+    paths: [.github/workflows/by-current-quic-observe.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Verify the active canary and summarize restricted QUIC counters
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 'timeout 22 python3 -u -B -' <<'PY'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import json,re,subprocess
+          unit='mnebydns-de89-public-quic-20261115.service'
+          def output(*cmd):
+              return subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,check=True,timeout=7).stdout
+          f=dict(x.split('=',1) for x in output('systemctl','show','-p','MainPID','-p','InvocationID','-p','ActiveState','-p','NRestarts',unit).splitlines())
+          assert re.fullmatch(r'[0-9a-f]{32}',f['InvocationID']) and f['MainPID'].isdigit()
+          pid=f['MainPID']
+          listeners=output('ss','-Hlunp','sport','=','443')
+          print('DE89_STATE',json.dumps({'active':f['ActiveState']=='active','bound_udp443':any('pid='+pid+',' in x for x in listeners.splitlines()),'auto_restarts':int(f['NRestarts'])}),flush=True)
+          lines=output('journalctl','--no-pager','-q','-o','json','-n','800','_SYSTEMD_INVOCATION_ID='+f['InvocationID']).splitlines()
+          keys={'admitted','rx','to_upstream','upstream_rx','client_tx','expired','rejected','unreadable_initial','socket_error','resolve_error','emsgsize','overflow','undersize','pending_expired','partial_initial','not_youtube','fragmented_admitted','active'}
+          samples=[]
+          for line in lines:
+              item=json.loads(line)
+              msg=item.get('MESSAGE','')
+              if not isinstance(msg,str) or not re.match(r'youtube_quic_[\w-]+_active=',msg):
+                  continue
+              when=datetime.fromtimestamp(int(item['__REALTIME_TIMESTAMP'])/1e6,timezone.utc)
+              values={k:int(v) for k,v in re.findall(r'([\w-]+)=(\d+)',msg) if k in keys}
+              samples.append((when.isoformat(),values))
+          print('RELAYER_JOURNAL_COUNT',len(lines),'COUNTER_SAMPLES',len(samples),flush=True)
+          for t, values in samples[-14:]:
+              print('DE89_COUNTER',t,json.dumps(values,sort_keys=True),flush=True)
+          PY
