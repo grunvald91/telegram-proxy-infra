@@ -1,4 +1,4 @@
-name: Correlate the owner playback test with recorded media transport counters
+name: Compare the public Smart DNS ingress with the German VPN server path
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -6,73 +6,135 @@ on:
 permissions:
   contents: read
 jobs:
-  correlate:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Look up aggregate events for the actual test interval
-        shell: bash
+      - name: Check media routing from the public edge and the VPN process identity
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        shell: bash
         run: |
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
-          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
-            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
-            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 22 python3 -u -B -' <<'PY'
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          umask 077
+          cat >"$work/paths.py" <<'PY'
           from collections import Counter
-          from datetime import datetime,timezone
-          import json,re,subprocess
-          SINCE='2026-12-09 08:52:45 UTC'
-          UNTIL='2026-12-09 08:55:40 UTC'
-          KEYS={'admitted','rx','to_upstream','upstream_rx','client_tx','expired','rejected',
-                'unreadable_initial','socket_error','resolve_error','overflow','undersize'}
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import ipaddress, json, os, pwd, re, shlex, socket, ssl, subprocess, sys
 
-          def journal(unit):
-              p=subprocess.run(['journalctl','--no-pager','-q','-u',unit,'--since',SINCE,'--until',UNTIL,
-                                '-n','1000','-o','json'],capture_output=True,text=True,timeout=4,check=True)
-              entries=[]
-              for line in p.stdout.splitlines():
-                  row=json.loads(line)
-                  if isinstance(row.get('MESSAGE'),str) and row.get('__REALTIME_TIMESTAMP','').isdigit():
-                      value=datetime.fromtimestamp(int(row['__REALTIME_TIMESTAMP'])/1e6,timezone.utc)
-                      entries.append((value,row['MESSAGE']))
-              return sorted(entries,key=lambda entry:entry[0])
+          EDGE='89.125.90.101'
+          HOSTS={'youtube':'www.youtube.com','player':'youtubei.googleapis.com',
+                 'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
+          CTX=ssl.create_default_context()
 
-          previous=None
-          for at,message in journal('mnebydns-de89-public-quic-20261115.service'):
-              if not message.startswith('youtube_quic_de-public_active='):
-                  continue
-              current={k:int(v) for k,v in re.findall(r'([\w-]+)=(\d+)',message) if k in KEYS}
-              if previous and current:
-                  last_at,last=previous
-                  diff={k:current[k]-last[k] for k in sorted(current.keys() & last.keys())
-                        if current[k]>last[k]}
-                  if diff:
-                      print('QUIC',last_at.strftime('%H:%M:%S'),at.strftime('%H:%M:%S'),
-                            json.dumps(diff,sort_keys=True),flush=True)
-              if current:
-                  previous=at,current
-          print('QUIC_COUNTERS_AVAILABLE='+str(previous is not None).lower(),flush=True)
-          video=re.compile(r'(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+[.])*googlevideo[.]com(?![A-Za-z0-9._-])',re.I)
-          player=re.compile(r'(?<![A-Za-z0-9._-])(?:(?:[A-Za-z0-9-]+[.])*youtube[.]com|youtubei[.]googleapis[.]com)(?![A-Za-z0-9._-])',re.I)
-          for service,unit in [('vpn','mnebyvpn-vpn-provisioner.service'),('xray','xray.service'),
-                               ('https_proxy','mnebydns-googlepilot.service'),('by_dns','mnebydns-by-dot.service')]:
-              rows=journal(unit)
-              bins={}
-              for at,message in rows:
-                  label=at.replace(second=at.second//10*10,microsecond=0).strftime('%H:%M:%S')
-                  row=bins.setdefault(label,Counter())
-                  if video.search(message):
-                      row['video_markers']+=1
-                  if player.search(message):
-                      row['player_markers']+=1
-                  if re.search(r'\b(?:timeout|timed out|unreachable|connection reset|failed)\b',message,re.I):
-                      row['transport_error_markers']+=1
-              print('JOURNAL_SOURCE',service,'rows',len(rows),
-                    'markers',json.dumps({k:dict(v) for k,v in bins.items() if v},sort_keys=True),flush=True)
+          def checked(host,address,port):
+              try:
+                  with socket.create_connection((address,port),timeout=4) as raw:
+                      with CTX.wrap_socket(raw,server_hostname=host) as stream:
+                          request=('HEAD / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode()
+                          stream.sendall(request)
+                          reply=stream.recv(1024)
+                          match=re.match(rb'HTTP/[0-9.]+ ([0-9]{3}) ',reply)
+                          return {'tls':stream.version(),'http':int(match[1]) if match else None,
+                                  'ipv6':stream.family==socket.AF_INET6,
+                                  'local_source_matches_edge':stream.getsockname()[0]==EDGE}
+              except Exception as error:
+                  return {'failure':type(error).__name__}
+
+          def public_tests(view, paths):
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  future={(key,label):pool.submit(checked,host,target or host,port)
+                          for key,host in HOSTS.items() for label,target,port in paths}
+                  for (key,label), result in sorted(future.items()):
+                      print(view+' '+key+' '+label+' '+json.dumps(result.result(),sort_keys=True),flush=True)
+
+          def command(*args):
+              result=subprocess.run(args,capture_output=True,text=True,timeout=8)
+              return result.stdout if result.returncode==0 else ''
+
+          def route_info(host,uid):
+              try:
+                  addresses={row[4][0] for row in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)}
+                  routes=[json.loads(command('ip','-j','route','get',address,'uid',str(uid)))[0]
+                          for address in sorted(addresses)[:2] if ipaddress.ip_address(address).is_global]
+                  return {'routes':len(routes),'primary_source_matches_edge':bool(routes) and
+                          all(r.get('prefsrc',r.get('src'))==EDGE for r in routes),
+                          'uses_loopback':any(r.get('dev')=='lo' for r in routes)}
+              except Exception:
+                  return {'status':'unavailable'}
+
+          def netfilter_summary(uid):
+              found=Counter()
+              for table in ('nat','mangle','filter'):
+                  for line in command('iptables-save','-t',table).splitlines():
+                      if not line.startswith('-A '):
+                          continue
+                      words=shlex.split(line)
+                      if not (len(words)>3 and '-j' in words):
+                          continue
+                      action=words[words.index('-j')+1]
+                      dport=next((words[words.index(flag)+1] for flag in ('--dport','--dports') if flag in words),'')
+                      if not {'443','853'}&set(dport.split(',')):
+                          continue
+                      chain=words[1] if words[1] in ('INPUT','OUTPUT','PREROUTING','POSTROUTING','FORWARD') else 'custom'
+                      owner=words[words.index('--uid-owner')+1] if '--uid-owner' in words else ''
+                      tag='self_destination' if any(x in (EDGE,EDGE+'/32') for x in words) else 'other_destination'
+                      if action not in ('NFQUEUE','REDIRECT','DNAT','SNAT','MASQUERADE','MARK','DROP','REJECT','ACCEPT','TCPMSS'):
+                          action='jump'
+                      found['_'.join((table,chain,dport.replace(',','+'),tag,action,
+                                      'vpn_owner' if owner in (str(uid),'mnebyvpn-xray') else 'other_owner_or_any'))]+=1
+              return dict(sorted(found.items()))
+
+          def de():
+              identity=pwd.getpwnam('mnebyvpn-xray')
+              routes={name:{'system':route_info(host,0),'vpn_uid':route_info(host,identity.pw_uid)}
+                      for name,host in HOSTS.items()}
+              interfaces=json.loads(command('ip','-j','-4','address','show'))
+              public_addresses={a['local'] for entry in interfaces for a in entry.get('addr_info',[])
+                                if ipaddress.ip_address(a['local']).is_global}
+              print('DE_ROUTE_SUMMARY '+json.dumps(routes,sort_keys=True),flush=True)
+              print('DE_PUBLIC_ADDRESS_COUNT '+str(len(public_addresses)),flush=True)
+              print('DE_FILTER_SUMMARY '+json.dumps(netfilter_summary(identity.pw_uid),sort_keys=True),flush=True)
+              for unit in ('nginx.service','mnebydns-googlepilot.service','mnebydns-de89-public-quic-20261115.service',
+                           'mnebyvpn-vpn-provisioner.service','xray.service','mnebydns-by-dot.service'):
+                  state=command('systemctl','show','-p','ActiveState','-p','MainPID',unit)
+                  fields=dict(line.split('=',1) for line in state.splitlines() if '=' in line)
+                  pid=fields.get('MainPID','0')
+                  same_ns=False
+                  if pid.isdigit() and int(pid)>0:
+                      try: same_ns=os.stat('/proc/'+pid+'/ns/net').st_ino==os.stat('/proc/self/ns/net').st_ino
+                      except OSError: pass
+                  active=fields.get('ActiveState')=='active'
+                  print('DE_SERVICE '+unit+' '+json.dumps({'active':active,'host_network_namespace':same_ns}),flush=True)
+              public_tests('DE_HOST',[('edge',EDGE,443),('pilot','127.0.0.1',15449),('origin',None,443)])
+              child=os.fork()
+              if child==0:
+                  try:
+                      os.initgroups(identity.pw_name,identity.pw_gid)
+                      os.setgid(identity.pw_gid)
+                      os.setuid(identity.pw_uid)
+                      public_tests('DE_VPN_UID',[('edge',EDGE,443),('origin',None,443)])
+                  finally:
+                      os._exit(0)
+              _,status=os.waitpid(child,0)
+              if status:
+                  raise SystemExit('VPN_UID_PROBE_ERROR')
+
+          if sys.argv==['-','--de']:
+              de()
+          elif sys.argv==[sys.argv[0],'--public']:
+              public_tests('EXTERNAL',[('edge',EDGE,443)])
+          else:
+              raise SystemExit(2)
           PY
+          python3 -B "$work/paths.py" --public
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 -o LogLevel=ERROR root@89.125.90.101 'python3 -B - --de' <"$work/paths.py"
