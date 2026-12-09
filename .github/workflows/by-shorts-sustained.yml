@@ -49,6 +49,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import time
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
           
@@ -93,6 +94,25 @@ jobs:
               return args, files[0]
           
           
+          def wait_public_process(expected=None):
+              end = time.monotonic() + 14
+              while time.monotonic() < end:
+                  try:
+                      if expected is None:
+                          active_wrapper()
+                      elif str(expected) not in main_args():
+                          raise ValueError('waiting_for_canary_exec')
+                      pid = main_pid()
+                      listeners = run('ss', '-Hlunp')
+                      if any(b'89.125.90.101:443' in line and ('pid='+pid+',').encode() in line
+                             for line in listeners.splitlines()):
+                          return
+                  except (OSError, ValueError, subprocess.SubprocessError):
+                      pass
+                  time.sleep(.2)
+              raise ValueError('public_quic_process_not_ready')
+
+
           def publish(path, content):
               fd, temp = tempfile.mkstemp(prefix='.owner-quic.', dir=path.parent)
               try:
@@ -157,7 +177,7 @@ jobs:
                   run('systemctl', 'daemon-reload')
                   run('systemctl', 'restart', UNIT)
                   run('systemctl', 'is-active', '--quiet', UNIT)
-                  active_wrapper()
+                  wait_public_process()
                   pending.unlink()
               timer = timer_name(work)
               timer_path = SYSTEM / (timer + '.timer')
@@ -208,15 +228,29 @@ jobs:
           def verify_candidate(work):
               if DROP.is_symlink() or DROP.read_bytes() != (work / 'expected.conf').read_bytes():
                   raise ValueError('unexpected_enabled_quic_dropin')
-              if str(work / 'public.py') not in main_args():
-                  raise ValueError('canary_wrapper_not_running')
+              wait_public_process(work / 'public.py')
               run('systemctl', 'is-active', '--quiet', timer_name(work) + '.timer')
               run('systemctl', 'is-enabled', '--quiet', timer_name(work) + '.timer')
           
           
+          def cleanup_failed_canary():
+              for previous in Path('/opt').glob('.mnebydns-de89-quic-canary.*'):
+                  if (not re.fullmatch(WORK_PATTERN, str(previous)) or previous.is_symlink()
+                          or previous.stat().st_uid != 0
+                          or (previous / 'accepted').exists()
+                          or not (previous / 'expected.conf').is_file()):
+                      raise ValueError('unexpected_previous_canary_state')
+                  wait_public_process()
+                  (previous / 'reload_pending').unlink(missing_ok=True)
+                  subprocess.run(['systemctl','stop',timer_name(previous)+'-unverified.timer'],
+                                 capture_output=True,timeout=10)
+                  rollback(previous)
+
+
           def stage(patch):
               if DROP.exists() or DROP.is_symlink() or DROPDIR.is_symlink():
                   raise ValueError('existing_public_quic_canary')
+              cleanup_failed_canary()
               work = Path(tempfile.mkdtemp(prefix='.mnebydns-de89-quic-canary.', dir='/opt'))
               work.chmod(0o755)
               try:
@@ -273,6 +307,7 @@ jobs:
           cat >"$work/verify.py" <<'PY'
           import asyncio, secrets, socket, ssl, struct
           from aioquic.asyncio.client import connect
+          from aioquic.asyncio.protocol import QuicConnectionProtocol
           from aioquic.h3.connection import H3_ALPN
           from aioquic.quic.configuration import QuicConfiguration
 
@@ -280,11 +315,15 @@ jobs:
           HOSTS={'youtube':'www.youtube.com','player':'youtubei.googleapis.com',
                  'googlevideo':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
 
+          class HandshakeOnly(QuicConnectionProtocol):
+              def quic_event_received(self, event):
+                  pass
+
           async def quic(host):
               config=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,
                                        server_name=host,verify_mode=ssl.CERT_REQUIRED,idle_timeout=6)
               async with asyncio.timeout(7):
-                  async with connect(EDGE,443,configuration=config):
+                  async with connect(EDGE,443,configuration=config,create_protocol=HandshakeOnly):
                       return True
 
           def read_exact(conn,count):
