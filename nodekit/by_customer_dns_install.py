@@ -257,7 +257,12 @@ def install_de(stage):
     print('BY_DNS_DE_STAGE=LOOPBACK_METER_PRESENT',flush=True)
     DE_ROOT.mkdir(mode=0o755,exist_ok=True)
     need(not DE_ROOT.is_symlink() and DE_ROOT.stat().st_uid==0,'untrusted_de_dir')
+    # The protected deployment umask applies at mkdir. The unprivileged
+    # dynamic service needs to traverse the code directory, while the
+    # PostgreSQL DSN stays a root-only systemd credential.
+    DE_ROOT.chmod(0o755)
     immutable(DE_ROOT/'meter.dsn',trusted(stage/'meter.dsn',256))
+    need(stat.S_IMODE((DE_ROOT/'meter.dsn').stat().st_mode)==0o600,'meter_credential_mode_drift')
     immutable(DE_ROOT/'policy.json',rules,0o644)
     version = trusted(stage/'source.sha',100).decode().strip()
     need(re.fullmatch(r'[a-f0-9]{40}',version),'unverified_source_revision')
