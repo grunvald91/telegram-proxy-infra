@@ -1,4 +1,4 @@
-name: Verify the actual DE89 QUIC media egress against Google
+name: Reproduce QUIC UDP port reuse against a private copy of the active DE relay
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -6,104 +6,83 @@ on:
 permissions:
   contents: read
 jobs:
-  inspect:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Observe only the QUIC relay outbound sockets during fixed public requests
+      - uses: actions/checkout@v4
+        with:
+          ref: 11e013b90fcf4b0189957d5ec04f1d25ffd2957e
+          fetch-depth: 2
+          path: candidate
+          persist-credentials: false
+      - name: Test the running relay source and the patched copy in a root-only temporary directory
         shell: bash
         env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         run: |
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          test "$(git -C candidate rev-parse HEAD)" = 11e013b90fcf4b0189957d5ec04f1d25ffd2957e
+          test "$(git -C candidate rev-parse HEAD^)" = 05b95e40bbbde272361cd5e5928556aff0419d9c
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
-          python3 -m venv "$work/venv"
-          "$work/venv/bin/pip" -q --disable-pip-version-check install aioquic==1.2.0
           umask 077
-          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
-            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
-            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
-            root@89.125.90.101 'timeout 32 python3 -u -B -' >"$work/socket-summary" <<'PY' &
-          import hashlib, ipaddress, json, os, re, socket, subprocess, time
+          mkdir -p "$work/scripts"
+          cp candidate/scripts/test-mnebydns-youtube-quic.py "$work/scripts/"
+          git -C candidate diff HEAD^ HEAD -- scripts/mnebydns-youtube-quic.py >"$work/relay.patch"
+          cat >"$work/verify.py" <<'PY'
+          import ast, asyncio, hashlib, importlib.util, os, re, subprocess, sys
           from pathlib import Path
-          EDGE='89.125.90.101'
-          RU='188.120.254.223'
-          SAMPLES={'web':'www.youtube.com','player':'youtubei.googleapis.com',
-                   'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
-          def run(*cmd):
-              return subprocess.run(cmd,capture_output=True,text=True,check=True,timeout=4).stdout
+          root=Path.cwd()
           unit='mnebydns-de89-public-quic-20261115.service'
-          pid=run('systemctl','show','-p','MainPID','--value',unit).strip()
+          pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',unit],text=True,timeout=5).strip()
           assert pid.isdecimal() and int(pid)>0
           argv=Path('/proc/'+pid+'/cmdline').read_bytes().split(b'\0')
-          scripts=[Path(os.fsdecode(a)) for a in argv if a.startswith((b'/opt/',b'/var/lib/mnebydns/')) and a.endswith(b'.py')]
-          for path in scripts[:2]:
-              if path.is_file() and path.stat().st_size<1_000_000 and re.fullmatch(r'[A-Za-z0-9._-]+',path.name):
-                  print('LIVE_RELAY_ENTRY',path.name,hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
-          expected={key:{item[4][0] for item in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_DGRAM)}
-                    for key,host in SAMPLES.items()}
-
-          def sockets():
-              result=set()
-              for row in run('ss','-Huanp').splitlines():
-                  if ('pid='+pid+',') not in row:
-                      continue
-                  fields=row.split()
-                  if len(fields)<6 or not fields[4].endswith(':443'):
-                      continue
-                  local=fields[3].rsplit(':',1)[0].strip('[]')
-                  remote=fields[4].rsplit(':',1)[0].strip('[]')
-                  try: ip=ipaddress.ip_address(remote)
-                  except ValueError: continue
-                  matches=tuple(sorted(key for key,addresses in expected.items() if remote in addresses))
-                  route='RU188' if remote==RU else 'google_origin' if matches else 'other_public' if ip.is_global else 'private'
-                  result.add((fields[3],fields[4],local==EDGE,route,matches))
-              return result
-
-          baseline=sockets()
-          print('QUIC_OBSERVER_ACTIVE',flush=True)
-          end=time.monotonic()+22
-          seen=set()
-          while time.monotonic()<end:
-              seen.update(sockets()-baseline)
-              time.sleep(.25)
-          for route,source,matches in sorted({(x[3],x[2],x[4]) for x in seen}):
-              count=sum((x[3],x[2],x[4])==(route,source,matches) for x in seen)
-              print('QUIC_OUTBOUND',json.dumps({'route':route,'source_is_DE89':source,
-                    'sample_roles':matches,'count':count},sort_keys=True),flush=True)
-          print('QUIC_OBSERVER_COMPLETE',flush=True)
+          candidates=[Path(os.fsdecode(a)) for a in argv if a.startswith(b'/opt/') and a.endswith(b'/public.py')]
+          assert len(candidates)==1 and candidates[0].is_file() and not candidates[0].is_symlink()
+          wrapper=ast.parse(candidates[0].read_bytes())
+          literals={n.value for n in ast.walk(wrapper)
+                    if isinstance(n,ast.Constant) and isinstance(n.value,str)}
+          known='/opt/mnebydns-youtube-quic-43612369808/relay.py'
+          choices={Path(s) for s in literals if s==known}
+          if 'relay.py' in literals and candidates[0].with_name('relay.py').is_file():
+              choices.add(candidates[0].with_name('relay.py'))
+          assert len(choices)==1 and 'de-public' in literals
+          live=choices.pop()
+          assert live.is_file() and not live.is_symlink() and live.stat().st_uid==0
+          raw=live.read_bytes()
+          assert len(raw)<1_000_000
+          target=root/'scripts/mnebydns-youtube-quic.py'
+          target.write_bytes(raw)
+          print('DE_LIVE_RELAY_SOURCE_SHA256='+hashlib.sha256(raw).hexdigest(),flush=True)
+          spec=importlib.util.spec_from_file_location('regression',root/'scripts/test-mnebydns-youtube-quic.py')
+          test=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(test)
+          try:
+              asyncio.run(test.test_public_udp_port_reuse())
+          except AssertionError as error:
+              if str(error)!='new Initial was sent to the previous CDN connection':
+                  raise
+              print('LIVE_RELAY_REUSES_PREVIOUS_CDN_ROUTE=true',flush=True)
+          else:
+              print('LIVE_RELAY_REUSES_PREVIOUS_CDN_ROUTE=false',flush=True)
+              sys.exit(0)
+          cmd=['patch','--batch','--forward','--fuzz=0','-p1','-i','relay.patch']
+          attempt=subprocess.run([*cmd,'--dry-run'],capture_output=True,timeout=8)
+          if attempt.returncode:
+              print('CANDIDATE_PATCH_MATCHES_LIVE_SOURCE=false',flush=True)
+              sys.exit(0)
+          subprocess.run(cmd,capture_output=True,check=True,timeout=8)
+          print('CANDIDATE_PATCH_MATCHES_LIVE_SOURCE=true',flush=True)
+          subprocess.run([sys.executable,'-B',str(root/'scripts/test-mnebydns-youtube-quic.py')],check=True,timeout=16)
+          print('PATCHED_LIVE_COPY_QUIC_TESTS=PASS',flush=True)
           PY
-          observer=$!
-          for n in {1..18}; do
-            grep -Fxq QUIC_OBSERVER_ACTIVE "$work/socket-summary" && break
-            kill -0 "$observer" 2>/dev/null || break
-            sleep 1
-          done
-          grep -Fxq QUIC_OBSERVER_ACTIVE "$work/socket-summary"
-          "$work/venv/bin/python" -u - <<'PY'
-          import asyncio
-          from aioquic.asyncio.client import connect
-          from aioquic.h3.connection import H3_ALPN
-          from aioquic.quic.configuration import QuicConfiguration
-          SAMPLES={'web':'www.youtube.com','player':'youtubei.googleapis.com',
-                   'cdn':'rr1---sn-gxuo03g-ig3s.googlevideo.com'}
-          async def probe(label,host):
-              cfg=QuicConfiguration(is_client=True,alpn_protocols=H3_ALPN,server_name=host,idle_timeout=7)
-              try:
-                  async with asyncio.timeout(7):
-                      async with connect('89.125.90.101',443,configuration=cfg):
-                          print('PUBLIC_QUIC_TLS',label,'verified',flush=True)
-                          await asyncio.sleep(3)
-              except Exception as error:
-                  print('PUBLIC_QUIC_TLS',label,type(error).__name__,flush=True)
-          async def main():
-              await asyncio.gather(*(probe(label,host) for label,host in SAMPLES.items()))
-          asyncio.run(main())
-          PY
-          wait "$observer"
-          grep -E '^(LIVE_RELAY_ENTRY |QUIC_OUTBOUND |QUIC_OBSERVER_COMPLETE)' "$work/socket-summary"
+          tar -C "$work" -cf - scripts relay.patch verify.py |
+            sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+              -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+              -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+              root@89.125.90.101 'set -eu; umask 077; work=$(mktemp -d); trap "rm -rf -- $work" EXIT; cd "$work"; tar -xf -; timeout 32 python3 -B verify.py'
