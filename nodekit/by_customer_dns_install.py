@@ -17,15 +17,15 @@ import time
 CONTROLLER = '188.120.254.223'
 DE = '89.125.90.101'
 FI = '217.11.167.91'
-WG_DEVICE = 'tg-relay'
-WG_RU = '10.66.77.2'
-WG_DE = '10.66.77.1'
 METER_PORT = 18865
 DE_PORT = 18859
+SSH_USER = 'mnebyvpn-by-meter-link'
+SSH_HOME = Path('/var/lib/mnebyvpn-by-meter-link')
 DB_ROLE = 'mnebyvpn_by_de_dns_node'
 ROOT = Path('/etc/systemd/system')
 RU_STATE = Path('/root/mnebyvpn-controller/config')
 CRED = RU_STATE / 'by-de-dns-meter.dsn'
+SSH_KEY = RU_STATE / 'by-de-dns-meter-ssh'
 PROXY = 'mnebyvpn-by-de-dns-meter'
 OWNER = Path('/var/lib/mnebydns/by-de89-owner-v1')
 DE_ROOT = Path('/var/lib/mnebydns/by-de89-customers-v1')
@@ -92,14 +92,6 @@ def on_host(address):
          'wrong_host')
 
 
-def wg_address(address, fixed_device=None):
-    rows = run('ip','-o','-4','address','show').decode().splitlines()
-    devices = [line.split()[1] for line in rows if line.split()[3].partition('/')[0]==address]
-    active_wg = run('wg','show','interfaces').decode().split()
-    need(len(devices)==1 and devices[0] in active_wg
-         and (fixed_device is None or devices[0]==fixed_device),'private_wireguard_unavailable')
-
-
 def sql(query):
     return run('docker','exec','-i','mnebyvpn-stage-postgres','psql','-XqAt',
                '-v','ON_ERROR_STOP=1','-U','mnebyvpn_stage','-d','mnebyvpn_stage',
@@ -108,7 +100,6 @@ def sql(query):
 
 def install_controller(stage):
     on_host(CONTROLLER)
-    wg_address(WG_RU,WG_DEVICE)
     binding = json.loads(run('docker','inspect','--format','{{json .HostConfig.PortBindings}}',
                              'mnebyvpn-stage-postgres'))
     need(binding.get('5432/tcp') == [{'HostIp':'127.0.0.1','HostPort':'55433'}],
@@ -120,9 +111,9 @@ def install_controller(stage):
     if not CRED.exists() and not CRED.is_symlink():
         need(not existing,'scoped_database_identity_has_no_credential')
         pwd=secrets.token_hex(32)
-        write(CRED,f'postgresql://{DB_ROLE}:{pwd}@{WG_RU}:{METER_PORT}/mnebyvpn_stage\n'.encode())
+        write(CRED,f'postgresql://{DB_ROLE}:{pwd}@127.0.0.1:{METER_PORT}/mnebyvpn_stage\n'.encode())
     raw=trusted(CRED,256)
-    pattern=rf'postgresql://{DB_ROLE}:([a-f0-9]{{64}})@{re.escape(WG_RU)}:{METER_PORT}/mnebyvpn_stage\n'
+    pattern=rf'postgresql://{DB_ROLE}:([a-f0-9]{{64}})@127\.0\.0\.1:{METER_PORT}/mnebyvpn_stage\n'
     match=re.fullmatch(pattern,raw.decode())
     need(match and stat.S_IMODE(CRED.stat().st_mode)==0o600,'unexpected_scoped_database_credential')
     if not existing:
@@ -139,49 +130,99 @@ def install_controller(stage):
       AND NOT has_table_privilege('{DB_ROLE}','public.personal_dns_credentials','SELECT')
       FROM pg_roles WHERE rolname='{DB_ROLE}';""")=='t','database_scope_unverified')
 
-    proxy = Path('/usr/lib/systemd/systemd-socket-proxyd')
-    need(proxy.is_file(),'systemd_proxy_missing')
-    immutable(ROOT/(PROXY+'.socket'),f"""[Unit]
-Description=Belarus DE DNS accounting over the private WireGuard link
-After=network-online.target
+    if not SSH_KEY.exists():
+        run('ssh-keygen','-q','-t','ed25519','-N','','-C','by-de-meter','-f',str(SSH_KEY))
+    need(stat.S_IMODE(SSH_KEY.stat().st_mode)==0o600 and not SSH_KEY.is_symlink(),
+         'untrusted_meter_ssh_key')
+    public=trusted(SSH_KEY.with_suffix('.pub'),256)
+    need(run('ssh-keygen','-y','-f',str(SSH_KEY)).split()[:2]==public.split()[:2],
+         'meter_ssh_key_mismatch')
+    pin=trusted(stage/'de.known_hosts',1024).decode()
+    need(re.fullmatch(r'89\.125\.90\.101 ssh-ed25519 [A-Za-z0-9+/]+={0,2}\n',pin),
+         'untrusted_existing_de_host_pin')
+    immutable(RU_STATE/'by-de-dns-meter.known_hosts',pin.encode())
+    print('BY_DNS_CONTROLLER=SCOPED_IDENTITY_READY',flush=True)
+
+
+def install_de_transport(stage):
+    on_host(DE)
+    public=trusted(stage/'meter.pub',256).decode()
+    need(re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]+={0,2} by-de-meter\n',public),
+         'invalid_meter_public_key')
+    known=subprocess.run(['getent','passwd',SSH_USER],capture_output=True,check=False,text=True).stdout.strip()
+    if not known:
+        run('useradd','--system','--user-group','--home-dir',str(SSH_HOME),
+            '--create-home','--shell','/usr/sbin/nologin',SSH_USER)
+        known=run('getent','passwd',SSH_USER).decode().strip()
+    parts=known.split(':')
+    need(parts[0]==SSH_USER and parts[5:]==[str(SSH_HOME),'/usr/sbin/nologin'] and int(parts[2])!=0,
+         'meter_ssh_identity_drift')
+    need(SSH_HOME.is_dir() and not SSH_HOME.is_symlink(),'private_tunnel_home_missing')
+    path=Path('/etc/ssh/sshd_config.d')/'98-mnebyvpn-by-meter.conf'
+    authorized=Path('/etc/ssh')/'mnebyvpn-by-meter.keys'
+    immutable(authorized,('restrict,port-forwarding,permitlisten="127.0.0.1:'+str(METER_PORT)+'" '+public).encode(),0o644)
+    new=not path.exists()
+    immutable(path,f"""Match User {SSH_USER}
+    AuthorizedKeysFile {authorized}
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AllowTcpForwarding remote
+    PermitOpen none
+    PermitListen 127.0.0.1:{METER_PORT}
+    GatewayPorts no
+    X11Forwarding no
+    PermitTTY no
+    ForceCommand /bin/false
+Match all
+""".encode(),0o644)
+    try:
+        run('/usr/sbin/sshd','-t')
+        effective=run('/usr/sbin/sshd','-T','-C',f'user={SSH_USER},addr={CONTROLLER},host=controller')
+        for line in (b'allowtcpforwarding remote',b'gatewayports no',b'passwordauthentication no',
+                     b'forcecommand /bin/false',f'permitlisten 127.0.0.1:{METER_PORT}'.encode()):
+            need(line in effective.splitlines(),'meter_ssh_restrictions_mismatch')
+        run('systemctl','reload','ssh.service',timeout=25)
+    except BaseException:
+        if new:
+            path.unlink(missing_ok=True)
+            run('/usr/sbin/sshd','-t')
+        raise
+    print('BY_DNS_DE=RESTRICTED_METER_TRANSPORT_READY',flush=True)
+
+
+def start_transport(_stage):
+    on_host(CONTROLLER)
+    immutable(ROOT/(PROXY+'.service'),f"""[Unit]
+Description=Belarus DE DNS accounting through a loopback-only SSH tunnel
+After=network-online.target docker.service
 Wants=network-online.target
 
-[Socket]
-ListenStream={WG_RU}:{METER_PORT}
-BindToDevice={WG_DEVICE}
-IPAddressDeny=any
-IPAddressAllow={WG_DE}/32
-
-[Install]
-WantedBy=sockets.target
-""".encode(),0o644)
-    immutable(ROOT/(PROXY+'.service'),f"""[Unit]
-Description=Forward the scoped Belarus DE meter to the loopback database
-
 [Service]
-ExecStart={proxy} --connections-max=12 127.0.0.1:55433
-DynamicUser=yes
+Type=exec
+ExecStart=/usr/bin/ssh -F /dev/null -N -T -i {SSH_KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile={RU_STATE}/by-de-dns-meter.known_hosts -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o ForwardAgent=no -R 127.0.0.1:{METER_PORT}:127.0.0.1:55433 {SSH_USER}@{DE}
+Restart=on-failure
+RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any
-IPAddressAllow={WG_DE}/32
 IPAddressAllow=127.0.0.1/32
+IPAddressAllow={DE}/32
+
+[Install]
+WantedBy=multi-user.target
 """.encode(),0o644)
-    if Path('/usr/sbin/ufw').exists() and b'Status: active' in run('/usr/sbin/ufw','status'):
-        run('/usr/sbin/ufw','allow','in','on',WG_DEVICE,'from',WG_DE,'to',WG_RU,
-            'port',str(METER_PORT),'proto','tcp','comment','MNEBYDNS BY DE accounting')
     run('systemctl','daemon-reload')
-    run('systemctl','enable','--now',PROXY+'.socket',timeout=40)
-    need(active(PROXY+'.socket'),'private_meter_socket_inactive')
-    print('BY_DNS_CONTROLLER=SCOPED_METER_READY',flush=True)
+    run('systemctl','enable','--now',PROXY+'.service',timeout=35)
+    need(active(PROXY+'.service'),'private_meter_tunnel_inactive')
+    print('BY_DNS_CONTROLLER=ENCRYPTED_METER_TRANSPORT_READY',flush=True)
 
 
 def install_de(stage):
     on_host(DE)
-    wg_address(WG_DE)
     need(active('mnebydns-by-dot.service') and active('mnebydns-personal-sni-stream.service'),
          'existing_german_dns_unavailable')
     env = prop('mnebydns-by-dot.service','Environment')
@@ -205,6 +246,12 @@ def install_de(stage):
     need(Path(key_path).is_file() and not Path(key_path).is_symlink(),'existing_german_key_missing')
     node = OWNER/'source/.by-node22'
     need(run(str(node),'--version').strip()==b'v22.16.0','existing_node_changed')
+    for _ in range(12):
+        if f'127.0.0.1:{METER_PORT}' in run('ss','-H','-ltn','sport = :'+str(METER_PORT)).decode():
+            break
+        time.sleep(1)
+    else:
+        raise Blocked('encrypted_meter_transport_not_ready')
     DE_ROOT.mkdir(mode=0o755,exist_ok=True)
     need(not DE_ROOT.is_symlink() and DE_ROOT.stat().st_uid==0,'untrusted_de_dir')
     immutable(DE_ROOT/'meter.dsn',trusted(stage/'meter.dsn',256))
@@ -373,13 +420,14 @@ def disable_fi(_stage):
 if __name__=='__main__':
     os.umask(0o077)
     try:
-        need(len(sys.argv)==3 and sys.argv[1] in ('controller','de','fi','disable-de','disable-fi'),'invalid_stage_mode')
+        need(len(sys.argv)==3 and sys.argv[1] in ('controller','de-transport','start-transport','de','fi','disable-de','disable-fi'),'invalid_stage_mode')
         stage=Path(sys.argv[2])
         need(stage.resolve()==stage and stage.parent==Path('/run') and
              re.fullmatch(r'by-customer-dns-[0-9]+-[0-9]+',stage.name),'invalid_stage_path')
         with open('/run/lock/mnebyvpn-by-customer-dns.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            {'controller':install_controller,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi}[sys.argv[1]](stage)
+            {'controller':install_controller,'de-transport':install_de_transport,
+             'start-transport':start_transport,'de':install_de,'fi':install_fi,'disable-de':disable_de,'disable-fi':disable_fi}[sys.argv[1]](stage)
     except (OSError,ValueError,TypeError,subprocess.SubprocessError) as error:
         print('BY_DNS_INSTALL_BLOCKED='+(str(error) if isinstance(error,Blocked) else type(error).__name__),file=sys.stderr)
         sys.exit(2)

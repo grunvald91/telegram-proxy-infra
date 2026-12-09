@@ -143,13 +143,17 @@ jobs:
           ru "umask 077; mkdir -m 0700 '$stage'"
           de "umask 077; mkdir -m 0700 '$stage'"
           fi_node "umask 077; mkdir -m 0700 '$stage'"
+          awk '$1=="89.125.90.101" && $2=="ssh-ed25519"' ops/mnebydns-owner-ssh-known_hosts > "$work/de.known_hosts"
           SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ru.cfg" nodekit/by_customer_dns_install.py \
-            app/db/migrations/0160_belarus_de_dns_meter.sql "ru-controller:$stage/"
+            app/db/migrations/0160_belarus_de_dns_meter.sql "$work/de.known_hosts" "ru-controller:$stage/"
           ru "timeout 110s python3 '$stage/by_customer_dns_install.py' controller '$stage'"
           ru 'cat /root/mnebyvpn-controller/config/by-de-dns-meter.dsn' > "$work/meter.dsn"
+          ru 'cat /root/mnebyvpn-controller/config/by-de-dns-meter-ssh.pub' > "$work/meter.pub"
           chmod 0600 "$work/meter.dsn"
           SSHPASS="$DE_PASSWORD" sshpass -e scp -F "$work/de.cfg" nodekit/by_customer_dns_install.py \
-            "$RUNNER_TEMP/source.sha" "$work/meter.dsn" "de-node:$stage/"
+            "$RUNNER_TEMP/source.sha" "$work/meter.dsn" "$work/meter.pub" "de-node:$stage/"
+          de "timeout 70s python3 '$stage/by_customer_dns_install.py' de-transport '$stage'"
+          ru "timeout 65s python3 '$stage/by_customer_dns_install.py' start-transport '$stage'"
           SSHPASS="$DE_PASSWORD" sshpass -e scp -F "$work/de.cfg" \
             "$RUNNER_TEMP/by-source.tgz" "de-node:$stage/source.tgz"
           rm -f -- "$work/meter.dsn"
