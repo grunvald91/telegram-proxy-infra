@@ -1,4 +1,4 @@
-name: Trace public YouTube media egress with the live BY DNS policy
+name: Compare public YouTube playback on the German and Finnish ingress
 on:
   push:
     branches: [diag/by-youtube-browser-playback-20261209]
@@ -25,17 +25,9 @@ jobs:
           set -Eeuo pipefail
           test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
           work="$(mktemp -d)"
-          cleanup() {
-            if [[ -S "$work/control" ]]; then ssh -F /dev/null -S "$work/control" -O exit root@89.125.90.101 >/dev/null 2>&1 || true; fi
-            rm -rf "$work"
-          }
-          trap cleanup EXIT
-          sshpass -e ssh -F /dev/null -o StrictHostKeyChecking=yes \
-            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
-            -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR \
-            -M -S "$work/control" -fN -D 127.0.0.1:18089 root@89.125.90.101
+          trap 'rm -rf "$work"' EXIT
           de='89.125.90.101'
-          sshpass -e ssh -F /dev/null -S "$work/control" -o StrictHostKeyChecking=yes \
+          sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes \
             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
             -o ConnectTimeout=10 -o LogLevel=ERROR root@"$de" 'python3 -B -' >"$work/rules.json" <<'PYRULES'
           import hashlib, json, os, re, shlex, stat, subprocess
@@ -73,13 +65,15 @@ jobs:
           from pathlib import Path
           from playwright.sync_api import sync_playwright
 
-          EDGE = '89.125.90.101'
+          DE = '89.125.90.101'
+          FI = '217.11.167.91'
           WATCH = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ'
           rules = set(json.loads(Path(os.environ['BY_TEST_ROUTE_FILE']).read_bytes()))
           # The live BY resolver additionally maps the apex and all subdomains
           # of Googlevideo before consulting the pinned policy.
           rules.update(('googlevideo.com','*.googlevideo.com'))
-          ROUTE = '--host-resolver-rules=' + ','.join('MAP '+domain+' '+EDGE for domain in sorted(rules))
+          def browser_route(edge):
+              return '--host-resolver-rules=' + ','.join('MAP '+domain+' '+edge for domain in sorted(rules))
           PUBLIC_HOSTS = {'www.youtube.com','m.youtube.com','youtubei.googleapis.com',
                           'youtube.googleapis.com','jnn-pa.googleapis.com',
                           'youtubeembeddedplayer.googleapis.com','play.google.com',
@@ -99,13 +93,12 @@ jobs:
                       frames:video.getVideoPlaybackQuality()?.totalVideoFrames || 0};
           }"""
 
-          def compare(playwright, mode, args, proxy=None):
+          def compare(playwright, mode, edge):
               counts = Counter()
               issuer = Counter()
               result = {'playback':False, 'media':{}, 'max_seconds':0.0, 'decoded_frames':0}
               browser = playwright.chromium.launch(executable_path=shutil.which('google-chrome'),
-                                                  args=['--autoplay-policy=no-user-gesture-required', *args],
-                                                  proxy=proxy)
+                                                  args=['--autoplay-policy=no-user-gesture-required', browser_route(edge)])
               try:
                   context = browser.new_context(locale='en-US')
                   page = context.new_page()
@@ -117,16 +110,16 @@ jobs:
                       url = urlsplit(resp['url'])
                       domain = url.hostname or ''
                       if domain in PUBLIC_HOSTS:
-                          target='edge' if resp.get('remoteIPAddress')==EDGE else 'other'
+                          target='edge' if resp.get('remoteIPAddress')==edge else 'other'
                           role='player' if url.path.startswith('/youtubei/v1/player') else 'aux'
                           issuer[(domain,target,role,int(resp['status']))]+=1
                       if domain.endswith('.googlevideo.com'):
                           proto = resp.get('protocol', '')
                           wanted = ('h3', 'h2', 'http/1.1')
-                          route = 'edge' if resp.get('remoteIPAddress')==EDGE else 'other'
+                          route = 'edge' if resp.get('remoteIPAddress')==edge else 'other'
                           is_media = url.path.endswith('/videoplayback')
                           signed_ip = parse_qs(url.query).get('ip') if is_media else None
-                          ip_scope = 'de' if signed_ip==[EDGE] else 'different' if signed_ip else 'none'
+                          ip_scope = 'de' if signed_ip==[edge] else 'different' if signed_ip else 'none'
                           counts[(route, proto if proto in wanted else 'other', int(resp['status']),
                                   'video' if is_media else 'aux', ip_scope)] += 1
 
@@ -173,8 +166,6 @@ jobs:
           if not shutil.which('google-chrome'):
               raise SystemExit('CHROME_UNAVAILABLE_ON_RUNNER')
           with sync_playwright() as playwright:
-              compare(playwright,'DE_EGRESS_TCP',['--disable-quic'],
-                      proxy={'server':'socks5://127.0.0.1:18089'})
-              compare(playwright,'DE_ROUTE_TCP',[ROUTE,'--disable-quic'])
-              compare(playwright,'DE_ROUTE_DEFAULT',[ROUTE])
+              compare(playwright,'DE_INGRESS',DE)
+              compare(playwright,'FI_INGRESS',FI)
           PY
