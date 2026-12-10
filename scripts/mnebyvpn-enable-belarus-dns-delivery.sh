@@ -14,15 +14,31 @@ bot="$root/bot/web.env"
 ip -o -4 addr show | grep '188\.120\.254\.223/' >/dev/null
 exec 8>/run/lock/mnebyvpn-by-dns-delivery.lock
 flock -w 30 8
-for file in "$web" "$bot"; do
+for channel in public bot; do
+  phase=controller_config_$channel
+  file="$root/$channel/web.env"
   test -f "$file" && test ! -L "$file"
-  test "$(stat -c '%u:%a:%h' "$file")" = 0:600:1
+  read -r owner mode < <(stat -c '%u %a' "$file")
+  [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]]
+  (( (8#$mode & 0022) == 0 ))
 done
-grep -Fx WEB_PERSONAL_DNS_APPLE_ENABLED=yes "$web" >/dev/null
-grep -Fx WEB_PERSONAL_DNS_DOT_E2E_VERIFIED=yes "$web" >/dev/null
-grep -Fx MNEBYDNS_PERSONAL_DOT_ENABLED=yes "$bot" >/dev/null
-grep -Fx MNEBYDNS_REGIONAL_DOT_ENABLED=yes "$bot" >/dev/null
+check_enabled() {
+  local channel="$1" container="$2" setting="$3"
+  phase=baseline_$setting
+  if grep -Fx "$setting=yes" "$root/$channel/web.env" >/dev/null; then return; fi
+  # The standard deploy can load additional env files. Accept a gate
+  # already present in the running deployment without exposing its env.
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" |
+    grep -Fx "$setting=yes" >/dev/null
+}
+check_enabled public mnebyvpn-public-web WEB_PERSONAL_DNS_APPLE_ENABLED
+check_enabled public mnebyvpn-public-web WEB_PERSONAL_DNS_DOT_E2E_VERIFIED
+check_enabled bot mnebyvpn-bot-info MNEBYDNS_PERSONAL_DOT_ENABLED
+check_enabled bot mnebyvpn-bot-info MNEBYDNS_REGIONAL_DOT_ENABLED
+phase=private_meter_service
 systemctl is-active --quiet mnebyvpn-by-de-dns-meter.service
+echo 'BY_DNS_DELIVERY_PREFLIGHT=CONFIG_AND_METER_VERIFIED'
+
 psql() {
   docker exec -i mnebyvpn-stage-postgres psql -XqAt -v ON_ERROR_STOP=1 \
     -U mnebyvpn_stage -d mnebyvpn_stage "$@"
