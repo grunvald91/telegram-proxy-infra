@@ -33,8 +33,14 @@ check_enabled() {
 }
 check_enabled public mnebyvpn-public-web WEB_PERSONAL_DNS_APPLE_ENABLED
 check_enabled public mnebyvpn-public-web WEB_PERSONAL_DNS_DOT_E2E_VERIFIED
-check_enabled bot mnebyvpn-bot-info MNEBYDNS_PERSONAL_DOT_ENABLED
-check_enabled bot mnebyvpn-bot-info MNEBYDNS_REGIONAL_DOT_ENABLED
+# The owner requested public paid delivery in the bot as well as on the
+# website. The node proof covers the paid aliases. Use the existing paid
+# Personal DNS cabinet to deliver the matching profiles.
+phase=bot_worker_environment
+if [[ -f "$root/bot/worker.env" ]]; then
+  ! grep -E '^(MNEBYDNS_(PERSONAL_DOT|REGIONAL_DOT|BY_CUSTOMER_ISSUANCE)_ENABLED)=.*' "$root/bot/worker.env" |
+    grep -vE '=yes$' >/dev/null
+fi
 phase=private_meter_service
 systemctl is-active --quiet mnebyvpn-by-de-dns-meter.service
 echo 'BY_DNS_DELIVERY_PREFLIGHT=CONFIG_AND_METER_VERIFIED'
@@ -82,10 +88,11 @@ recover() {
   echo 'BY_DNS_DELIVERY=ROLLED_BACK_CONFIGURATION'
 }
 trap recover EXIT
-for channel in public bot; do
-  awk -F= -v key="$key" '$1!=key' "$stage/$channel.before" > "$stage/$channel.after"
-  printf '%s=yes\n' "$key" >> "$stage/$channel.after"
-done
+awk -F= -v key="$key" '$1!=key' "$stage/public.before" > "$stage/public.after"
+printf '%s=yes\n' "$key" >> "$stage/public.after"
+awk -F= -v key="$key" '$1!=key && $1!="MNEBYDNS_PERSONAL_DOT_ENABLED" && $1!="MNEBYDNS_REGIONAL_DOT_ENABLED"' \
+  "$stage/bot.before" > "$stage/bot.after"
+printf '%s\n' "$key=yes" MNEBYDNS_PERSONAL_DOT_ENABLED=yes MNEBYDNS_REGIONAL_DOT_ENABLED=yes >> "$stage/bot.after"
 replace_file "$stage/public.after" "$web"
 replace_file "$stage/bot.after" "$bot"
 phase=website_canary
@@ -98,6 +105,9 @@ phase=verify_delivery
 for container in mnebyvpn-public-web mnebyvpn-bot-info; do
   test "$(docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$container")" = "true mnebyvpn-stage-web:$sha"
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" | grep -Fx "$key=yes" >/dev/null
+done
+for setting in MNEBYDNS_PERSONAL_DOT_ENABLED MNEBYDNS_REGIONAL_DOT_ENABLED; do
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mnebyvpn-bot-info | grep -Fx "$setting=yes" >/dev/null
 done
 committed=yes
 echo 'BY_DNS_DELIVERY=WEBSITE_AND_TELEGRAM_ENABLED'
