@@ -61,4 +61,54 @@ class UnifiedSubscriptionReleaseTests(unittest.TestCase):
         expected=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
         self.assertEqual(rollout.git_blob(raw),expected)
 
+
+    def test_existing_worker_recovers_only_with_verified_preflight(self):
+        def show(prop):
+            return {"ActiveState":"failed","SubState":"running","MainPID":"42"}[prop]
+        with patch.object(rollout,"verify_existing_subscription_worker") as verify, \
+             patch.object(rollout,"active",side_effect=[False,True,True,True,True,True]), \
+             patch.object(rollout,"show",side_effect=show), \
+             patch.object(rollout,"cmd") as run, \
+             patch.object(rollout.time,"sleep"), \
+             patch.object(rollout.web,"write_atomic") as write, \
+             patch.object(rollout.web,"launch") as launch:
+            stage=Path("/run/fi-awg-subscription.test1234")
+            rollout.recover_existing_subscription_worker(stage)
+            verify.assert_called_once_with(stage)
+            run.assert_called_once_with(["systemctl","start",rollout.UNIT],timeout=38)
+            write.assert_not_called()
+            launch.assert_not_called()
+
+    def test_existing_worker_active_is_noop(self):
+        with patch.object(rollout,"verify_existing_subscription_worker"), \
+             patch.object(rollout,"active",return_value=True), \
+             patch.object(rollout,"show",side_effect=lambda p:{"SubState":"running","MainPID":"42"}[p]), \
+             patch.object(rollout,"cmd") as run:
+            rollout.recover_existing_subscription_worker(Path("/unused"))
+            run.assert_not_called()
+
+    def test_failed_existing_worker_preflight_does_not_start(self):
+        with patch.object(rollout,"verify_existing_subscription_worker",side_effect=rollout.Blocked("drift")), \
+             patch.object(rollout,"cmd") as run:
+            with self.assertRaises(rollout.Blocked):
+                rollout.recover_existing_subscription_worker(Path("/unused"))
+            run.assert_not_called()
+
+    def test_worker_that_exits_after_start_is_not_reported_recovered(self):
+        with patch.object(rollout,"verify_existing_subscription_worker"), \
+             patch.object(rollout,"active",side_effect=[False,False]), \
+             patch.object(rollout,"show",return_value="failed"), \
+             patch.object(rollout,"cmd") as run, patch.object(rollout.time,"sleep"):
+            with self.assertRaises(rollout.Blocked):
+                rollout.recover_existing_subscription_worker(Path("/unused"))
+            run.assert_called_once_with(["systemctl","start",rollout.UNIT],timeout=38)
+
+    def test_already_selected_release_routes_to_recovery_not_old_cutover(self):
+        with patch.object(rollout,"show",return_value=str(rollout.NEW_RELEASE)), \
+             patch.object(rollout,"recover_existing_subscription_worker") as recover, \
+             patch.object(rollout,"preflight") as old_preflight:
+            rollout.activate(Path("/unused"))
+            recover.assert_called_once_with(Path("/unused"))
+            old_preflight.assert_not_called()
+
 if __name__=="__main__":unittest.main()
