@@ -423,18 +423,56 @@ def activate(stage:Path)->None:
             raise Blocked("worker rollback incomplete")
         raise
 
+
+def acquire_activation_lock()->int:
+    # Preserve the same inode and exclusion contract. A legacy permission
+    # mismatch can be tightened only after obtaining the exclusive lock.
+    if os.geteuid()!=0:
+        raise Blocked("activation lock requires root")
+    try:
+        fd=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o600)
+    except OSError:
+        raise Blocked("activation lock open failed") from None
+    try:
+        def identity():
+            meta=os.fstat(fd)
+            if meta.st_uid!=0:
+                raise Blocked("activation lock owner")
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1 or meta.st_size!=0:
+                raise Blocked("activation lock unsafe object")
+            if stat.S_IMODE(meta.st_mode)&0o7111:
+                raise Blocked("activation lock unexpected mode")
+            current=LOCK.lstat()
+            if (current.st_dev,current.st_ino)!=(meta.st_dev,meta.st_ino):
+                raise Blocked("activation lock inode changed")
+            return meta
+        identity()
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("activation lock busy") from None
+        meta=identity()
+        if stat.S_IMODE(meta.st_mode)!=0o600:
+            os.fchmod(fd,0o600)
+            if stat.S_IMODE(identity().st_mode)!=0o600:
+                raise Blocked("activation lock mode repair failed")
+            print("FI_AWG_SUB_LOCK=MODE_REPAIRED",flush=True)
+        else:
+            print("FI_AWG_SUB_LOCK=ACQUIRED",flush=True)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def main()->int:
     parser=argparse.ArgumentParser()
     parser.add_argument("--stage",type=Path,required=True)
     parser.add_argument("--mode",choices=("diagnose","activate"),default="activate")
     args=parser.parse_args()
     try:
-        fd=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        fd=acquire_activation_lock()
         try:
-            meta=os.fstat(fd)
-            if meta.st_uid!=0 or meta.st_mode&0o077 or not stat.S_ISREG(meta.st_mode):
-                raise Blocked("untrusted activation lock")
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if args.mode=="diagnose":
                 preflight()
                 staged(args.stage)
@@ -455,7 +493,30 @@ def main()->int:
             "incomplete existing module graph":"PG_GRAPH",
             "untrusted protected config":"UNTRUSTED_FILE",
             "missing protected config":"FILE_MISSING",
-            "untrusted activation lock":"LOCK",
+            "activation lock requires root":"LOCK_ROOT",
+            "activation lock open failed":"LOCK_OPEN",
+            "activation lock owner":"LOCK_OWNER",
+            "activation lock unsafe object":"LOCK_OBJECT",
+            "activation lock unexpected mode":"LOCK_MODE",
+            "activation lock inode changed":"LOCK_INODE",
+            "activation lock busy":"LOCK_BUSY",
+            "activation lock mode repair failed":"LOCK_MODE_REPAIR",
+            "existing worker definition not approved":"WORKER_DEFINITION",
+            "existing worker boot approval missing":"WORKER_BOOT",
+            "existing worker command drift":"WORKER_COMMAND",
+            "existing base unit untrusted":"WORKER_BASE",
+            "existing worker sandbox drift":"WORKER_SANDBOX",
+            "existing worker approval not valid":"WORKER_APPROVAL",
+            "existing worker release untrusted":"WORKER_RELEASE",
+            "existing worker source drift":"WORKER_SOURCE",
+            "existing worker dependencies missing":"WORKER_DEPS",
+            "existing subscriber identity invalid":"WORKER_SEED",
+            "existing worker environment incomplete":"WORKER_ENV",
+            "existing subscriber release environment incomplete":"WEB_ENV",
+            "existing FI public key invalid":"FI_PUBLIC_KEY",
+            "fresh FI E2E or existing client release missing":"FI_PROOF_OR_RELEASE",
+            "existing worker transition in progress":"WORKER_TRANSITION",
+            "existing worker did not stay active":"WORKER_EXITED",
         }
         print("FI_AWG_SUB_BLOCK_REASON="+reasons.get(str(exc),"OTHER_REFUSAL"),file=sys.stderr)
         print("FI_AWG_UNIFIED_SUBSCRIPTION=BLOCKED",file=sys.stderr)
