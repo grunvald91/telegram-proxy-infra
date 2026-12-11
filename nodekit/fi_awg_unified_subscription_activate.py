@@ -268,7 +268,7 @@ def verify_existing_subscription_worker(stage:Path)->None:
     raw=root_systemd_dropin(OVERRIDE)
     expected_argv="/opt/mnebyvpn-controller/current/bin/node --experimental-strip-types "+str(NEW_RELEASE/WORKER)
     actual=show("ExecStart")
-    argv=re.findall(r"(?:^|[;{]\\s*)argv\\[\\]=([^;]+)",actual)
+    argv=re.findall(r"(?:^|[;{]\s*)argv\[\]=([^;]+)",actual)
     if (raw.count(str(NEW_RELEASE).encode())!=2 or
         raw.count(b"WorkingDirectory=")!=1 or raw.count(b"ExecStart=")!=2 or
         len(argv)!=1 or argv[0].strip()!=expected_argv):
