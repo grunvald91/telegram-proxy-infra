@@ -111,4 +111,95 @@ class UnifiedSubscriptionReleaseTests(unittest.TestCase):
             recover.assert_called_once_with(Path("/unused"))
             old_preflight.assert_not_called()
 
+
+    def test_existing_lock_mode_is_repaired_on_same_inode(self):
+        import stat
+        from types import SimpleNamespace
+        real_fstat=os.fstat
+        def root_stat(fd):
+            s=real_fstat(fd)
+            return SimpleNamespace(st_uid=0,st_mode=s.st_mode,st_nlink=s.st_nlink,
+                                   st_size=s.st_size,st_dev=s.st_dev,st_ino=s.st_ino)
+        with tempfile.TemporaryDirectory() as d:
+            lock=Path(d)/"activation.lock"
+            lock.touch()
+            lock.chmod(0o644)
+            before=lock.stat().st_ino
+            with patch.object(rollout,"LOCK",lock), patch.object(os,"geteuid",return_value=0), patch.object(os,"fstat",side_effect=root_stat):
+                fd=rollout.acquire_activation_lock()
+                try:
+                    self.assertEqual(lock.stat().st_ino,before)
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode),0o600)
+                    other=os.open(lock,os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            rollout.fcntl.flock(other,rollout.fcntl.LOCK_EX|rollout.fcntl.LOCK_NB)
+                    finally:
+                        os.close(other)
+                finally:
+                    os.close(fd)
+
+    def test_busy_lock_is_not_modified_or_removed(self):
+        import stat
+        from types import SimpleNamespace
+        real_fstat=os.fstat
+        def root_stat(fd):
+            s=real_fstat(fd)
+            return SimpleNamespace(st_uid=0,st_mode=s.st_mode,st_nlink=s.st_nlink,
+                                   st_size=s.st_size,st_dev=s.st_dev,st_ino=s.st_ino)
+        with tempfile.TemporaryDirectory() as d:
+            lock=Path(d)/"activation.lock"
+            lock.touch()
+            lock.chmod(0o644)
+            holder=os.open(lock,os.O_RDWR)
+            try:
+                rollout.fcntl.flock(holder,rollout.fcntl.LOCK_EX)
+                with patch.object(rollout,"LOCK",lock), patch.object(os,"geteuid",return_value=0), patch.object(os,"fstat",side_effect=root_stat):
+                    with self.assertRaisesRegex(rollout.Blocked,"activation lock busy"):
+                        rollout.acquire_activation_lock()
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode),0o644)
+            finally:
+                os.close(holder)
+
+    def test_untrusted_lock_objects_are_never_repaired(self):
+        from types import SimpleNamespace
+        real_fstat=os.fstat
+        def root_stat(fd):
+            s=real_fstat(fd)
+            return SimpleNamespace(st_uid=0,st_mode=s.st_mode,st_nlink=s.st_nlink,
+                                   st_size=s.st_size,st_dev=s.st_dev,st_ino=s.st_ino)
+        with tempfile.TemporaryDirectory() as d:
+            target=Path(d)/"target"
+            target.write_bytes(b"")
+            target.chmod(0o644)
+            lock=Path(d)/"activation.lock"
+            with patch.object(rollout,"LOCK",lock), patch.object(os,"geteuid",return_value=0), patch.object(os,"fstat",side_effect=root_stat):
+                lock.symlink_to(target)
+                with self.assertRaisesRegex(rollout.Blocked,"activation lock open failed"):
+                    rollout.acquire_activation_lock()
+                lock.unlink()
+                os.link(target,lock)
+                with self.assertRaisesRegex(rollout.Blocked,"activation lock unsafe object"):
+                    rollout.acquire_activation_lock()
+                lock.unlink()
+                lock.write_bytes(b"unexpected data")
+                with self.assertRaisesRegex(rollout.Blocked,"activation lock unsafe object"):
+                    rollout.acquire_activation_lock()
+                self.assertEqual(lock.read_bytes(),b"unexpected data")
+
+    def test_nonroot_owned_lock_is_not_modified(self):
+        from types import SimpleNamespace
+        real_fstat=os.fstat
+        def foreign_stat(fd):
+            s=real_fstat(fd)
+            return SimpleNamespace(st_uid=1000,st_mode=s.st_mode,st_nlink=s.st_nlink,
+                                   st_size=s.st_size,st_dev=s.st_dev,st_ino=s.st_ino)
+        with tempfile.TemporaryDirectory() as d:
+            lock=Path(d)/"activation.lock"
+            lock.touch()
+            with patch.object(rollout,"LOCK",lock), patch.object(os,"geteuid",return_value=0), patch.object(os,"fstat",side_effect=foreign_stat), patch.object(os,"fchmod") as chmod:
+                with self.assertRaisesRegex(rollout.Blocked,"activation lock owner"):
+                    rollout.acquire_activation_lock()
+                chmod.assert_not_called()
+
 if __name__=="__main__":unittest.main()
