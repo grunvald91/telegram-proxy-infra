@@ -249,7 +249,222 @@ def replace_env(raw:bytes,changes:dict[str,str])->bytes:
         if name not in seen:lines.append(name+"="+value)
     return ("\n".join(lines)+"\n").encode()
 
+
+def verify_existing_subscription_worker(stage:Path)->None:
+    """Only recover the already-approved, installed mixed-profile worker.
+    This path never installs a release, rotates a key or restarts the website.
+    """
+    if os.geteuid()!=0 or RU+"/" not in cmd(["ip","-o","-4","addr","show"]).stdout:
+        raise Blocked("not RU188 root")
+    if (show("WorkingDirectory")!=str(NEW_RELEASE) or
+        show("LoadState")!="loaded" or show("NeedDaemonReload")!="no" or
+        show("UnitFileState")!="enabled" or
+        show("DropInPaths").split()!=[str(OVERRIDE)]):
+        raise Blocked("existing worker definition not approved")
+    base=Path("/etc/systemd/system")/UNIT
+    boot=base.parent/"multi-user.target.wants"/UNIT
+    if show("FragmentPath")!=str(base) or not boot.is_symlink() or boot.resolve(strict=True)!=base:
+        raise Blocked("existing worker boot approval missing")
+    raw=root_systemd_dropin(OVERRIDE)
+    expected_argv="/opt/mnebyvpn-controller/current/bin/node --experimental-strip-types "+str(NEW_RELEASE/WORKER)
+    actual=show("ExecStart")
+    argv=re.findall(r"(?:^|[;{]\\s*)argv\\[\\]=([^;]+)",actual)
+    if (raw.count(str(NEW_RELEASE).encode())!=2 or
+        raw.count(b"WorkingDirectory=")!=1 or raw.count(b"ExecStart=")!=2 or
+        len(argv)!=1 or argv[0].strip()!=expected_argv):
+        raise Blocked("existing worker command drift")
+    if (base.is_symlink() or not base.is_file() or base.stat().st_uid!=0 or
+        base.stat().st_mode&0o022 or base.stat().st_size>8192):
+        raise Blocked("existing base unit untrusted")
+    base_raw=base.read_bytes()
+    for required in (b"ConditionPathExists=/root/mnebyvpn-controller/approvals/awg-delivery.enable",
+        b"EnvironmentFile=/root/mnebyvpn-controller/config/awg-delivery.env",
+        b"ProtectSystem=strict",b"NoNewPrivileges=yes",b"IPAddressDeny=any",b"Restart=no"):
+        if base_raw.count(required)!=1:
+            raise Blocked("existing worker sandbox drift")
+    marker=Path("/root/mnebyvpn-controller/approvals/awg-delivery.enable")
+    if trusted(marker,128)!=b"FI217_AWG_WORKER_OWNER_APPROVED_V1\n":
+        raise Blocked("existing worker approval not valid")
+    blobs=staged(stage)
+    if NEW_RELEASE.is_symlink() or not NEW_RELEASE.is_dir() or NEW_RELEASE.stat().st_uid!=0:
+        raise Blocked("existing worker release untrusted")
+    for rel,payload in blobs.items():
+        if trusted(NEW_RELEASE/rel,100000)!=payload:
+            raise Blocked("existing worker source drift")
+    if not (NEW_RELEASE/"node_modules/pg/package.json").is_file() or (NEW_RELEASE/"node_modules").is_symlink():
+        raise Blocked("existing worker dependencies missing")
+    seed=trusted(SEED,128).decode("ascii").strip()
+    if not HEX.fullmatch(seed) or seed=="0"*64:
+        raise Blocked("existing subscriber identity invalid")
+    worker=trusted(WORKER_ENV)
+    if replace_env(worker,{KEY:seed,"MNEBYVPN_ENV":"production","MNEBYVPN_AWG_DELIVERY_WORKER":"enabled"})!=worker:
+        raise Blocked("existing worker environment incomplete")
+    public=web.read_env(trusted(PUBLIC_ENV))[1]
+    if public.get(KEY)!=seed or any(public.get(k)!="yes" for k in (
+        "WEB_FI_AWG_IN_SUBSCRIPTION_ENABLED","WEB_FI_AWG_MATERIAL_ENABLED",
+        "WEB_FI_AWG_REGISTRATION_ENABLED","WEB_NETWORK_PROVISIONING_VERIFIED")):
+        raise Blocked("existing subscriber release environment incomplete")
+    pub=public.get("WEB_FI_AWG_SERVER_PUBLIC_KEY","")
+    if not web.valid_key(pub):
+        raise Blocked("existing FI public key invalid")
+    web.site_info()
+    status=web.sql(
+      "SELECT (SELECT CASE WHEN state='verified' "
+      "AND verified_at>clock_timestamp()-interval '1 hour' "
+      "AND verified_at<=clock_timestamp()+interval '30 seconds' "
+      "AND external_e2e_proof_sha256 ~ '^[a-f0-9]{64}
+    print("FI_AWG_SUB_STAGE=PINNED_INPUTS_BEGIN",flush=True)
+    blobs=staged(stage)
+    print("FI_AWG_SUB_STAGE=PINNED_INPUTS_VERIFIED",flush=True)
+    stage_release(stage,blobs)
+    print("FI_AWG_SUB_STAGE=IMMUTABLE_RELEASE_VERIFIED",flush=True)
+    old_worker=trusted(WORKER_ENV)
+    old_web=trusted(PUBLIC_ENV)
+    value=subscription_seed()
+    worker_next=replace_env(old_worker,{KEY:value})
+    web_next=replace_env(old_web,{KEY:value,
+        "WEB_FI_AWG_IN_SUBSCRIPTION_ENABLED":"yes"})
+    new_override=old_override.replace(str(OLD).encode(),str(NEW_RELEASE).encode())
+    if new_override.count(str(NEW_RELEASE).encode())!=2:
+        raise Blocked("unknown new worker override")
+    changed_unit=False
+    changed_worker_env=False
+    changed_web_env=False
+    changed_web_container=False
+    image,_=web.site_info()
+    try:
+        # Worker changes before website can advertise any previously ungranted FI peers.
+        web.write_atomic(WORKER_ENV,worker_next);changed_worker_env=True
+        put_systemd_dropin(new_override);changed_unit=True
+        cmd(["systemctl","daemon-reload"])
+        cmd(["systemctl","restart",UNIT],timeout=38)
+        for _ in range(8):
+            if active() and show("WorkingDirectory")==str(NEW_RELEASE):
+                break
+            time.sleep(1)
+        if not active() or show("WorkingDirectory")!=str(NEW_RELEASE):
+            raise Blocked("new controller worker did not start")
+        # Safe canary using the currently deployed verified web image.
+        candidate=Path("/opt/mnebyvpn/public/.fi217-subscription-next.env")
+        if candidate.exists() or candidate.is_symlink():
+            raise Blocked("stale website configuration candidate")
+        web.write_atomic(candidate,web_next)
+        try:
+            name="mnebyvpn-fi-sub-canary"
+            if cmd(["docker","inspect",name],check=False).returncode==0:
+                raise Blocked("web canary name already used")
+            web.launch(image,name,18797,candidate,{},temporary=True)
+            web.healthy(18797)
+        finally:
+            cmd(["docker","rm","-f","mnebyvpn-fi-sub-canary"],check=False,timeout=15)
+            candidate.unlink(missing_ok=True)
+        web.write_atomic(PUBLIC_ENV,web_next);changed_web_env=True
+        # Mark rollback needed BEFORE stopping: a partial stop or failed
+        # removal must still restore the old website, never leave it off.
+        changed_web_container=True
+        cmd(["docker","stop","-t","12",web.WEB_NAME],timeout=22)
+        cmd(["docker","rm",web.WEB_NAME],timeout=15)
+        web.launch(image,web.WEB_NAME,8792,PUBLIC_ENV,{},temporary=False)
+        web.healthy(8792)
+        if not active() or show("WorkingDirectory")!=str(NEW_RELEASE):
+            raise Blocked("AWG controller worker no longer active")
+        print("FI_AWG_UNIFIED_SUBSCRIPTION=ENABLED;RU188_WORKER=ACTIVE;WEB=ACTIVE;KEYS=PROTECTED;CUSTOMER_RELEASE=UNCHANGED")
+    except BaseException:
+        # Preserve all preexisting customer grants, billing and public token rows.
+        if changed_web_env:web.write_atomic(PUBLIC_ENV,old_web)
+        if changed_web_container:
+            cmd(["docker","rm","-f",web.WEB_NAME],check=False,timeout=15)
+            web.launch(image,web.WEB_NAME,8792,PUBLIC_ENV,{},temporary=False)
+            web.healthy(8792)
+        if changed_unit:put_systemd_dropin(old_override)
+        if changed_worker_env:web.write_atomic(WORKER_ENV,old_worker)
+        if changed_unit:
+            cmd(["systemctl","daemon-reload"])
+            cmd(["systemctl","restart",UNIT],timeout=38)
+        if not active() or show("WorkingDirectory")!=str(OLD):
+            raise Blocked("worker rollback incomplete")
+        raise
+
+def main()->int:
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--stage",type=Path,required=True)
+    parser.add_argument("--mode",choices=("diagnose","activate"),default="activate")
+    args=parser.parse_args()
+    try:
+        fd=os.open(LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        try:
+            meta=os.fstat(fd)
+            if meta.st_uid!=0 or meta.st_mode&0o077 or not stat.S_ISREG(meta.st_mode):
+                raise Blocked("untrusted activation lock")
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if args.mode=="diagnose":
+                preflight()
+                staged(args.stage)
+                print("FI_AWG_SUB_DIAG=READY;ACTIVATION_PERFORMED=false",flush=True)
+            else:
+                activate(args.stage)
+        finally:os.close(fd)
+        return 0
+    except Blocked as exc:
+        # Small closed vocabulary: never emit arbitrary filesystem paths,
+        # credentials, SQL or subprocess diagnostics into GitHub Actions.
+        reasons={
+            "untrusted source stage":"UNTRUSTED_STAGE",
+            "unapproved FI subscription source":"SOURCE_PIN_MISMATCH",
+            "untrusted release root":"RELEASE_ROOT",
+            "untrusted candidate directory":"EXISTING_RELEASE",
+            "existing candidate differs":"CANDIDATE_DRIFT",
+            "incomplete existing module graph":"PG_GRAPH",
+            "untrusted protected config":"UNTRUSTED_FILE",
+            "missing protected config":"FILE_MISSING",
+            "untrusted activation lock":"LOCK",
+        }
+        print("FI_AWG_SUB_BLOCK_REASON="+reasons.get(str(exc),"OTHER_REFUSAL"),file=sys.stderr)
+        print("FI_AWG_UNIFIED_SUBSCRIPTION=BLOCKED",file=sys.stderr)
+        return 2
+    except (OSError,ValueError,TypeError,UnicodeError,subprocess.SubprocessError):
+        print("FI_AWG_UNIFIED_SUBSCRIPTION=BLOCKED",file=sys.stderr)
+        return 2
+
+if __name__=="__main__":sys.exit(main())
+ "
+      "AND server_public_key='"+pub+"' "
+      "AND endpoint_host='fi.mnebyvpn.site' AND listen_port=51821 "
+      "THEN 'ready' ELSE 'blocked' END "
+      "FROM public.vpn_awg_node_pools WHERE node_id='fi-test-01'),"
+      "(SELECT status FROM public.vpn_node_enrollment_inventory "
+      "WHERE node_id='fi-test-01'),"
+      "(SELECT enabled::text FROM public.vpn_release_flags "
+      "WHERE feature='vpn_awg_clients');")
+    if status!="ready|enrolled|true":
+        raise Blocked("fresh FI E2E or existing client release missing")
+    print("FI_AWG_EXISTING_WORKER_PREFLIGHT=VERIFIED",flush=True)
+
+
+def recover_existing_subscription_worker(stage:Path)->None:
+    verify_existing_subscription_worker(stage)
+    if active():
+        if show("SubState")!="running" or int(show("MainPID"))<=1:
+            raise Blocked("existing worker not running normally")
+        result="ALREADY_ACTIVE"
+    else:
+        if show("ActiveState") not in ("inactive","failed"):
+            raise Blocked("existing worker transition in progress")
+        # A single bounded start of the already approved service. No new
+        # marker, enable, restart loop, environment change or web cutover.
+        cmd(["systemctl","start",UNIT],timeout=38)
+        for _ in range(5):
+            time.sleep(4)
+            if not active() or show("SubState")!="running" or int(show("MainPID"))<=1:
+                raise Blocked("existing worker did not stay active")
+        result="RECOVERED"
+    print("FI_AWG_EXISTING_WORKER="+result+
+          ";CUSTOMER_E2E=UNVERIFIED;WEB_UNCHANGED=true;KEYS_UNCHANGED=true",flush=True)
+
 def activate(stage:Path)->None:
+    if show("WorkingDirectory")==str(NEW_RELEASE):
+        recover_existing_subscription_worker(stage)
+        return
     old_override=preflight()
     print("FI_AWG_SUB_STAGE=PINNED_INPUTS_BEGIN",flush=True)
     blobs=staged(stage)
