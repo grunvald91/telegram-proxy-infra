@@ -89,7 +89,7 @@ def full_policy(raw, source):
         raise RuntimeError('incomplete_shared_rules')
     if not re.fullmatch(r'[a-f0-9]{64}',source['core_sha256']):
         raise RuntimeError('invalid_shared_source_digest')
-    desired=(json.dumps(rules,separators=(',',':'),ensure_ascii=True)+'\\n').encode()
+    desired=(json.dumps(rules,separators=(',',':'),ensure_ascii=True)+'\n').encode()
     if sha256(desired).hexdigest()!=source['policy_sha256']:
         raise RuntimeError('shared_policy_digest_mismatch')
     current=set(existing); target=set(rules)
