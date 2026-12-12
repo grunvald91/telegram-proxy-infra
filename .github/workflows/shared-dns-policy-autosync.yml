@@ -1,0 +1,80 @@
+name: Shared DNS policy autosync
+on:
+  pull_request:
+    branches: [main]
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+  push:
+    branches: [main, fix/shared-policy-autosync-20261213]
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+  workflow_run:
+    workflows: ['MNEBYDNS owner domain queue reconciler: guarded exact-host canary','Commit permanent ChatGPT Sites to shared stable checkpoint']
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mnebydns-google-public-443-change
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          python3 -B scripts/test_mnebydns_shared_policy_sync.py
+          python3 -B nodekit/tests/test_fi_shared_routes.py
+  inspect:
+    needs: offline
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compile the confirmed common policy and compare the active RU consumer
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -B - <<'PY'
+          import base64,importlib.util,json,shlex,sys
+          from pathlib import Path
+          def load(name,file):
+              spec=importlib.util.spec_from_file_location(name,Path('scripts')/file)
+              mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+          shared=load('shared','mnebydns-shared-policy-sync.py')
+          owner=load('owner','mnebydns-owner-domain-controller-20261110.py')
+          if not owner.live_checkpoint_unchanged():
+              raise SystemExit('SOURCE_CHECKPOINT_NOT_CONFIRMED')
+          # The raw source is not published or printed. Only the verified
+          # checkpoint is used; an active experimental route is never copied.
+          code="import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read().hex().encode())"
+          core=bytes.fromhex(owner.ssh('de',shlex.join(['python3','-c',code,'/opt/mnebydns-dot/Corefile']),40))
+          snapshot=shared.compile_snapshot(core)
+          if not owner.live_checkpoint_unchanged():
+              raise SystemExit('SOURCE_CHANGED_DURING_READ')
+          latest=bytes.fromhex(owner.ssh('de',shlex.join(['python3','-c',code,'/opt/mnebydns-dot/Corefile']),40))
+          if shared.sha(latest)!=snapshot['core_sha256']:
+              raise SystemExit('SOURCE_CHANGED_DURING_COMPILE')
+          # Reuse the read-only, digest-checked active personal-policy helper.
+          opts=['sshpass','-e','ssh','-T','-F','/dev/null','-o','ConnectTimeout=12',*owner.SSH_TRUST,'root@'+owner.RU,
+                'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport']
+          import subprocess
+          archive=subprocess.check_output(['tar','-C','scripts','-cf','-','by-policy-source.py','mnebydns-google-de-personal.py'])
+          bundle=json.loads(owner.cmd(opts,__import__('os').environ['RU_PASS'],timeout=60,input_bytes=archive))
+          raw=base64.b64decode(bundle['policy'],validate=True)
+          assert shared.sha(raw)==bundle['sha256']
+          delta=shared.policy_delta(json.loads(raw),snapshot)
+          catalog=snapshot['catalog']
+          print('SHARED_AUTOSYNC_SOURCE',json.dumps({'exact':len(catalog['exact']),'families':len(catalog['families']),'rules':len(shared.personal_rules(catalog)),'sites':shared.covered(catalog,'a.b.chatgpt.site'),'sha256':snapshot['policy_sha256']}),flush=True)
+          print('SHARED_AUTOSYNC_RU_DIFF',json.dumps({'add':len(delta['added']),'remove':len(delta['removed']),'changed':delta['changed'],'sites_add':{'chatgpt.site','*.chatgpt.site'}<=set(delta['added'])}),flush=True)
+          if delta['changed']:print('::warning::Confirmed common source differs from the active RU personal policy. Deployment adapter must reconcile the full snapshot.')
+          PY
