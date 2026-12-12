@@ -2,10 +2,10 @@ name: Shared DNS policy autosync
 on:
   pull_request:
     branches: [main]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
   push:
-    branches: [main, fix/shared-policy-autosync-20261213]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+    branches: [main]
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
   workflow_run:
     workflows: ['MNEBYDNS owner domain queue reconciler: guarded exact-host canary','Commit permanent ChatGPT Sites to shared stable checkpoint']
     types: [completed]
@@ -27,8 +27,8 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           python3 -B scripts/test_mnebydns_shared_policy_sync.py
-          python3 -B nodekit/tests/test_fi_shared_routes.py
-          python3 -B nodekit/tests/test_google_personal_refresh.py
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_shared_routes.py'
+          python3 -m unittest discover -s nodekit/tests -p 'test_google_personal_refresh.py'
           python3 -m unittest discover -s scripts -p 'test_by_policy_*.py'
   inspect:
     needs: offline
@@ -56,9 +56,8 @@ jobs:
           if-no-files-found: error
   reconcile-ru:
     needs: inspect
-    # Production releases only from the default branch. The reviewed repair
-    # branch is exercised via a one-off push of this workflow itself.
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref == 'refs/heads/fix/shared-policy-autosync-20261213')
+    # Live reconciliation is allowed only after the code is accepted into main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 7
     env:
