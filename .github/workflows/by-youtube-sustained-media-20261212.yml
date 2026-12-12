@@ -1,0 +1,191 @@
+name: Sustained YouTube media delivery through DE89 versus same-egress control
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-youtube-sustained-media-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [edge, direct-de]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Install isolated browser test dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/by-browser"
+          "$RUNNER_TEMP/by-browser/bin/pip" -q --disable-pip-version-check install playwright==1.56.0
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+      - name: Measure continuous real media delivery and playback without service changes
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+          MODE: ${{ matrix.mode }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          work="$(mktemp -d)"
+          cleanup() {
+            if [[ -S "$work/control" ]]; then ssh -F /dev/null -S "$work/control" -O exit root@89.125.90.101 >/dev/null 2>&1 || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          sshpass -e ssh -F /dev/null -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o LogLevel=ERROR \
+            -M -S "$work/control" -fN -D 127.0.0.1:18089 root@89.125.90.101
+          de='89.125.90.101'
+          sshpass -e ssh -F /dev/null -S "$work/control" -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o ConnectTimeout=10 -o LogLevel=ERROR root@"$de" 'python3 -B -' >"$work/rules.json" <<'PYRULES'
+          import hashlib, json, os, re, shlex, stat, subprocess
+          from pathlib import Path
+          unit='mnebydns-by-dot.service'
+          root=Path('/var/lib/mnebydns/by-de89-owner-v1')
+          subprocess.run(['systemctl','is-active','--quiet',unit],check=True)
+          env=subprocess.check_output(['systemctl','show','-p','Environment','--value',unit],text=True)
+          values=dict(x.split('=',1) for x in shlex.split(env) if x.startswith('MNEBYDNS_BY_ROUTE_POLICY_'))
+          path=Path(values['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
+          expected=values['MNEBYDNS_BY_ROUTE_POLICY_SHA256']
+          if path.parent!=root or not re.fullmatch(r'policy-(?:shared|by-sites)-[0-9a-f]{64}[.]json',path.name) or root.is_symlink():
+              raise SystemExit('UNEXPECTED_BY_POLICY_PATH')
+          with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as source:
+              meta=os.fstat(source.fileno())
+              if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=0 or meta.st_mode&0o022:
+                  raise SystemExit('UNEXPECTED_BY_POLICY_MODE')
+              raw=source.read(700001)
+          if len(raw)>700000 or hashlib.sha256(raw).hexdigest()!=expected:
+              raise SystemExit('BY_POLICY_DIGEST_MISMATCH')
+          rules=json.loads(raw)
+          if not isinstance(rules,list) or not 1<=len(rules)<=30000 or any(
+              not isinstance(rule,str) or len(rule)>253 or not re.fullmatch(r'(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+',rule)
+              for rule in rules):
+              raise SystemExit('BY_POLICY_INVALID_DOMAIN_RULES')
+          print(json.dumps(rules,separators=(',',':')))
+          PYRULES
+          export BY_TEST_ROUTE_FILE="$work/rules.json"
+          unset SSHPASS
+          "$RUNNER_TEMP/by-browser/bin/python" -u - <<'PY'
+          import collections, json, os, re, shutil, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          EDGE='89.125.90.101'
+          MODE=os.environ['MODE']
+          assert MODE in ('edge','direct-de')
+          rules=set(json.loads(Path(os.environ['BY_TEST_ROUTE_FILE']).read_bytes()))
+          rules.update(('googlevideo.com','*.googlevideo.com'))
+          ROUTE='--host-resolver-rules='+','.join('MAP '+x+' '+EDGE for x in sorted(rules))
+          def emit(tag,data): print(tag,json.dumps(data,sort_keys=True),flush=True)
+          inspect="""id => {
+            const player=[...document.querySelectorAll('.html5-video-player')].find(x=>x.getVideoData?.()?.video_id===id);
+            const v=player?.querySelector('video.html5-main-video');
+            const status=player?.getPlayerResponse?.()?.playabilityStatus || window.ytInitialPlayerResponse?.playabilityStatus;
+            if(!v || player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'))
+              return {sameClip:!!player,ad:!!player?.classList.contains('ad-showing'),status:status?.status||null,botGate:/confirm you.re not a bot/i.test(status?.reason||'')};
+            v.muted=true;
+            if(v.paused&&!v.ended) void v.play().catch(()=>{});
+            let ahead=0;
+            for(let i=0;i<v.buffered.length;i++) if(v.buffered.start(i)<=v.currentTime+0.1&&v.buffered.end(i)>=v.currentTime) ahead=v.buffered.end(i)-v.currentTime;
+            return {sameClip:true,position:v.currentTime,duration:Number.isFinite(v.duration)?v.duration:0,ready:v.readyState,paused:v.paused,ended:v.ended,ahead,frames:v.getVideoPlaybackQuality()?.totalVideoFrames||0,error:v.error?.code||0,status:status?.status||null};
+          }"""
+          def pct(xs,p):
+              return round(sorted(xs)[min(len(xs)-1,int((len(xs)-1)*p))],3) if xs else None
+          def measure(ctx,clip,seconds,tag):
+              page=ctx.new_page()
+              cdp=ctx.new_cdp_session(page)
+              cdp.send('Network.enable')
+              cdp.send('Network.setCacheDisabled',{'cacheDisabled':True})
+              requests={}; good=set(); routes=collections.Counter(); errors=collections.Counter()
+              data_bytes=0; gaps=[]; last_chunk=None; completed=0; first_data=None
+              def request(e):
+                  u=urlsplit(e['request']['url'])
+                  if (u.hostname or '').endswith('.googlevideo.com') and u.path=='/videoplayback':
+                      requests[e['requestId']]={'start':e.get('timestamp'), 'last':None}
+              def response(e):
+                  i=e['requestId']
+                  if i not in requests:return
+                  r=e['response']; code=int(r['status'])
+                  proto=r.get('protocol','other')
+                  proto=proto if proto in ('h2','http/1.1','h3') else 'other'
+                  routes[('edge' if r.get('remoteIPAddress')==EDGE else 'other')+'_'+proto+'_'+str(code)]+=1
+                  if code in (200,206):good.add(i)
+              def data(e):
+                  nonlocal data_bytes,last_chunk,first_data
+                  i=e['requestId']
+                  if i not in good:return
+                  n=int(e.get('dataLength',0))
+                  if n<=0:return
+                  t=e['timestamp']; data_bytes+=n
+                  if first_data is None:first_data=t
+                  if requests[i]['last'] is not None:gaps.append(t-requests[i]['last'])
+                  requests[i]['last']=t;last_chunk=t
+              def finish(e):
+                  nonlocal completed
+                  i=e['requestId']
+                  if i in good:completed+=1
+              def fail(e):
+                  if e['requestId'] in requests:
+                      err=e.get('errorText','')
+                      errors[err if re.fullmatch(r'net::ERR_[A-Z0-9_]{1,60}',err) else 'other']+=1
+              for name,fn in [('requestWillBeSent',request),('responseReceived',response),('dataReceived',data),('loadingFinished',finish),('loadingFailed',fail)]:
+                  cdp.on('Network.'+name,fn)
+              start=time.monotonic(); last_time=start; last_pos=None; stalls=0; stall_sec=0.0; stall_start=None; max_stall=0.0
+              played=0.0; started=False; startup=None; last_emit=start; last_bytes=0; minimum_buffer=None; state={}; completed_clip=False; probe_error=None
+              try:
+                  page.goto('https://www.youtube.com/watch?v='+clip,wait_until='domcontentloaded',timeout=20000)
+                  consent=page.get_by_role('button',name='Reject all',exact=True)
+                  if consent.count() and consent.first.is_visible(): consent.first.click(timeout=5000)
+                  while time.monotonic()-start<seconds:
+                      page.wait_for_timeout(500)
+                      now=time.monotonic(); dt=now-last_time; last_time=now
+                      state=page.evaluate(inspect,clip)
+                      pos=state.get('position')
+                      if pos is not None:
+                          played=max(played,pos)
+                          if pos>0.25 and not started:started=True;startup=now-start
+                          if started and not state.get('ended'):
+                              ahead=state.get('ahead',0)
+                              minimum_buffer=ahead if minimum_buffer is None else min(minimum_buffer,ahead)
+                              # Stall requires stopped playback and low media readiness, not ads or manual pause.
+                              stopped=last_pos is not None and pos-last_pos<0.05 and state.get('ready',0)<3 and not state.get('paused')
+                              if stopped:
+                                  if stall_start is None:stall_start=now-dt
+                              elif stall_start is not None:
+                                  d=now-stall_start
+                                  if d>=1:stalls+=1;stall_sec+=d;max_stall=max(max_stall,d)
+                                  stall_start=None
+                          last_pos=pos
+                          if state.get('ended') or (state.get('duration',0)>0 and pos>=state['duration']-0.8):
+                              completed_clip=True;break
+                      if now-last_emit>=10:
+                          emit('MEDIA_WINDOW',{'mode':MODE,'case':tag,'wall_s':round(now-start,1),'position_s':round(played,2),'buffer_s':state.get('ahead'),'ready':state.get('ready'),'bytes_delta':data_bytes-last_bytes,'bytes_total':data_bytes,'status':state.get('status')})
+                          last_emit=now;last_bytes=data_bytes
+                      if not started and now-start>40:break
+              except Exception as e:probe_error=type(e).__name__
+              finally:
+                  if stall_start is not None:
+                      d=time.monotonic()-stall_start
+                      if d>=1:stalls+=1;stall_sec+=d;max_stall=max(max_stall,d)
+                  elapsed=time.monotonic()-start
+                  emit('MEDIA_SUMMARY',{'mode':MODE,'case':tag,'wall_s':round(elapsed,2),'play_s':round(played,2),'startup_s':round(startup,2) if startup is not None else None,'started':started,'completed_clip':completed_clip,'stall_count':stalls,'stall_s':round(stall_sec,2),'max_stall_s':round(max_stall,2),'min_buffer_s':minimum_buffer,'media_bytes':data_bytes,'media_requests':len(requests),'completed_requests':completed,'chunk_gap_p95_s':pct(gaps,.95),'chunk_gap_max_s':round(max(gaps),3) if gaps else None,'chunk_gap_samples':len(gaps),'routes':dict(routes),'errors':dict(errors),'last_status':state.get('status'),'bot_gate':state.get('botGate',False),'probe_error':probe_error})
+                  page.close()
+              return started and data_bytes>0
+          with sync_playwright() as pw:
+              args=['--autoplay-policy=no-user-gesture-required','--disable-quic']
+              proxy=None
+              if MODE=='edge':args.append(ROUTE)
+              else:proxy={'server':'socks5://127.0.0.1:18089'}
+              browser=pw.chromium.launch(executable_path=shutil.which('google-chrome'),args=args,proxy=proxy)
+              ctx=browser.new_context(locale='en-US',**pw.devices['Pixel 7'])
+              try:
+                  # Long public video plus repeated fresh loads of the previously reported clip.
+                  ok=measure(ctx,'aqz-KE-bpKQ',180,'long')
+                  for n in range(3):measure(ctx,'WCvjfysRGh4',55,'reported_short_'+str(n+1))
+              finally:browser.close()
+          PY
