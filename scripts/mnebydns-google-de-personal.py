@@ -77,6 +77,26 @@ def extend(raw, names):
     return (json.dumps(existing + added, separators=(',', ':')) + '\n').encode(), added
 
 
+def full_policy(raw, source):
+    """Replace (not union) with an authenticated, canonical shared snapshot."""
+    existing=json.loads(raw)
+    rules=source['rules']
+    for rows in (existing,rules):
+        if (not isinstance(rows,list) or not 1<=len(rows)<=30000 or
+                any(not isinstance(n,str) or len(n)>253 or not DOMAIN.fullmatch(n) for n in rows)):
+            raise RuntimeError('invalid_shared_rules')
+    if len(rules)<500 or rules!=sorted(set(rules)):
+        raise RuntimeError('incomplete_shared_rules')
+    if not re.fullmatch(r'[a-f0-9]{64}',source['core_sha256']):
+        raise RuntimeError('invalid_shared_source_digest')
+    desired=(json.dumps(rules,separators=(',',':'),ensure_ascii=True)+'\\n').encode()
+    if sha256(desired).hexdigest()!=source['policy_sha256']:
+        raise RuntimeError('shared_policy_digest_mismatch')
+    current=set(existing); target=set(rules)
+    # Scope is the confirmed source, including intentional removals.
+    return desired, sorted(target-current), sorted(current-target)
+
+
 def health(env):
     dns_port = int(env['MNEBYDNS_PERSONAL_DOT_PORT'])
     health_port = int(env['MNEBYDNS_PERSONAL_DOT_HEALTH_PORT'])
@@ -149,12 +169,17 @@ def refresh(work):
     previous = path.read_bytes()
     if sha256(previous).hexdigest() != env[HASH_KEY]:
         raise RuntimeError('running_personal_policy_digest_drift')
-    updated, added = extend(previous, source['hosts'])
-    if not added:
-        print(f'GOOGLE_555_DE_PERSONAL=true added=0 total={len(source["hosts"])}', flush=True)
+    full = 'rules' in source
+    if full:
+        updated, added, removed = full_policy(previous, source)
+    else:
+        updated, added = extend(previous, source['hosts'])
+        removed = []
+    if not added and not removed:
+        print('SHARED_PERSONAL_NOOP=true' if full else f'GOOGLE_555_DE_PERSONAL=true added=0 total={len(source["hosts"])}', flush=True)
         return
     digest = sha256(updated).hexdigest()
-    name = f'policy-google-{digest}.json'
+    name = f'policy-shared-{digest}.json' if full else f'policy-google-{digest}.json'
     target = folder / name
     if not target.exists():
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -196,23 +221,35 @@ def refresh(work):
         docker('rename', new, SERVICE)
         docker('start', new)
         health(new_env)
-        if inspect(SERVICE)['Id'] != new:
+        actual=inspect(SERVICE)
+        if actual['Id'] != new or records(actual['Config']) != new_env:
             raise RuntimeError('personal_container_postcheck_drift')
         (work / 'committed').touch(exist_ok=False)
     except Exception:
         rollback(work)
         raise
     subprocess.run(['systemctl', 'stop', unit + '.timer'], check=True, timeout=15)
-    print(f'GOOGLE_555_DE_PERSONAL=true added={len(added)} total={len(source["hosts"])}', flush=True)
+    if full:
+        print(f'SHARED_PERSONAL_COMMITTED=true added={len(added)} removed={len(removed)} total={len(source["rules"])}',flush=True)
+    else:
+        print(f'GOOGLE_555_DE_PERSONAL=true added={len(added)} total={len(source["hosts"])}', flush=True)
 
 
 def main():
+    global SERVICE
     if os.geteuid() != 0 or len(sys.argv) != 3:
         raise RuntimeError('invalid_de_refresh_command')
     work = Path(sys.argv[2])
     if (work.parent != WORK_ROOT or not re.fullmatch(r'[0-9]+-[0-9]+', work.name) or work.is_symlink() or
             not work.is_dir() or work.stat().st_uid != 0 or work.stat().st_mode & 0o077):
         raise RuntimeError('invalid_de_refresh_work')
+    if (work/'source.json').is_file():
+        source=json.loads((work/'source.json').read_text())
+        if 'rules' in source:
+            service=source.get('service',SERVICE)
+            if service not in ('mnebydns-personal-dot-private','mnebydns-personal-dot'):
+                raise RuntimeError('unapproved_personal_service')
+            SERVICE=service
     with (WORK_ROOT / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         {'refresh': refresh, 'rollback': rollback}[sys.argv[1]](work)
