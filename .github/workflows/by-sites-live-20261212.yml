@@ -1,0 +1,99 @@
+name: Live ChatGPT Sites DNS and HTTPS diagnosis
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-sites-live-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read verified running policy, route and origin without any modification
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD" && test -n "$RU_PASSWORD" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 55 python3 -u -B -' <<'PY'
+          import hashlib,json,os,re,shlex,socket,ssl,subprocess,concurrent.futures,ipaddress
+          from pathlib import Path
+          hosts=('chatgpt.site','anatomy-atlas.brianp.chatgpt.site','pocket-grove.hedgehoglw.chatgpt.site','chatgpt.com')
+          def cmd(*a):
+              return subprocess.run(a,capture_output=True,text=True,timeout=10)
+          unit='mnebydns-by-dot.service'
+          pid=cmd('systemctl','show','-p','MainPID','--value',unit).stdout.strip()
+          assert pid.isdigit() and int(pid)>0
+          env=dict(e.split('=',1) for e in Path('/proc/'+pid+'/environ').read_bytes().decode().split('\0') if '=' in e)
+          p=Path(env['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
+          assert p.parent==Path('/var/lib/mnebydns/by-de89-owner-v1') and p.is_file() and not p.is_symlink() and p.stat().st_size<8000000
+          raw=p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest()==env['MNEBYDNS_BY_ROUTE_POLICY_SHA256']
+          rules=set(json.loads(raw))
+          print('BY_ACTIVE_POLICY',json.dumps({'count':len(rules),'kind':'sites' if p.name.startswith('policy-by-sites-') else 'shared' if p.name.startswith('policy-shared-') else 'other','root':'chatgpt.site' in rules,'wildcard':'*.chatgpt.site' in rules,'chatgpt_com':'chatgpt.com' in rules}),flush=True)
+          # Only timestamps and booleans from expired rollback markers, never grants or profile names.
+          timers=cmd('systemctl','list-timers','--all','--no-pager','--plain').stdout
+          print('BY_SITES_TIMER_PRESENT',any('mnebydns-by-sites-' in l and '-expire.timer' in l for l in timers.splitlines()),flush=True)
+          for w in Path('/var/lib/mnebydns').glob('.by-sites.*'):
+              if w.is_dir() and not w.is_symlink():
+                  print('BY_SITES_TRANSACTION',json.dumps({'accepted':(w/'accepted').exists(),'restored':(w/'restored').exists(),'restored_mtime_utc':__import__('datetime').datetime.fromtimestamp((w/'restored').stat().st_mtime,__import__('datetime').timezone.utc).isoformat() if (w/'restored').exists() else None}),flush=True)
+          ng=cmd('nginx','-T')
+          assert ng.returncode==0
+          cfg=ng.stdout
+          print('SITES_NGINX',json.dumps({'root_or_regex_present':bool(re.search(r'chatgpt(?:[.]|\\[.]|\[\.\])site',cfg,re.I)),'temporary_marker_present':'MNEBYDNS-BY-OWNER-SITES-20261208' in cfg}),flush=True)
+          def https(host,ip):
+              try:
+                  with socket.create_connection((ip,443),timeout=6) as tcp:
+                      tcp.settimeout(6)
+                      with ssl.create_default_context().wrap_socket(tcp,server_hostname=host) as t:
+                          t.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode())
+                          m=re.match(rb'HTTP/1[.]\d ([1-5]\d\d)',t.makefile('rb').readline(256))
+                          return m[1].decode() if m else 'invalid_http'
+              except ssl.SSLCertVerificationError:return 'certificate'
+              except OSError as e:return type(e).__name__
+          def test(host):
+              try:ips=sorted({x[4][0] for x in socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM) if ipaddress.ip_address(x[4][0]).is_global and x[4][0] not in ('89.125.90.101','188.120.254.223','217.11.167.91')})
+              except OSError:ips=[]
+              return {'host':host,'origin_ipv4':ips,'direct':[(ip,https(host,ip)) for ip in ips[:2]],'edge':https(host,'89.125.90.101')}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              for row in pool.map(test,hosts):print('DE_SITES_HTTPS',json.dumps(row),flush=True)
+          PY
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'timeout 15 python3 -u -B -' <<'PY'
+          import subprocess,json,hashlib
+          from pathlib import Path
+          c=json.loads(subprocess.check_output(['docker','inspect','mnebydns-personal-dot-private'],timeout=8))[0]
+          assert c['State']['Running']
+          e=dict(x.split('=',1) for x in c['Config']['Env'])
+          p=Path(e['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_FILE'])
+          assert p.parent==Path('/run/mnebydns-personal')
+          m=[x for x in c['Mounts'] if x['Destination']==str(p.parent)]
+          assert len(m)==1 and not m[0]['RW']
+          raw=(Path(m[0]['Source'])/p.name).read_bytes()
+          assert hashlib.sha256(raw).hexdigest()==e['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256']
+          rules=set(json.loads(raw))
+          print('SHARED_ACTIVE_POLICY',json.dumps({'count':len(rules),'root':'chatgpt.site' in rules,'wildcard':'*.chatgpt.site' in rules}),flush=True)
+          PY
+          python3 -u - <<'PY'
+          import socket,ssl,concurrent.futures,json,re
+          def test(pair):
+              host,ip=pair
+              try:
+                  with socket.create_connection((ip,443),timeout=6) as tcp:
+                      tcp.settimeout(6)
+                      with ssl.create_default_context().wrap_socket(tcp,server_hostname=host) as t:
+                          t.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode())
+                          m=re.match(rb'HTTP/1[.]\d ([1-5]\d\d)',t.makefile('rb').readline(256))
+                          state=m[1].decode() if m else 'invalid_http'
+              except OSError as e:state=type(e).__name__
+              return {'host':host,'edge':ip,'state':state}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              for row in pool.map(test,[(h,ip) for h in ('chatgpt.site','anatomy-atlas.brianp.chatgpt.site','chatgpt.com') for ip in ('89.125.90.101','188.120.254.223','217.11.167.91')]):
+                  print('EXTERNAL_SITES_HTTPS',json.dumps(row),flush=True)
+          PY
