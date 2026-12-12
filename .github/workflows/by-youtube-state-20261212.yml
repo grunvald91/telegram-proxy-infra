@@ -1,0 +1,157 @@
+name: BY YouTube live read-only state audit
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-youtube-state-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    name: DE89 observation (${{ matrix.seconds }} seconds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        seconds: [0, 600]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Observe only aggregate server state (no client data or service changes)
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+          DURATION: ${{ matrix.seconds }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          [[ "$DURATION" = 0 || "$DURATION" = 600 ]]
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=12 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no \
+            root@89.125.90.101 "timeout 710 python3 -u -B - $DURATION" <<'PY'
+          import collections, datetime, json, os, re, subprocess, sys, time
+          from pathlib import Path
+          duration=int(sys.argv[1])
+          assert duration in (0,600)
+          def cmd(*args):
+              try:
+                  p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=8)
+                  return p.stdout if p.returncode==0 else None
+              except (OSError,subprocess.TimeoutExpired):
+                  return None
+          def read(path):
+              try: return Path(path).read_text()
+              except OSError: return None
+          def integer(path):
+              v=read(path)
+              return int(v.strip()) if v and v.strip().isdigit() else None
+          def emit(tag,data):
+              print(tag,json.dumps(data,sort_keys=True),flush=True)
+          unit='mnebydns-de89-public-quic-20261115.service'
+          units=[unit,'mnebydns-personal-sni-stream.service','mnebydns-by-dot.service','systemd-resolved.service']
+          def service(name):
+              raw=cmd('systemctl','show',name,'-p','ActiveState','-p','MainPID','-p','NRestarts','-p','MemoryCurrent','-p','InvocationID')
+              return dict(x.split('=',1) for x in (raw or '').splitlines() if '=' in x)
+          def sockets(proto):
+              raw=cmd('ss','-Hant' if proto=='tcp' else '-Hanu')
+              if raw is None: return None
+              totals=collections.Counter()
+              for row in raw.splitlines():
+                  p=row.split()
+                  if len(p)<5: continue
+                  totals['all']+=1
+                  if p[3].rsplit(':',1)[-1] in ('443','853','8854','18857'):
+                      totals[p[0]+'_'+p[3].rsplit(':',1)[-1]]+=1
+                      for i,k in ((1,'recvq'),(2,'sendq')):
+                          if p[i].isdigit(): totals[k]+=int(p[i])
+                  elif p[4].rsplit(':',1)[-1]=='443':
+                      totals['outbound443_'+p[0]]+=1
+              return dict(totals)
+          keys={'admitted','rx','to_upstream','upstream_rx','client_tx','expired','rejected','unreadable_initial','socket_error','resolve_error','emsgsize','overflow','undersize','pending_expired','partial_initial','not_youtube','fragmented_admitted','active'}
+          def quic_stats(s):
+              inv=s.get('InvocationID','')
+              if not re.fullmatch('[0-9a-f]{32}',inv) or inv=='0'*32: return None
+              raw=cmd('journalctl','--no-pager','-q','-o','cat','-n','300','_SYSTEMD_INVOCATION_ID='+inv)
+              if raw is None: return None
+              rows=[x for x in raw.splitlines() if re.match(r'youtube_quic_[\w-]+_active=',x)]
+              if not rows: return None
+              return {k:int(v) for k,v in re.findall(r'([\w-]+)=(\d+)',rows[-1]) if k in keys}
+          def dns_stats():
+              raw=cmd('resolvectl','statistics')
+              if raw is None: return None
+              return {k:int(v) for k,v in re.findall(r'^\s*(Current Cache Size|Cache Hits|Cache Misses|Total Transactions|Current Transactions):\s*(\d+)\s*$',raw,re.M)}
+          def errors(name):
+              raw=cmd('journalctl','-u',name,'--since','10 min ago','--no-pager','-q','-o','cat','-n','2000')
+              if raw is None: return None
+              pats={'timeout':r'timed out|timeout','reset':r'connection reset','refused':r'connection refused','resolve':r'could not be resolved|host not found|resolver timed out|SERVFAIL','fd':r'too many open files','memory':r'out of memory|cannot allocate memory','buffer':r'no buffer space','upstream':r'upstream prematurely closed'}
+              return {k:sum(bool(re.search(p,x,re.I)) for x in raw.splitlines()) for k,p in pats.items()}
+          def nginx_config():
+              conf=read('/etc/mnebydns/personal-sni/nginx.conf')
+              if conf is None: return None
+              out={}
+              for key in ('resolver_timeout','proxy_connect_timeout','proxy_timeout','worker_connections','worker_rlimit_nofile','proxy_buffer_size'):
+                  out[key]=re.findall(r'^\s*'+key+r'\s+([0-9]+[a-zA-Z]?)\s*;',conf,re.M)
+              out['resolver_valid']=re.findall(r'\bvalid=([0-9]+[smhd]?)\b',conf)
+              return out
+          def process(pid):
+              if not pid.isdigit() or int(pid)<=0: return None
+              try:
+                  status=read('/proc/'+pid+'/status') or ''
+                  rss=re.search(r'^VmRSS:\s+(\d+)',status,re.M)
+                  limits=read('/proc/'+pid+'/limits') or ''
+                  lim=re.search(r'^Max open files\s+(\d+|unlimited)\s+(\d+|unlimited)',limits,re.M)
+                  return {'rss_kib':int(rss[1]) if rss else None,'fd_count':len(os.listdir('/proc/'+pid+'/fd')),'fd_soft_limit':lim[1] if lim else None}
+              except OSError: return None
+          def sample():
+              data={'utc':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+              states={u:service(u) for u in units}
+              data['services']={u:{k:s.get(k) for k in ('ActiveState','NRestarts','MemoryCurrent')}|{'process':process(s.get('MainPID',''))} for u,s in states.items()}
+              data['quic_counters']=quic_stats(states[unit])
+              listeners=cmd('ss','-Hlunp','sport','=','443')
+              pid=states[unit].get('MainPID','')
+              data['udp443_listener_count']=len(listeners.splitlines()) if listeners is not None else None
+              data['quic_owns_udp443']=any('pid='+pid+',' in x for x in listeners.splitlines()) if listeners is not None and pid.isdigit() and int(pid)>0 else None
+              data['tcp']=sockets('tcp')
+              data['udp']=sockets('udp')
+              data['conntrack']={'count':integer('/proc/sys/net/netfilter/nf_conntrack_count'),'max':integer('/proc/sys/net/netfilter/nf_conntrack_max')}
+              data['file_nr']=(read('/proc/sys/fs/file-nr') or '').split()
+              mem=read('/proc/meminfo') or ''
+              data['memory_kib']={k:int(v) for k,v in re.findall(r'^(MemTotal|MemAvailable|SwapTotal|SwapFree):\s+(\d+)',mem,re.M)}
+              data['resolver_stats']=dns_stats()
+              data['errors_10m']={u:errors(u) for u in units[:3]}
+              # Aggregate only; raw firewall rules, IPs, domains, logs and packet payloads are never printed.
+              for tool in ('iptables-save','nft'):
+                  raw=cmd(tool,'-c') if tool=='iptables-save' else cmd(tool,'list','ruleset')
+                  if raw is not None:
+                      data[tool+'_udp443_reject_rules']=sum(bool(re.search(r'(?i)(?:--dport|dport)\s+443\b',x) and re.search(r'(?i)\budp\b',x) and re.search(r'(?i)\b(?:reject|drop)\b',x)) for x in raw.splitlines())
+                  else: data[tool+'_udp443_reject_rules']=None
+              emit('BY_STATE',data)
+          emit('NGINX_CONFIG_LIMITS',nginx_config())
+          start=time.monotonic()
+          while True:
+              sample()
+              remaining=duration-(time.monotonic()-start)
+              if remaining<=0: break
+              time.sleep(min(60,remaining))
+          emit('BY_OBSERVATION_COMPLETE',{'duration_requested':duration})
+          PY
+      - name: Check public TLS path to known YouTube hosts through DE89
+        if: matrix.seconds == 0
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import socket,ssl,time,json
+          ctx=ssl.create_default_context()
+          for host in ('www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com'):
+              start=time.monotonic()
+              try:
+                  with socket.create_connection(('89.125.90.101',443),timeout=7) as tcp:
+                      with ctx.wrap_socket(tcp,server_hostname=host) as tls:
+                          result={'state':'verified','tls':tls.version()}
+              except Exception as exc:
+                  result={'state':'unverified','error':type(exc).__name__}
+              result['ms']=round((time.monotonic()-start)*1000)
+              print('PUBLIC_TLS',host,json.dumps(result),flush=True)
+          PY
