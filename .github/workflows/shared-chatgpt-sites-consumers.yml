@@ -1,0 +1,64 @@
+name: Inspect live personal DNS policy consumers for shared Sites sync
+on:
+  push:
+    branches: [fix/permanent-chatgpt-sites-20261213]
+    paths: [.github/workflows/shared-chatgpt-sites-consumers.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read runtime policy metadata only
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          for role in RU DE; do
+            if [[ "$role" == RU ]]; then ip=188.120.254.223; export SSHPASS="$RU_PASS"; else ip=89.125.90.101; export SSHPASS="$DE_PASS"; fi
+            echo "NODE=$role"
+            sshpass -e ssh "${opts[@]}" root@"$ip" 'timeout 25 python3 -u -B -' <<'PY'
+          import hashlib,json,subprocess,re,shlex
+          from pathlib import Path
+          def cmd(*a):
+              return subprocess.run(a,capture_output=True,text=True,timeout=6)
+          def summarize(raw):
+              rules=set(json.loads(raw))
+              return {'count':len(rules),'root':'chatgpt.site' in rules,'wildcard':'*.chatgpt.site' in rules}
+          names=cmd('docker','ps','--format','{{.Names}}').stdout.splitlines()
+          for n in names:
+              if not re.fullmatch(r'mnebydns-personal-dot(?:-private)?',n):continue
+              c=json.loads(cmd('docker','inspect',n).stdout)[0]
+              e=dict(x.split('=',1) for x in c['Config']['Env'])
+              p=Path(e['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_FILE'])
+              m=[x for x in c['Mounts'] if x['Destination']==str(p.parent)]
+              assert len(m)==1 and not m[0]['RW']
+              raw=(Path(m[0]['Source'])/p.name).read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==e['MNEBYDNS_PERSONAL_DOT_ROUTE_POLICY_SHA256']
+              print('PERSONAL_CONTAINER',json.dumps({'name':n,'policy':summarize(raw),'bind':e.get('MNEBYDNS_PERSONAL_DOT_BIND_IP'),'port':e.get('MNEBYDNS_PERSONAL_DOT_PORT'),'health_port':e.get('MNEBYDNS_PERSONAL_DOT_HEALTH_PORT'),'user':c['Config']['User'],'network':c['HostConfig']['NetworkMode'],'readonly':c['HostConfig']['ReadonlyRootfs']}),flush=True)
+          units=cmd('systemctl','list-units','--type=service','--state=running','--no-legend','--plain').stdout.splitlines()
+          for line in units:
+              n=line.split()[0]
+              if not re.fullmatch(r'mneby(?:dns|vpn)[a-zA-Z0-9_.-]*\.service',n) or not re.search(r'(?:by-|belarus|dns|dot)',n):continue
+              print('DNS_UNIT',n,flush=True)
+              pid=cmd('systemctl','show','-p','MainPID','--value',n).stdout.strip()
+              if not pid.isdigit() or int(pid)<=0:continue
+              env=dict(e.split('=',1) for e in Path('/proc/'+pid+'/environ').read_bytes().decode(errors='replace').split('\0') if '=' in e)
+              for k,v in env.items():
+                  if not re.fullmatch(r'MNEBYDNS_[A-Z_]*ROUTE_POLICY_FILE',k):continue
+                  p=Path(v)
+                  if not p.is_absolute() or not p.is_file() or p.is_symlink() or p.stat().st_size>8000000:continue
+                  raw=p.read_bytes()
+                  try:summary=summarize(raw)
+                  except (ValueError,TypeError):continue
+                  expected=env.get(k.replace('_FILE','_SHA256'))
+                  print('PERSONAL_UNIT_POLICY',json.dumps({'unit':n,'key':k,'policy':summary,'digest_verified':expected==hashlib.sha256(raw).hexdigest(),'directory':str(p.parent),'file_kind':'shared' if p.name.startswith('policy-shared-') else 'other'}),flush=True)
+          PY
+          done

@@ -1,0 +1,56 @@
+name: Diagnose shared Sites release gate without applying changes
+on:
+  push:
+    branches: [fix/permanent-chatgpt-sites-20261213]
+    paths: [.github/workflows/shared-chatgpt-sites-gate-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Identify exact failed production stage guard
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 25 bash -s' <<'SH'
+          set -u
+          w=/tmp/mnebydns-mass-49027382462
+          check(){ local name="$1"; shift; if "$@" >/dev/null 2>&1; then echo "$name=PASS"; else echo "$name=FAIL"; fi; }
+          check STAGED_DIRECTORY test -d "$w"
+          for f in dns.before nginx.before dns.pilot nginx.pilot checksums.sha256 plan.json rollback.sh rollback-original.sh confirm.sh reload.sh; do
+            check "FILE_$f" test -s "$w/$f"
+            check "NOT_LINK_$f" test ! -L "$w/$f"
+          done
+          (cd "$w"; check STAGED_CHECKSUMS sha256sum -c checksums.sha256)
+          cp="$(cat /opt/mnebydns-stable-checkpoints/current)"
+          (cd "$cp"; check CHECKPOINT_CHECKSUMS sha256sum -c stable-manifest.sha256)
+          check CHECKPOINT_DNS cmp -s "$cp/dns.stable" /opt/mnebydns-dot/Corefile
+          check CHECKPOINT_NGINX cmp -s "$cp/nginx.stable" /etc/nginx/nginx.conf
+          check CHECKPOINT_PROXY cmp -s "$cp/proxy.stable" /etc/mnebydns-googlepilot/nginx.conf
+          check SOURCE_DNS cmp -s "$w/dns.before" /opt/mnebydns-dot/Corefile
+          check SOURCE_NGINX cmp -s "$w/nginx.before" /etc/nginx/nginx.conf
+          for unit in nginx mnebydns-dot.service mnebydns-googlepilot.service xray.service; do
+            check "SERVICE_$unit" systemctl is-active --quiet "$unit"
+          done
+          check NO_TRANSACTION test ! -e /opt/mnebydns-owner-domain/49027382462
+          if out="$(nginx -t -c "$w/nginx.pilot" 2>&1)"; then
+            echo NGINX_CANDIDATE=PASS
+          else
+            echo NGINX_CANDIDATE=FAIL
+            printf '%s\n' "$out" | grep -E 'emerg|failed' | sed -E 's#(/tmp/[^ ]+|/etc/[^ ]+)#<path>#g' | head -5
+          fi
+          for unit in mnebyvpn-xray-canary.service mnebyvpn-vpn-provisioner.service; do
+            check "SERVICE_$unit" systemctl is-active --quiet "$unit"
+          done
+          check MANAGED_XRAY_LISTENER bash -c 'ss -H -lntp "sport = :18943" | grep -q xray'
+          check MANAGED_VPN_HEALTH bash -c 'curl -fsS --max-time 3 http://10.66.77.1:18944/healthz | grep -Eq '"healthy"[[:space:]]*:[[:space:]]*true''
+          echo GATE_AUDIT_COMPLETE
+          SH

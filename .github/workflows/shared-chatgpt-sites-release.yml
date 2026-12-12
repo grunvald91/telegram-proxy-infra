@@ -1,0 +1,53 @@
+name: Commit permanent ChatGPT Sites to shared stable checkpoint
+on:
+  push:
+    branches: [fix/permanent-chatgpt-sites-20261213]
+    paths: [.github/workflows/shared-chatgpt-sites-release.yml]
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/shared-chatgpt-sites-release.yml, scripts/mnebydns-shared-chatgpt-sites-release.py, scripts/mnebydns-shared-chatgpt-sites.py]
+permissions:
+  contents: read
+concurrency:
+  group: mnebydns-google-public-443-change
+  cancel-in-progress: false
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          python3 -B scripts/mnebydns-shared-chatgpt-sites-release.py --test
+          python3 -m unittest discover -s scripts/tests -p 'test_owner_domain_*.py' -q
+          for f in scripts/mnebydns-108-bulk-stage-20261112.sh scripts/mnebydns-owner-domain-confirm-20261110.sh; do bash -n "$f"; done
+          # Exercise the unchanged legacy gate, managed runtime, and fail-closed cases.
+          source <(sed -n '/^vpn_runtime() {$/,/^}$/p' scripts/mnebydns-108-bulk-stage-20261112.sh)
+          systemctl(){ [[ "${*: -1}" == "$MODE" ]]; }
+          ss(){ printf '%s\n' "$LISTENER"; }
+          MODE=xray.service LISTENER=none
+          test "$(vpn_runtime)" = legacy
+          MODE=mnebyvpn-vpn-provisioner.service LISTENER='users:(("xray",pid=1,fd=1))'
+          test "$(vpn_runtime)" = managed
+          MODE=mnebyvpn-vpn-provisioner.service LISTENER=none
+          ! vpn_runtime
+          MODE=none LISTENER=xray
+          ! vpn_runtime
+          echo VPN_GATE_COMPATIBILITY=PASS
+  release:
+    needs: offline
+    if: github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Permanently promote only the reviewed shared DNS and SNI family
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -B scripts/mnebydns-shared-chatgpt-sites-release.py --release

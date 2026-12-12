@@ -36,9 +36,27 @@ cmp -s "$work/nginx.before" "$nginx"
 test -s "$work/dns.pilot" && test -s "$work/nginx.pilot"
 ! cmp -s "$work/dns.before" "$work/dns.pilot"
 ! cmp -s "$work/nginx.before" "$work/nginx.pilot"
-for service in nginx mnebydns-dot.service mnebydns-googlepilot.service xray.service; do
+# Legacy installations run xray.service; the managed DE89 runtime instead
+# owns the Xray process through the provisioning service and port 18943.
+# Do not start/stop either runtime here. Require the active listener, not a
+# historical systemd service name. Preserve the observed runtime across reload.
+vpn_runtime() {
+  if systemctl is-active --quiet xray.service; then
+    printf 'legacy\n'
+  elif systemctl is-active --quiet mnebyvpn-vpn-provisioner.service; then
+    local listeners
+    listeners="$(ss -H -lntp 'sport = :18943')" || return 1
+    [[ "$listeners" == *xray* ]] || return 1
+    printf 'managed\n'
+  else
+    return 1
+  fi
+}
+for service in nginx mnebydns-dot.service mnebydns-googlepilot.service; do
   systemctl is-active --quiet "$service" || exit 3
 done
+vpn_before="$(vpn_runtime)" || { echo 'MASS_BULK_VPN_RUNTIME_UNAVAILABLE=true' >&2; exit 3; }
+echo "MASS_BULK_VPN_RUNTIME=$vpn_before"
 nginx -t -c "$work/nginx.pilot" >/dev/null 2>&1
 
 exec 9>/run/lock/mnebyvpn-public-route.lock
@@ -119,6 +137,8 @@ systemctl is-active --quiet "$name.timer"
 ss -H -lnt 'sport = :853' | grep -Fq '89.125.90.101:853'
 cmp -s "$base/dns.pilot" "$dns"
 cmp -s "$base/nginx.pilot" "$nginx"
+[[ "$(vpn_runtime)" == "$vpn_before" ]] || exit 3
+echo "MASS_BULK_VPN_RUNTIME_PRESERVED=true"
 echo "MASS_BULK_STAGE_ACTIVE=true"
 echo "MASS_BULK_EXPIRY_UTC=$deadline"
 trap - EXIT

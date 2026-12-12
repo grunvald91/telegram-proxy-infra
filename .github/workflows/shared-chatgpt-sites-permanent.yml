@@ -1,0 +1,57 @@
+name: Permanent shared ChatGPT Sites preflight
+on:
+  push:
+    branches: [fix/permanent-chatgpt-sites-20261213]
+    paths: ['.github/workflows/shared-chatgpt-sites-permanent.yml','scripts/mnebydns-shared-chatgpt-sites.py']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/shared-chatgpt-sites-permanent.yml','scripts/mnebydns-shared-chatgpt-sites.py']
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: python3 -B scripts/mnebydns-shared-chatgpt-sites.py --test
+  preflight:
+    if: github.event_name == 'push'
+    needs: offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate source and candidate on existing DE without writes
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          {
+            sed '/^if __name__=="__main__":/,$d' scripts/mnebydns-shared-chatgpt-sites.py
+            cat <<'PY'
+          import hashlib,subprocess,socket,ssl,ipaddress
+          core=Path('/opt/mnebydns-dot/Corefile').read_text()
+          config=Path('/etc/nginx/nginx.conf').read_text()
+          cp=Path('/opt/mnebydns-stable-checkpoints/current').read_text().strip()
+          assert re.fullmatch(r'/opt/mnebydns-stable-checkpoints/[0-9]+',cp)
+          same=all((Path(cp)/a).read_bytes()==Path(b).read_bytes() for a,b in [('dns.stable','/opt/mnebydns-dot/Corefile'),('nginx.stable','/etc/nginx/nginx.conf'),('proxy.stable','/etc/mnebydns-googlepilot/nginx.conf')])
+          print('STABLE_CHECKPOINT_MATCH',same,flush=True)
+          print('CORE_HEADERS',re.findall(r'(?m)^([^\s#][^\n]*?)\{[ \t]*(?:#.*)?$',core),flush=True)
+          hosts=('chatgpt.site','pocket-grove.hedgehoglw.chatgpt.site')
+          for h in hosts:
+              ips={x[4][0] for x in socket.getaddrinfo(h,443,socket.AF_INET,socket.SOCK_STREAM)}
+              assert ips and ips<=set(ORIGINS)
+              for ip in ORIGINS:
+                  with socket.create_connection((ip,443),timeout=5) as raw:
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=h):pass
+          c,n=render_core(core)
+          g=nginx(config,ORIGINS[0])
+          print('SHARED_SITES_CANDIDATE',json.dumps({'root_blocks':n,'dns_delta':len(c)-len(core),'nginx_delta':len(g)-len(config),'all_old_rules_preserved':True,'origin_tls':True}),flush=True)
+          print('LIVE_PREFLIGHT_NO_MUTATION=true',flush=True)
+          PY
+          } | sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 55 python3 -u -B -'
