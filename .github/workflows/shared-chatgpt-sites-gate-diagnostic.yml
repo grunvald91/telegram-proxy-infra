@@ -47,5 +47,10 @@ jobs:
             echo NGINX_CANDIDATE=FAIL
             printf '%s\n' "$out" | grep -E 'emerg|failed' | sed -E 's#(/tmp/[^ ]+|/etc/[^ ]+)#<path>#g' | head -5
           fi
+          for unit in mnebyvpn-xray-canary.service mnebyvpn-vpn-provisioner.service; do
+            check "SERVICE_$unit" systemctl is-active --quiet "$unit"
+          done
+          check MANAGED_XRAY_LISTENER bash -c 'ss -H -lntp "sport = :18943" | grep -q xray'
+          check MANAGED_VPN_HEALTH bash -c 'curl -fsS --max-time 3 http://10.66.77.1:18944/healthz | grep -Eq '"healthy"[[:space:]]*:[[:space:]]*true''
           echo GATE_AUDIT_COMPLETE
           SH
