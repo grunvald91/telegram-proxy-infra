@@ -105,3 +105,27 @@ class GooglePersonalRefreshTests(unittest.TestCase):
         self.assertIn(b'/fi-country-tls-v2/', after[-2])
         with self.assertRaisesRegex(RuntimeError, 'active_fi_config_drift'):
             fi.generate(before[:-1] + (b'invalid',), base, source)
+
+    def test_full_catalog_rebuilds_families_and_removes_obsolete_exact(self):
+        base=('tls://.:8853 {\n  bind 127.0.0.1\n'
+              '  forward . tls://1.1.1.1 tls://1.0.0.1 {\n  }\n}\n')
+        old={'exact':sorted('host'+str(i)+'.example.net' for i in range(510)),
+             'families':['google.com']}
+        policy=json.dumps(old).encode()
+        core=fi.render_core(old,base).encode()
+        nginx=fi.render_nginx(old).encode()
+        manifest=json.dumps({'config_sha256':dict(zip(fi.BUNDLE,map(fi.checksum,(policy,core,nginx)))),
+                             'local_canary_verified':True,'public_activation':False}).encode()
+        before=(policy,core,nginx,manifest,runtime.country_corefile(core.replace(b':18855',b':8853')),
+                fi.production_nginx(nginx))
+        target={'exact':old['exact'][1:],'families':['chatgpt.site','google.com']}
+        rules=sorted(set(target['exact'])|set(target['families'])|{'*.'+n for n in target['families']})
+        raw=(json.dumps(rules,separators=(',',':'),ensure_ascii=True)+'\n').encode()
+        source={'catalog':target,'core_sha256':'a'*64,'policy_sha256':fi.checksum(raw)}
+        after,changes=fi.generate(before,base,source)
+        self.assertEqual(changes,sorted([old['exact'][0],'chatgpt.site']))
+        self.assertEqual(json.loads(after[0]),target)
+        self.assertIn(b'.chatgpt.site $ssl_preread_server_name:443;',after[-1])
+        self.assertNotIn((old['exact'][0]+' $ssl_preread_server_name:443;').encode(),after[-1])
+        self.assertEqual(fi.generate(after,base,source),(after,[]))
+        with self.assertRaises(RuntimeError):fi.generate(before,base,dict(source,policy_sha256='0'*64))
