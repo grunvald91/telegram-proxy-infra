@@ -1,0 +1,121 @@
+name: DE89 local link versus remote TCP path
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-youtube-link-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Observe local NIC queues and TCP paths without changing services
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 110 python3 -u -B -' <<'PY' &
+          import json,subprocess,re,time,datetime,collections,statistics,os
+          from pathlib import Path
+          def cmd(*a):
+              try:
+                  r=subprocess.run(a,capture_output=True,text=True,timeout=6)
+                  return r.stdout if r.returncode==0 else None
+              except (OSError,subprocess.TimeoutExpired): return None
+          def jcmd(*a):
+              raw=cmd(*a)
+              try: return json.loads(raw) if raw is not None else None
+              except ValueError: return None
+          def emit(k,v): print(k,json.dumps(v,sort_keys=True),flush=True)
+          def read(p):
+              try: return Path(p).read_text().strip()
+              except OSError: return None
+          iface=None
+          for item in jcmd('ip','-j','-4','addr','show') or []:
+              if any(a.get('local')=='89.125.90.101' for a in item.get('addr_info',[])):
+                  iface=item['ifname']
+          if not iface: raise RuntimeError('public interface not found')
+          def netstats():
+              d={}
+              for f in ('rx_bytes','tx_bytes','rx_packets','tx_packets','rx_errors','tx_errors','rx_dropped','tx_dropped','rx_missed_errors','tx_fifo_errors','rx_fifo_errors','collisions'):
+                  v=read('/sys/class/net/'+iface+'/statistics/'+f)
+                  d[f]=int(v) if v and v.isdigit() else None
+              return d
+          def qdisc():
+              raw=jcmd('tc','-j','-s','qdisc','show','dev',iface)
+              if raw is None:return None
+              keys=('kind','root','parent','bytes','packets','drops','overlimits','requeues','backlog','qlen')
+              return [{k:q[k] for k in keys if k in q} for q in raw]
+          def cpu():
+              s=(read('/proc/stat') or '').splitlines()
+              return [int(x) for x in s[0].split()[1:9]] if s else None
+          def softnet():
+              raw=read('/proc/net/softnet_stat')
+              if raw is None:return None
+              rows=[list(map(lambda x:int(x,16),l.split()[:3])) for l in raw.splitlines()]
+              return dict(zip(('processed','dropped','time_squeeze'),map(sum,zip(*rows))))
+          def tcp():
+              raw=cmd('ss','-Htinp','state','established')
+              if raw is None:return None
+              # No peer IP, PID, user information, SNI or packet data is emitted.
+              # Distinguish nginx TCP443 inbound sockets from other HTTPS services.
+              groups=collections.defaultdict(list)
+              head=None
+              for row in raw.splitlines():
+                  if row and not row[0].isspace():
+                      p=row.split()
+                      head=None
+                      if len(p)<4:continue
+                      # ss with state filter: Recv-Q Send-Q Local Peer [users...]
+                      local,peer=p[2:4]
+                      if not (p[0].isdigit() and p[1].isdigit()):continue
+                      is_nginx='"nginx"' in row
+                      if local.rsplit(':',1)[-1]=='443':
+                          group='nginx_in443' if is_nginx else 'other_in443'
+                      elif peer.rsplit(':',1)[-1]=='443':
+                          group='nginx_out443' if is_nginx else 'other_out443'
+                      else:continue
+                      head=(group,int(p[0]),int(p[1]))
+                  elif head and row.strip():
+                      groups[head[0]].append((head[1],head[2],row))
+                      head=None
+              result={}
+              for g,items in groups.items():
+                  def vals(pat,typ=float):return [typ(x) for _,_,s in items for x in re.findall(pat,s)]
+                  rtt=vals(r'\brtt:([\d.]+)/')
+                  retr=vals(r'\bretrans:\d+/(\d+)',int)
+                  delivery=vals(r'\bdelivery_rate\s+([\d.]+)Mbps')
+                  rto=vals(r'\brto:(\d+)',int)
+                  cwnd=vals(r'\bcwnd:(\d+)',int)
+                  result[g]={'n':len(items),'rtt_p50_ms':round(statistics.median(rtt),2) if rtt else None,'rtt_max_ms':max(rtt,default=None),'connections_with_retrans':sum(x>0 for x in retr),'retrans_total':sum(retr),'sendq_bytes':sum(x[1] for x in items),'recvq_bytes':sum(x[0] for x in items),'rto_p50_ms':statistics.median(rto) if rto else None,'cwnd_p50':statistics.median(cwnd) if cwnd else None,'delivery_mbps_p50_only_mbps_units':statistics.median(delivery) if delivery else None}
+              return result
+          emit('LINK_INFO',{'speed_mbps':read('/sys/class/net/'+iface+'/speed'),'mtu':read('/sys/class/net/'+iface+'/mtu'),'operstate':read('/sys/class/net/'+iface+'/operstate'),'tx_queue_len':read('/sys/class/net/'+iface+'/tx_queue_len')})
+          start=time.monotonic()
+          for n in range(5):
+              emit('LINK_SAMPLE',{'seconds':round(time.monotonic()-start,1),'nic':netstats(),'qdisc':qdisc(),'cpu':cpu(),'softnet':softnet(),'tcp':tcp(),'loadavg':(read('/proc/loadavg') or '').split()[:3]})
+              if n<4:time.sleep(12)
+          emit('LINK_COMPLETE',True)
+          PY
+          child=$!
+          python3 - <<'PY'
+          import socket,ssl,time,json
+          ctx=ssl.create_default_context()
+          for i in range(4):
+              for host in ('www.youtube.com','youtubei.googleapis.com','rr1---sn-gxuo03g-ig3s.googlevideo.com'):
+                  t=time.monotonic()
+                  try:
+                      with socket.create_connection(('89.125.90.101',443),timeout=5) as raw:
+                          c=round((time.monotonic()-t)*1000)
+                          with ctx.wrap_socket(raw,server_hostname=host) as tls:
+                              print('RUNNER_CONTROL',json.dumps({'host':host,'tcp_ms':c,'tls_total_ms':round((time.monotonic()-t)*1000),'ok':True}),flush=True)
+                  except OSError as e: print('RUNNER_CONTROL',json.dumps({'host':host,'ok':False,'error':type(e).__name__}),flush=True)
+              if i<3:time.sleep(5)
+          PY
+          wait "$child"
