@@ -54,26 +54,32 @@ def ru(command,files=None,timeout=60):
     return owner.cmd(args,os.environ["RU_PASS"],timeout=timeout,
                      input_bytes=ru_archive(files) if files else None)
 
-def read_active():
-    bundle=json.loads(ru('set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport',
+PRIMARY="mnebydns-personal-dot-private"
+FALLBACK="mnebydns-personal-dot"
+
+def read_active(service=PRIMARY):
+    require(service in (PRIMARY,FALLBACK),"unknown_personal_consumer")
+    suffix=" --legacy" if service==FALLBACK else ""
+    bundle=json.loads(ru('set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport'+suffix,
         {name:(HERE/name).read_bytes() for name in ("by-policy-source.py","mnebydns-google-de-personal.py")}))
     raw=base64.b64decode(bundle["policy"],validate=True)
     require(shared.sha(raw)==bundle["sha256"],"active_policy_digest_mismatch")
     return json.loads(raw)
 
-def reconcile_ru(snap):
+def reconcile_personal(snap,service=PRIMARY):
+    require(service in (PRIMARY,FALLBACK),"unknown_personal_consumer")
     assert_source(snap)
-    existing=read_active()
+    existing=read_active(service)
     delta=shared.policy_delta(existing,snap)
     if not delta["changed"]:
-        print("SHARED_RU_PERSONAL_NOOP=true",flush=True)
+        print("SHARED_RU_PERSONAL_NOOP="+service,flush=True)
         return
     run_id=os.environ["GITHUB_RUN_ID"];attempt=os.environ["GITHUB_RUN_ATTEMPT"]
     require(re.fullmatch(r"[1-9][0-9]{8,12}",run_id) and re.fullmatch(r"[1-9][0-9]{0,2}",attempt),"invalid_work_id")
-    work=Path("/var/lib/mnebydns-google-de-refresh")/(run_id+"-"+attempt)
+    work=Path("/var/lib/mnebydns-google-de-refresh")/(run_id+"-"+attempt+("-legacy" if service==FALLBACK else ""))
     payload=shared.canonical_json({"rules":shared.personal_rules(snap["catalog"]),
         "policy_sha256":snap["policy_sha256"],"core_sha256":snap["core_sha256"],
-        "service":"mnebydns-personal-dot-private"})
+        "service":service})
     # Existing immutable backup and rollback mechanism owns all runtime writes.
     command=("set -eu; umask 077; root="+shlex.quote(str(work.parent))+
              "; test ! -L \"$root\"; install -d -m 700 \"$root\"; test \"$(stat -c %u \"$root\")\" = 0; "+
@@ -83,8 +89,17 @@ def reconcile_ru(snap):
     output=ru(shlex.join(["python3","-B",str(work/"mnebydns-google-de-personal.py"),"refresh",str(work)]),timeout=150)
     require("SHARED_PERSONAL_COMMITTED=true" in output or "SHARED_PERSONAL_NOOP=true" in output,"ru_release_not_acknowledged")
     assert_source(snap)
-    require(not shared.policy_delta(read_active(),snap)["changed"],"ru_policy_readback_mismatch")
-    print("SHARED_RU_PERSONAL_VERIFIED=true",flush=True)
+    require(not shared.policy_delta(read_active(service),snap)["changed"],"ru_policy_readback_mismatch")
+    print("SHARED_RU_PERSONAL_VERIFIED="+service,flush=True)
+
+def reconcile_ru(snap):
+    # The fallback must receive the same version; fail over must not resurrect stale rules.
+    for service in (PRIMARY,FALLBACK):
+        reconcile_personal(snap,service)
+    assert_source(snap)
+    for service in (PRIMARY,FALLBACK):
+        require(not shared.policy_delta(read_active(service),snap)["changed"],"ru_final_readback_mismatch")
+    print("SHARED_RU_ALL_PERSONAL_VERIFIED=true",flush=True)
 
 def main():
     if len(sys.argv)!=3 or sys.argv[1] not in ("inspect","apply-ru"):raise SystemExit(2)
