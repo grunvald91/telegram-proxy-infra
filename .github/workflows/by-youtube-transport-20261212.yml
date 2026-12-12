@@ -1,0 +1,94 @@
+name: DE89 YouTube transport bottleneck read-only
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-youtube-transport-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compare exact firewall counters and TCP transport statistics
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS" && test -s ops/mnebydns-owner-ssh-known_hosts
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          opts=(-T -F /dev/null -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no)
+          snap() {
+            sshpass -e ssh "${opts[@]}" root@89.125.90.101 'timeout 25 python3 -u -B -' <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          def cmd(*a):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=8)
+              return p.stdout if p.returncode==0 else None
+          def sysstat(path,allowed):
+              rows=Path(path).read_text().splitlines()
+              d={}
+              for a,b in zip(rows[::2],rows[1::2]):
+                  keys=a.split(); values=b.split()
+                  if keys[0]==values[0]:
+                      d.update({k:int(v) for k,v in zip(keys[1:],values[1:]) if k in allowed})
+              return d
+          raw=cmd('nft','-j','list','chain','ip','mneby_de89_tcp_https','input')
+          if raw is not None:
+              data=json.loads(raw)
+              result=[]
+              for row in data['nftables']:
+                  rule=row.get('rule')
+                  if not rule: continue
+                  exp=rule['expr']
+                  match=[e['match'] for e in exp if 'match' in e]
+                  counters=[e['counter'] for e in exp if 'counter' in e]
+                  result.append({'dest_is_de89':any(m.get('left')=={'payload':{'protocol':'ip','field':'daddr'}} and m.get('right')=='89.125.90.101' for m in match),'udp443':any(m.get('left')=={'payload':{'protocol':'udp','field':'dport'}} and m.get('right')==443 for m in match),'reject':any('reject' in e for e in exp),'counters':counters})
+              print('FIREWALL',json.dumps(result))
+          else: print('FIREWALL unavailable')
+          print('TCP_FALLBACK_UNIT',cmd('systemctl','is-active','mnebydns-de89-tcp-https.service'))
+          print('QUIC_UNIT',cmd('systemctl','is-active','mnebydns-de89-public-quic-20261115.service'))
+          raw=cmd('ss','-Htin','state','established')
+          result={}
+          if raw is not None:
+              groups={'inbound443':[],'outbound443':[]}
+              group=None
+              for line in raw.splitlines():
+                  if line and not line[0].isspace():
+                      p=line.split()
+                      group=None
+                      if len(p)>=4:
+                          if p[-2].rsplit(':',1)[-1]=='443': group='inbound443'
+                          elif p[-1].rsplit(':',1)[-1]=='443': group='outbound443'
+                  elif group:
+                      groups[group].append(line)
+              for k,ls in groups.items():
+                  rtts=[float(x) for l in ls for x in re.findall(r'\brtt:([\d.]+)/',l)]
+                  retrans=[int(x) for l in ls for x in re.findall(r'\bretrans:\d+/(\d+)',l)]
+                  sent=[int(x) for l in ls for x in re.findall(r'\bbytes_sent:(\d+)',l)]
+                  retbytes=[int(x) for l in ls for x in re.findall(r'\bbytes_retrans:(\d+)',l)]
+                  result[k]={'n':len(ls),'rtt_ms_p50':sorted(rtts)[len(rtts)//2] if rtts else None,'rtt_ms_max':max(rtts,default=None),'connections_with_retrans':sum(x>0 for x in retrans),'retrans_total':sum(retrans),'bytes_sent_observed':sum(sent),'bytes_retrans_observed':sum(retbytes)}
+          print('TCP_SOCKETS',json.dumps(result))
+          print('KERNEL_TCP',json.dumps(sysstat('/proc/net/snmp',{'OutSegs','RetransSegs','InErrs','InSegs'})|sysstat('/proc/net/netstat',{'TCPTimeouts','TCPLossProbes','TCPFastRetrans','TCPSpuriousRTOs','TCPAbortOnTimeout','ListenDrops','ListenOverflows','TCPBacklogDrop'})))
+          PY
+          }
+          snap
+          python3 - <<'PY'
+          import socket
+          s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+          s.settimeout(2)
+          s.connect(('89.125.90.101',443))
+          for _ in range(3):
+              try:
+                  s.send(b'MNEBYDNS transport diagnostic')
+                  s.recv(64)
+                  print('UDP_PROBE response')
+              except OSError as e:
+                  print('UDP_PROBE',type(e).__name__)
+          s.close()
+          PY
+          sleep 15
+          snap
