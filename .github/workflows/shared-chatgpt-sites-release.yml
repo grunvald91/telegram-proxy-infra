@@ -20,7 +20,20 @@ jobs:
       - run: |
           python3 -B scripts/mnebydns-shared-chatgpt-sites-release.py --test
           python3 -m unittest discover -s scripts/tests -p 'test_owner_domain_*.py' -q
-          bash -n scripts/mnebydns-108-bulk-stage-20261112.sh scripts/mnebydns-owner-domain-confirm-20261110.sh
+          for f in scripts/mnebydns-108-bulk-stage-20261112.sh scripts/mnebydns-owner-domain-confirm-20261110.sh; do bash -n "$f"; done
+          # Exercise the unchanged legacy gate, managed runtime, and fail-closed cases.
+          source <(sed -n '/^vpn_runtime() {$/,/^}$/p' scripts/mnebydns-108-bulk-stage-20261112.sh)
+          systemctl(){ [[ "${*: -1}" == "$MODE" ]]; }
+          ss(){ printf '%s\n' "$LISTENER"; }
+          MODE=xray.service LISTENER=none
+          test "$(vpn_runtime)" = legacy
+          MODE=mnebyvpn-vpn-provisioner.service LISTENER='users:(("xray",pid=1,fd=1))'
+          test "$(vpn_runtime)" = managed
+          MODE=mnebyvpn-vpn-provisioner.service LISTENER=none
+          ! vpn_runtime
+          MODE=none LISTENER=xray
+          ! vpn_runtime
+          echo VPN_GATE_COMPATIBILITY=PASS
   release:
     needs: offline
     if: github.event_name == 'push' && github.run_attempt == 1
