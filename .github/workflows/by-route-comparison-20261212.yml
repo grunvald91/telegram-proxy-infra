@@ -1,0 +1,61 @@
+name: Belarus independent TCP443 route comparison
+on:
+  push:
+    branches: [diag/by-youtube-state-20261212]
+    paths: [.github/workflows/by-route-comparison-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare all three public endpoints from the same Belarus probes
+        run: |
+          python3 -u - <<'PY'
+          import json,urllib.request,urllib.error,time,concurrent.futures
+          base='https://api.globalping.io/v1'
+          targets={'DE89':'89.125.90.101','RU188':'188.120.254.223','FI217':'217.11.167.91'}
+          def request(path,body=None):
+              req=urllib.request.Request(base+path,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json','User-Agent':'MNEBYVPN-owner-route-diagnostic/1.0'})
+              with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+          def start(node,kind,loc):
+              b={'type':kind,'target':targets[node],'locations':loc,'measurementOptions':{'protocol':'TCP','port':443,'packets':16 if kind=='ping' else 10}}
+              if isinstance(loc,list):b['limit']=6
+              try:
+                  r=request('/measurements',b)
+                  print('CREATED',node,kind,r['id'],flush=True)
+                  return node,kind,r['id']
+              except urllib.error.HTTPError as e:
+                  print('API_ERROR',node,kind,e.code,e.read(1000).decode(errors='replace'),flush=True)
+                  return None
+          def collect(task):
+              if not task:return None
+              node,kind,i=task
+              for _ in range(40):
+                  r=request('/measurements/'+i)
+                  if r['status']!='in-progress':break
+                  time.sleep(2)
+              # Public probe metadata only; no subscriber addresses or credentials.
+              rows=[]
+              for x in r.get('results',[]):
+                  p=x.get('probe',{});v=x.get('result',{})
+                  row={'country':p.get('country'),'city':p.get('city'),'asn':p.get('asn'),'network':p.get('network'),'status':v.get('status')}
+                  if kind=='ping':
+                      row['stats']=v.get('stats');row['rawOutput']=v.get('rawOutput')
+                  else:
+                      row['hops']=[{k:h.get(k) for k in ('hop','host','resolvedAddress','resolvedHostname','stats','asn') if k in h} for h in v.get('hops',[])]
+                      row['rawOutput']=v.get('rawOutput')
+                  rows.append(row)
+              print('MEASUREMENT',json.dumps({'node':node,'kind':kind,'id':i,'status':r.get('status'),'rows':rows},ensure_ascii=False),flush=True)
+              return r
+          first=start('DE89','ping',[{'country':'BY'}])
+          if first is None:raise SystemExit('No Belarus measurement created')
+          seed=collect(first)
+          if not seed or not seed.get('results'):raise SystemExit('No Belarus probes returned')
+          assert all(x.get('probe',{}).get('country')=='BY' for x in seed['results'])
+          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+              tasks=list(pool.map(lambda p:start(p[0],p[1],first[2]),[('RU188','ping'),('FI217','ping'),('DE89','mtr'),('RU188','mtr'),('FI217','mtr')]))
+              results=list(pool.map(collect,tasks))
+          if any(r is None or r.get('status')=='in-progress' for r in results):raise SystemExit('Incomplete comparison')
+          PY
