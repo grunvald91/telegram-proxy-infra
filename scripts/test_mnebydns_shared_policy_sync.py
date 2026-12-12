@@ -52,4 +52,21 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(json.loads((out/"snapshot.json").read_bytes()),snap)
             with self.assertRaises(FileExistsError):shared.snapshot_files(snap,out)
 
+class RuntimeAdapterTests(unittest.TestCase):
+    def test_existing_personal_release_full_snapshot(self):
+        path=Path(__file__).with_name("mnebydns-google-de-personal.py")
+        spec=importlib.util.spec_from_file_location("personal",path)
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        # Production policy floor is 500 rules. Include a real add/remove.
+        old=["host"+str(i)+".example.net" for i in range(505)]
+        desired=sorted((set(old)-{old[0]})|{"chatgpt.site","*.chatgpt.site"})
+        raw=shared.canonical_json(desired)
+        snap={"rules":desired,"core_sha256":"a"*64,"policy_sha256":shared.sha(raw)}
+        result,added,removed=mod.full_policy(shared.canonical_json(old),snap)
+        self.assertEqual(result,raw)
+        self.assertEqual(added,["*.chatgpt.site","chatgpt.site"])
+        self.assertEqual(removed,[old[0]])
+        self.assertEqual(mod.full_policy(result,snap),(raw,[],[]))
+        with self.assertRaises(RuntimeError):mod.full_policy(result,dict(snap,policy_sha256="b"*64))
+
 if __name__=="__main__":unittest.main()
