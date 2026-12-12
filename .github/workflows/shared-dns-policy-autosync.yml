@@ -2,10 +2,10 @@ name: Shared DNS policy autosync
 on:
   pull_request:
     branches: [main]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
   push:
     branches: [main, fix/shared-policy-autosync-20261213]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','.github/workflows/shared-dns-policy-autosync.yml']
   workflow_run:
     workflows: ['MNEBYDNS owner domain queue reconciler: guarded exact-host canary','Commit permanent ChatGPT Sites to shared stable checkpoint']
     types: [completed]
@@ -28,6 +28,8 @@ jobs:
       - run: |
           python3 -B scripts/test_mnebydns_shared_policy_sync.py
           python3 -B nodekit/tests/test_fi_shared_routes.py
+          python3 -B nodekit/tests/test_google_personal_refresh.py
+          python3 -m unittest discover -s scripts -p 'test_by_policy_*.py'
   inspect:
     needs: offline
     if: github.event_name != 'pull_request'
@@ -44,37 +46,45 @@ jobs:
           set -Eeuo pipefail
           test -n "$RU_PASS" && test -n "$DE_PASS"
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
-          python3 -B - <<'PY'
-          import base64,importlib.util,json,shlex,sys
-          from pathlib import Path
-          def load(name,file):
-              spec=importlib.util.spec_from_file_location(name,Path('scripts')/file)
-              mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
-          shared=load('shared','mnebydns-shared-policy-sync.py')
-          owner=load('owner','mnebydns-owner-domain-controller-20261110.py')
-          if not owner.live_checkpoint_unchanged():
-              raise SystemExit('SOURCE_CHECKPOINT_NOT_CONFIRMED')
-          # The raw source is not published or printed. Only the verified
-          # checkpoint is used; an active experimental route is never copied.
-          code="import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read().hex().encode())"
-          core=bytes.fromhex(owner.ssh('de',shlex.join(['python3','-c',code,'/opt/mnebydns-dot/Corefile']),40))
-          snapshot=shared.compile_snapshot(core)
-          if not owner.live_checkpoint_unchanged():
-              raise SystemExit('SOURCE_CHANGED_DURING_READ')
-          latest=bytes.fromhex(owner.ssh('de',shlex.join(['python3','-c',code,'/opt/mnebydns-dot/Corefile']),40))
-          if shared.sha(latest)!=snapshot['core_sha256']:
-              raise SystemExit('SOURCE_CHANGED_DURING_COMPILE')
-          # Reuse the read-only, digest-checked active personal-policy helper.
-          opts=['sshpass','-e','ssh','-T','-F','/dev/null','-o','ConnectTimeout=12',*owner.SSH_TRUST,'root@'+owner.RU,
-                'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport']
-          import subprocess
-          archive=subprocess.check_output(['tar','-C','scripts','-cf','-','by-policy-source.py','mnebydns-google-de-personal.py'])
-          bundle=json.loads(owner.cmd(opts,__import__('os').environ['RU_PASS'],timeout=60,input_bytes=archive))
-          raw=base64.b64decode(bundle['policy'],validate=True)
-          assert shared.sha(raw)==bundle['sha256']
-          delta=shared.policy_delta(json.loads(raw),snapshot)
-          catalog=snapshot['catalog']
-          print('SHARED_AUTOSYNC_SOURCE',json.dumps({'exact':len(catalog['exact']),'families':len(catalog['families']),'rules':len(shared.personal_rules(catalog)),'sites':shared.covered(catalog,'a.b.chatgpt.site'),'sha256':snapshot['policy_sha256']}),flush=True)
-          print('SHARED_AUTOSYNC_RU_DIFF',json.dumps({'add':len(delta['added']),'remove':len(delta['removed']),'changed':delta['changed'],'sites_add':{'chatgpt.site','*.chatgpt.site'}<=set(delta['added'])}),flush=True)
-          if delta['changed']:print('::warning::Confirmed common source differs from the active RU personal policy. Deployment adapter must reconcile the full snapshot.')
-          PY
+          python3 -B scripts/mnebydns-shared-policy-controller.py inspect "$RUNNER_TEMP/shared-policy"
+      - name: Save compiled domain catalog (no credentials)
+        uses: actions/upload-artifact@v4
+        with:
+          name: confirmed-shared-dns-policy
+          path: ${{ runner.temp }}/shared-policy/snapshot.json
+          retention-days: 1
+          if-no-files-found: error
+  reconcile-ru:
+    needs: inspect
+    # Production releases only from the default branch. The reviewed repair
+    # branch is exercised via a one-off push of this workflow itself.
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref == 'refs/heads/fix/shared-policy-autosync-20261213')
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    outputs:
+      policy_sha256: ${{ steps.sync.outputs.policy_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with:
+          name: confirmed-shared-dns-policy
+          path: ${{ runner.temp }}/shared-policy
+      - name: Reconcile active RU personal DNS via existing guarded release
+        id: sync
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -B scripts/mnebydns-shared-policy-controller.py apply-ru "$RUNNER_TEMP/shared-policy/snapshot.json"
+  reconcile-by-owner:
+    needs: reconcile-ru
+    uses: ./.github/workflows/by-shared-dns-apply-20261208.yml
+    with:
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
