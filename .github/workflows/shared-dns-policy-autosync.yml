@@ -2,10 +2,10 @@ name: Shared DNS policy autosync
 on:
   pull_request:
     branches: [main]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','scripts/mnebydns-google-personal-source.py','.github/workflows/fi-dns-final-live-readiness.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
   push:
     branches: [main]
-    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','.github/workflows/by-shared-dns-apply-20261208.yml','scripts/mnebydns-google-personal-source.py','.github/workflows/fi-dns-final-live-readiness.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
   workflow_run:
     workflows: ['MNEBYDNS owner domain queue reconciler: guarded exact-host canary','Commit permanent ChatGPT Sites to shared stable checkpoint']
     types: [completed]
@@ -87,3 +87,9 @@ jobs:
     secrets:
       RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
       DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+  reconcile-fi:
+    needs: reconcile-ru
+    uses: ./.github/workflows/fi-dns-final-live-readiness.yml
+    with:
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets: inherit
