@@ -240,7 +240,7 @@ def main():
     if os.geteuid() != 0 or len(sys.argv) != 3:
         raise RuntimeError('invalid_de_refresh_command')
     work = Path(sys.argv[2])
-    if (work.parent != WORK_ROOT or not re.fullmatch(r'[0-9]+-[0-9]+', work.name) or work.is_symlink() or
+    if (work.parent != WORK_ROOT or not re.fullmatch(r'[0-9]+-[0-9]+(?:-legacy)?', work.name) or work.is_symlink() or
             not work.is_dir() or work.stat().st_uid != 0 or work.stat().st_mode & 0o077):
         raise RuntimeError('invalid_de_refresh_work')
     if (work/'source.json').is_file():
@@ -249,6 +249,8 @@ def main():
             service=source.get('service',SERVICE)
             if service not in ('mnebydns-personal-dot-private','mnebydns-personal-dot'):
                 raise RuntimeError('unapproved_personal_service')
+            if work.name.endswith('-legacy') != (service=='mnebydns-personal-dot'):
+                raise RuntimeError('personal_service_work_mismatch')
             SERVICE=service
     with (WORK_ROOT / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
