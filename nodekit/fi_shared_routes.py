@@ -137,7 +137,8 @@ def decode_pattern(raw):
     need(exact or roots,"empty_route")
     return exact,roots
 
-def parse(core):
+def parse(core, *, ingress=DE):
+    need(ingress in (DE, '188.120.254.223'), 'unapproved_source_ingress')
     need(isinstance(core,str) and len(core)<=2_000_000,"source_size")
     need(not re.search(r"(?m)^\s*import\s+",core),"unexpanded_source_import")
     blocks=list(A_BLOCK.finditer(core))
@@ -150,7 +151,7 @@ def parse(core):
         matches=re.findall(r"(?m)^[ \t]*match[ \t]+(.+?)\s*$",m[3])
         answers=re.findall(r'(?m)^[ \t]*answer[ \t]+"{{ \.Name }} [0-9]+ IN A ([0-9.]+)"[ \t]*$',m[3])
         try:
-            need(len(matches)==1 and answers==[DE],"unexpected_shared_A_template")
+            need(len(matches)==1 and answers==[ingress],"unexpected_shared_A_template")
             # Fail on extra answer/rcode instead of silently omitting behavior.
             need(len(re.findall(r"(?m)^[ \t]*answer[ \t]+",m[3]))==1 and not re.search(r"(?m)^[ \t]*rcode[ \t]+",m[3]),"unsupported_shared_A_behavior")
             names,families=decode_pattern(matches[0])
