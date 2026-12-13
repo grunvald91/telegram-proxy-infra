@@ -34,6 +34,23 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'identity_mismatch'):
             p.decode_snapshot(bundle,'0'*64)
 
+    def test_legacy_diff_only_accepts_well_formed_digest_pinned_drift(self):
+        raw=b'["old.example"]'
+        digest=hashlib.sha256(raw).hexdigest()
+        bundle=p.encode_snapshot(raw,digest,inspect_legacy=True)
+        self.assertEqual(json.loads(bundle)['sha256'],digest)
+        with self.assertRaisesRegex(ValueError,'missing_existing_by'):
+            p.encode_snapshot(raw,digest)
+        with self.assertRaisesRegex(ValueError,'missing_existing_by'):
+            p.decode_snapshot(bundle,digest)
+        with self.assertRaisesRegex(ValueError,'digest_mismatch'):
+            p.encode_snapshot(raw,'0'*64,inspect_legacy=True)
+        bad=b'["*"]'
+        with self.assertRaisesRegex(ValueError,'invalid_personal_policy_rule'):
+            p.encode_snapshot(bad,hashlib.sha256(bad).hexdigest(),inspect_legacy=True)
+        with self.assertRaisesRegex(ValueError,'not_legacy_service'):
+            p.read_source(p.de.SERVICE,inspect_legacy=True)
+
     def test_bad_rule(self):
         for rule in ('*','*.','Https://example.org','EXAMPLE.org','good.example\n'):
             raw=json.dumps(self.rules+[rule]).encode()

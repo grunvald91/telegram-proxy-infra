@@ -20,7 +20,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 BY_PILOT = {"*.googlevideo.com", "www.youtube.com", "youtubei.googleapis.com"}
 
 
-def validate(raw, expected):
+def validate(raw, expected, *, require_by=True):
     digest = hashlib.sha256(raw).hexdigest()
     if not DIGEST.fullmatch(expected) or digest != expected:
         raise ValueError("personal_policy_digest_mismatch")
@@ -31,6 +31,8 @@ def validate(raw, expected):
            for rule in rules):
         raise ValueError("invalid_personal_policy_rule")
     existing = set(rules)
+    if not require_by:
+        return digest, len(existing)
     wildcard = tuple(rule[1:] for rule in rules if rule.startswith("*."))
     for name in BY_PILOT:
         if name in existing or (not name.startswith("*.") and name.endswith(wildcard)):
@@ -39,10 +41,12 @@ def validate(raw, expected):
     return digest, len(existing)
 
 
-def read_source(service=None):
+def read_source(service=None, *, inspect_legacy=False):
     service = service or de.SERVICE
     if service not in ("mnebydns-personal-dot-private", "mnebydns-personal-dot"):
         raise ValueError("unapproved_personal_service")
+    if inspect_legacy and service != "mnebydns-personal-dot":
+        raise ValueError("not_legacy_service")
     c = de.inspect(service)
     if not c["State"]["Running"]:
         raise ValueError("personal_dns_source_not_running")
@@ -63,17 +67,17 @@ def read_source(service=None):
         raw = f.read(8_000_001)
     if len(raw) > 8_000_000:
         raise ValueError("personal_policy_too_large")
-    digest, count = validate(raw, env[de.HASH_KEY])
+    digest, count = validate(raw, env[de.HASH_KEY], require_by=not inspect_legacy)
     latest = de.inspect(service)
     if latest["Id"] != c["Id"] or not latest["State"]["Running"]:
         raise ValueError("personal_dns_source_changed")
     return raw, digest, count
 
 
-def encode_snapshot(raw, digest):
+def encode_snapshot(raw, digest, *, inspect_legacy=False):
     """Preserve the exact verified controller policy bytes; no filtered copy."""
     import base64
-    validate(raw, digest)
+    validate(raw, digest, require_by=not inspect_legacy)
     return json.dumps({"sha256": digest, "policy": base64.b64encode(raw).decode("ascii")},
                       separators=(",", ":")).encode("ascii") + b"\n"
 
@@ -92,6 +96,12 @@ def decode_snapshot(blob, expected):
 
 if __name__ == "__main__":
     args=sys.argv[1:]
+    # Only the pre-update comparison may observe missing BY pilot routes.
+    # Exports for BY and all post-update readbacks remain strict.
+    if args==["--export-to-protected-transport","--inspect-legacy"]:
+        raw,digest,_=read_source("mnebydns-personal-dot",inspect_legacy=True)
+        sys.stdout.buffer.write(encode_snapshot(raw,digest,inspect_legacy=True))
+        raise SystemExit(0)
     service=None
     if args==["--export-to-protected-transport","--legacy"]:
         service="mnebydns-personal-dot"
