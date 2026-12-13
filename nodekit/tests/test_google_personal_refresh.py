@@ -129,3 +129,32 @@ class GooglePersonalRefreshTests(unittest.TestCase):
         self.assertNotIn((old['exact'][0]+' $ssl_preread_server_name:443;').encode(),after[-1])
         self.assertEqual(fi.generate(after,base,source),(after,[]))
         with self.assertRaises(RuntimeError):fi.generate(before,base,dict(source,policy_sha256='0'*64))
+
+    def test_full_verification_keeps_nested_family_samples(self):
+        old={'exact':[], 'families':['old.example.net']}
+        new={'exact':['host'+str(i)+'.example.net' for i in range(100)],
+             'families':['chatgpt.site']}
+        expected={kind:'routed' if kind=='A' else 'empty' for kind in fi.RR}
+        with (patch.object(fi,'dns_probe',return_value=expected) as probe,
+              patch.object(fi,'wire_query',return_value=(3,0,[])) as direct,
+              patch.object(fi,'verify',return_value=[]) as verify):
+            self.assertEqual(fi.verify_full(old,new),[])
+        names={c.args[0] for c in probe.call_args_list}
+        self.assertIn('chatgpt.site',names)
+        self.assertIn('qa.sync.chatgpt.site',names)
+        self.assertIn('qa.sync.old.example.net',{c.args[0] for c in direct.call_args_list})
+        self.assertLessEqual(len(probe.call_args_list)+len(direct.call_args_list),40)
+        self.assertIn('pocket-grove.hedgehoglw.chatgpt.site',verify.call_args.args[0])
+
+    def test_full_noop_requires_live_verification_without_restart(self):
+        catalog={'exact':[], 'families':['chatgpt.site']}
+        before=(json.dumps(catalog).encode(),)*6
+        source=json.dumps({'catalog':catalog}).encode()
+        with (patch.object(fi,'read',side_effect=[source,*before,b'private']),
+              patch.object(fi,'generate',return_value=(before,[])),
+              patch.object(fi,'healthy',return_value=True),
+              patch.object(fi,'verify_full',return_value=['broken']),
+              patch.object(fi,'apply') as apply):
+            with self.assertRaisesRegex(RuntimeError,'shared_fi_noop_live_verification_failed'):
+                fi.refresh(Path('/synthetic'))
+        apply.assert_not_called()
