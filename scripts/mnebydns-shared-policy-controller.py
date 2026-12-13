@@ -57,9 +57,11 @@ def ru(command,files=None,timeout=60):
 PRIMARY="mnebydns-personal-dot-private"
 FALLBACK="mnebydns-personal-dot"
 
-def read_active(service=PRIMARY):
+def read_active(service=PRIMARY, *, before_update=False):
     require(service in (PRIMARY,FALLBACK),"unknown_personal_consumer")
     suffix=" --legacy" if service==FALLBACK else ""
+    if service==FALLBACK and before_update:
+        suffix=" --inspect-legacy"
     bundle=json.loads(ru('set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport'+suffix,
         {name:(HERE/name).read_bytes() for name in ("by-policy-source.py","mnebydns-google-de-personal.py")}))
     raw=base64.b64decode(bundle["policy"],validate=True)
@@ -69,7 +71,7 @@ def read_active(service=PRIMARY):
 def reconcile_personal(snap,service=PRIMARY):
     require(service in (PRIMARY,FALLBACK),"unknown_personal_consumer")
     assert_source(snap)
-    existing=read_active(service)
+    existing=read_active(service,before_update=True)
     delta=shared.policy_delta(existing,snap)
     if not delta["changed"]:
         print("SHARED_RU_PERSONAL_NOOP="+service,flush=True)
