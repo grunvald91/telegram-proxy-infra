@@ -227,23 +227,27 @@ def verify_full(old, target):
     """
     exact=set(old['exact'])^set(target['exact'])
     roots=set(old['families'])^set(target['families'])
-    names=sorted(exact|roots|{'qa-sync-probe.'+r for r in roots if len(r)<=238})
-    if len(names)>40:
-        names=sorted(set(names[:20]+names[-20:]))
+    # A bounded, deterministic sample is separate from the byte-for-byte
+    # validation of the full rendered bundle. Always include changed families,
+    # including a nested wildcard example, before sampling changed exact names.
+    family_names=sorted(roots|{'qa.sync.'+r for r in roots if len(r)<=245})
+    if len(family_names)>40:
+        raise RuntimeError('shared_fi_family_change_exceeds_live_probe_budget')
+    names=family_names+sorted(exact-set(family_names))[:40-len(family_names)]
     controls=['chatgpt.com','gemini.google.com','flow.google.com','www.youtube.com']
     for h in ('chatgpt.site','pocket-grove.hedgehoglw.chatgpt.site'):
         if covered(target,h):controls.append(h)
-    failures=[]
-    for h in names:
+    def check(h):
         if covered(target,h):
             got=dns_probe(h,CONNECTION,{FI})
-            if got!={k:'routed' if k=='A' else 'empty' for k in RR}:failures.append(h)
-        else:
-            try:
-                code,count,ips=wire_query(h,1,*CONNECTION)
-                if code not in (0,3) or FI in ips:failures.append(h)
-            except (OSError,ValueError,EOFError):
-                failures.append(h)
+            return None if got=={k:'routed' if k=='A' else 'empty' for k in RR} else h
+        try:
+            code,count,ips=wire_query(h,1,*CONNECTION)
+            return None if code in (0,3) and FI not in ips else h
+        except (OSError,ValueError,EOFError):
+            return h
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        failures=[h for h in pool.map(check,names) if h is not None]
     failures.extend(verify(controls))
     print('SHARED_FI_DNS_CHANGED_SAMPLES='+str(len(names)),flush=True)
     return failures
@@ -285,6 +289,7 @@ def refresh(work):
     if 'catalog' in source:
         require(healthy(),'shared_fi_existing_runtime_not_healthy')
         if not added:
+            require(not verify_full(json.loads(before[0]),source['catalog']),'shared_fi_noop_live_verification_failed')
             print('SHARED_FI_POLICY_NOOP=true',flush=True)
             return
         require(not apply(work,before,after,source),'shared_fi_verification_failed')
