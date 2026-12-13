@@ -192,10 +192,19 @@ jobs:
               PYTHONPATH=\"\$root\" python3 -B '$fi_work/refresh.py' refresh '$fi_work'" |
               tee -a "$GITHUB_STEP_SUMMARY" || refresh_result=1
             test "$refresh_result" = 0
+            # Both Finnish profiles use the country runtime's shared route bundle.
+            # After its live checks, reread both BY and both RU policies before
+            # confirming that CoreDNS still matches the reconciled snapshot.
+            [[ "$EXPECTED_SHARED_POLICY_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            tar -C scripts -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py |
+              de_node 'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-apply.py" verify-by '"$EXPECTED_SHARED_POLICY_SHA256"
+            DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
+              python3 -B scripts/mnebydns-shared-policy-controller.py verify-ru "$audit/google-source.json"
             DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
               python3 -B scripts/mnebydns-google-personal-source.py --shared-snapshot "$EXPECTED_SHARED_POLICY_SHA256" > "$audit/shared-after.json"
             cmp -s "$audit/google-source.json" "$audit/shared-after.json"
             echo SHARED_FI_SOURCE_VERIFIED=true
+            echo "SHARED_ALL_POLICIES_VERIFIED=$EXPECTED_SHARED_POLICY_SHA256"
             exit 0
           fi
           capture() {

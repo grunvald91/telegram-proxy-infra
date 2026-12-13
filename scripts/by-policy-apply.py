@@ -277,20 +277,28 @@ def paid_env(digest):
             '\nEnvironment=MNEBYDNS_BY_ROUTE_POLICY_SHA256='+digest+'\n').encode()
 
 
-def paid_current():
-    run('systemctl','is-active','--quiet',PAID_UNIT)
-    pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',PAID_UNIT],text=True,timeout=6).strip()
+def current_policy(unit,root):
+    run('systemctl','is-active','--quiet',unit)
+    pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',unit],text=True,timeout=6).strip()
     if not pid.isdigit() or int(pid)<=0:
-        raise ValueError('paid_listener_unavailable')
+        raise ValueError('by_listener_unavailable')
     env=dict(row.split('=',1) for row in Path('/proc/'+pid+'/environ').read_bytes().decode().split('\0') if '=' in row)
     path=Path(env['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
-    if path.parent!=PAID_ROOT or path.is_symlink() or not path.is_file():
-        raise ValueError('unexpected_paid_policy_path')
+    if path.parent!=root or path.is_symlink() or not path.is_file():
+        raise ValueError('unexpected_by_policy_path')
     meta=path.stat()
     if meta.st_uid!=0 or meta.st_mode&0o022 or not 1<=meta.st_size<=500000:
-        raise ValueError('unsafe_paid_policy_file')
+        raise ValueError('unsafe_by_policy_file')
     raw=path.read_bytes()
-    digest,count=source.validate(raw,env['MNEBYDNS_BY_ROUTE_POLICY_SHA256'])
+    digest=hashlib.sha256(raw).hexdigest()
+    if digest!=env['MNEBYDNS_BY_ROUTE_POLICY_SHA256']:
+        raise ValueError('by_policy_digest_mismatch')
+    return raw,digest
+
+
+def paid_current():
+    raw,digest=current_policy(PAID_UNIT,PAID_ROOT)
+    digest,count=source.validate(raw,digest)
     if count<500:raise ValueError('incomplete_paid_policy')
     return raw,digest
 
@@ -381,7 +389,24 @@ def paid_apply(work,snapshot,expected_digest):
         print('BY_PAID_POLICY_COMMITTED=true rules='+str(count),flush=True)
 
 
+def matches_policy(raw,expected):
+    rules=json.loads(raw)
+    if not isinstance(rules,list) or not all(isinstance(rule,str) for rule in rules):
+        raise ValueError('invalid_by_policy')
+    canonical=(json.dumps(sorted(set(rules)),separators=(',',':'),ensure_ascii=True)+'\n').encode()
+    return hashlib.sha256(canonical).hexdigest()==expected
+
+
 def main():
+    if len(sys.argv)==3 and sys.argv[1] in ('check-owner','verify-by'):
+        expected=sys.argv[2]
+        if not re.fullmatch(r'[a-f0-9]{64}',expected):
+            raise SystemExit(2)
+        if not matches_policy(current_policy(UNIT,ROOT)[0],expected):
+            raise SystemExit(3)
+        if sys.argv[1]=='verify-by' and not matches_policy(paid_current()[0],expected):
+            raise SystemExit(3)
+        return
     if len(sys.argv)!=3 or sys.argv[1] not in ('apply','rollback','paid-apply','paid-rollback'):
         raise SystemExit(2)
     op,folder=sys.argv[1:]

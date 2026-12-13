@@ -87,8 +87,19 @@ jobs:
     secrets:
       RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
       DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+  reconcile-by-paid:
+    # Order the transactions, but a failed owner transaction must not block paid DNS.
+    needs: [reconcile-ru, reconcile-by-owner]
+    if: ${{ !cancelled() && needs.reconcile-ru.result == 'success' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/by-shared-dns-apply-20261208.yml
+    with:
+      paid: true
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
   reconcile-fi:
-    needs: reconcile-ru
+    needs: [reconcile-ru, reconcile-by-owner, reconcile-by-paid]
     uses: ./.github/workflows/fi-dns-final-live-readiness.yml
     with:
       expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}

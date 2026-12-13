@@ -96,13 +96,16 @@ def reconcile_ru(snap):
     # The fallback must receive the same version; fail over must not resurrect stale rules.
     for service in (PRIMARY,FALLBACK):
         reconcile_personal(snap,service)
+    verify_ru(snap)
+
+def verify_ru(snap):
     assert_source(snap)
     for service in (PRIMARY,FALLBACK):
         require(not shared.policy_delta(read_active(service),snap)["changed"],"ru_final_readback_mismatch")
     print("SHARED_RU_ALL_PERSONAL_VERIFIED=true",flush=True)
 
 def main():
-    if len(sys.argv)!=3 or sys.argv[1] not in ("inspect","apply-ru"):raise SystemExit(2)
+    if len(sys.argv)!=3 or sys.argv[1] not in ("inspect","apply-ru","verify-ru"):raise SystemExit(2)
     if sys.argv[1]=="inspect":
         snap=snapshot()
         delta=shared.policy_delta(read_active(),snap)
@@ -112,7 +115,8 @@ def main():
         print("SHARED_AUTOSYNC_RU_DIFF",json.dumps({"add":len(delta["added"]),"remove":len(delta["removed"])}),flush=True)
     else:
         snap=shared.validate_snapshot(json.loads(Path(sys.argv[2]).read_bytes()))
-        reconcile_ru(snap)
+        if sys.argv[1]=="verify-ru":verify_ru(snap)
+        else:reconcile_ru(snap)
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"],"a") as out:out.write("policy_sha256="+snap["policy_sha256"]+"\n")
 

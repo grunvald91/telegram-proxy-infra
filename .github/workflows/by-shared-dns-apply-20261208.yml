@@ -2,6 +2,9 @@ name: Apply the verified BY full shared personal DNS policy
 on:
   workflow_call:
     inputs:
+      paid:
+        type: boolean
+        default: false
       expected_policy_sha256:
         required: true
         type: string
@@ -10,6 +13,11 @@ on:
         required: true
       DE_PASSWORD:
         required: true
+      # Repository secret names used by manual dispatch.
+      SERVER188_SSH_PASSWORD:
+        required: false
+      RELAY89_SSH_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       expected_policy_sha256:
@@ -27,6 +35,7 @@ jobs:
     env:
       RU_PASSWORD: ${{ secrets.RU_PASSWORD || secrets.SERVER188_SSH_PASSWORD }}
       DE_PASSWORD: ${{ secrets.DE_PASSWORD || secrets.RELAY89_SSH_PASSWORD }}
+      APPLY_PAID: ${{ inputs.paid || false }}
       EXPECTED_POLICY_SHA256: ${{ inputs.expected_policy_sha256 }}
     steps:
       - uses: actions/checkout@v4
@@ -66,23 +75,23 @@ jobs:
           assert hashlib.sha256(canonical).hexdigest()==os.environ['EXPECTED_POLICY_SHA256'], 'shared source differs from RU'
           print(digest)
           PYBOUND
-          # Compare the running service's digest and verified on-disk bytes.
-          # Do not rotate or modify owner credentials when the policy is current.
+          cp scripts/{by-policy-apply.py,by-policy-source.py,mnebydns-google-de-personal.py} "$tmp/"
+          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-policy.XXXXXXXX')"
+          [[ "$work" =~ ^/var/lib/mnebydns/\.by-policy\.[A-Za-z0-9]{8}$ ]]
+          tar -C "$tmp" -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py snapshot.json expected |
+            de "set -eu; umask 077; tar -xf - -C $work"
+          if [[ "$APPLY_PAID" == true ]]; then
+            snapshot | cmp -s "$tmp/snapshot.json" -
+            de "python3 -B $work/by-policy-apply.py paid-apply $work" | tee "$tmp/paid.log"
+            grep -Eq '^BY_PAID_POLICY_(NOOP=true|COMMITTED=true rules=[0-9]+)$' "$tmp/paid.log"
+            de "rm -rf -- $work"
+            exit 0
+          fi
+          # Only the owner transaction needs a temporary probe credential.
           status=0
-          de "python3 -B - '$EXPECTED_POLICY_SHA256'" <<'PYCURRENT' || status=$?
-          import hashlib,json,subprocess,sys
-          from pathlib import Path
-          pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value','mnebydns-by-dot.service'],text=True,timeout=6).strip()
-          assert pid.isdigit() and int(pid)>0
-          env=dict(row.split('=',1) for row in Path('/proc/'+pid+'/environ').read_bytes().decode().split('\0') if '=' in row)
-          p=Path(env['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
-          assert p.parent==Path('/var/lib/mnebydns/by-de89-owner-v1') and p.is_file() and not p.is_symlink() and p.stat().st_size<=500000
-          raw=p.read_bytes()
-          assert hashlib.sha256(raw).hexdigest()==env['MNEBYDNS_BY_ROUTE_POLICY_SHA256']
-          canonical=(json.dumps(sorted(set(json.loads(raw))),separators=(',',':'),ensure_ascii=True)+'\n').encode()
-          sys.exit(0 if hashlib.sha256(canonical).hexdigest()==sys.argv[1] else 3)
-          PYCURRENT
+          de "python3 -B $work/by-policy-apply.py check-owner $EXPECTED_POLICY_SHA256" || status=$?
           if [[ "$status" == 0 ]]; then
+            de "rm -rf -- $work"
             echo BY_SHARED_POLICY_NOOP=true
             exit 0
           fi
@@ -116,11 +125,7 @@ jobs:
               sys.exit(2)
           PYPROBE
           legacy="$(python3 -B "$tmp/external.py" legacy)"
-          cp scripts/{by-policy-apply.py,by-policy-source.py,mnebydns-google-de-personal.py} "$tmp/"
-          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-policy.XXXXXXXX')"
-          [[ "$work" =~ ^/var/lib/mnebydns/\.by-policy\.[A-Za-z0-9]{8}$ ]]
-          tar -C "$tmp" -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py snapshot.json expected sni |
-            de "umask 077; tar -xf - -C $work"
+          de "umask 077; cat > $work/sni" < "$tmp/sni"
           de "python3 -B $work/by-policy-apply.py apply $work" >"$tmp/apply.log" 2>&1 &
           child=$!
           accepted=no
