@@ -5,6 +5,11 @@ name: Smart DNS live readiness and reviewed personal route refresh
   push:
     branches: [main]
     paths: [".github/workflows/fi-dns-final-live-readiness.yml", "nodekit/fi_dns_live_inventory.py", "nodekit/tests/test_fi_dns_live_inventory.py", "nodekit/google_flow_route_audit.py", "nodekit/tests/test_google_flow_route_audit.py", "nodekit/google_fi_personal_refresh.py", "scripts/mnebydns-google-*-personal*.py"]
+  workflow_call:
+    inputs:
+      expected_policy_sha256:
+        type: string
+        required: true
   workflow_dispatch:
   schedule:
     - cron: "17 5 * * 2"
@@ -50,6 +55,7 @@ jobs:
       RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
       FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
       FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+      EXPECTED_SHARED_POLICY_SHA256: ${{ inputs.expected_policy_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false, fetch-depth: 2}
@@ -163,37 +169,43 @@ jobs:
               -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" \
               root@89.125.90.101 "$@"
           }
-          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
-              git diff --name-only HEAD^ HEAD -- \
-                nodekit/google_fi_personal_refresh.py scripts/mnebydns-google-de-personal.py |
-              grep -q .; then
-            # Same reviewed DE route source feeds both countries.
+          if [[ -n "$EXPECTED_SHARED_POLICY_SHA256" ]]; then
+            # Use only the same confirmed shared snapshot accepted by the coordinator.
             DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
-              python3 -B scripts/mnebydns-google-personal-source.py > "$audit/google-source.json"
+              python3 -B scripts/mnebydns-google-personal-source.py --shared-snapshot "$EXPECTED_SHARED_POLICY_SHA256" > "$audit/google-source.json"
             tag="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             [[ "$tag" =~ ^[0-9]+-[0-9]+$ ]]
-            ru_work="/var/lib/mnebydns-google-de-refresh/$tag"
             fi_work="/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/google-refresh-$tag"
-            ru_node "umask 077; install -d -m 0700 /var/lib/mnebydns-google-de-refresh; mkdir -m 0700 '$ru_work'"
             fi_node "umask 077; mkdir -m 0700 '$fi_work'"
-            ru_node "umask 077; cat > '$ru_work/source.json'" < "$audit/google-source.json"
             fi_node "umask 077; cat > '$fi_work/source.json'" < "$audit/google-source.json"
-            ru_node "umask 077; cat > '$ru_work/refresh.py'" < scripts/mnebydns-google-de-personal.py
             fi_node "umask 077; cat > '$fi_work/refresh.py'" < nodekit/google_fi_personal_refresh.py
             fi_node "umask 077; cat > '$fi_work/google_flow_route_audit.py'" < nodekit/google_flow_route_audit.py
             refresh_result=0
-            ru_node "python3 -B '$ru_work/refresh.py' refresh '$ru_work'" |
-              tee -a "$GITHUB_STEP_SUMMARY" || refresh_result=1
             fi_node "set -eu
               cmd=\$(systemctl show --value -p ExecStart mnebyvpn-fi-dns-country.service)
               case \"\$cmd\" in
+                *'/opt/mnebyvpn-fi-dns-customers-by-v1/fi_routed_runtime.py'*) root=/opt/mnebyvpn-fi-dns-customers-by-v1 ;;
                 *'/opt/mnebyvpn-fi-dns-customers-v1/fi_routed_runtime.py'*) root=/opt/mnebyvpn-fi-dns-customers-v1 ;;
                 *'/opt/mnebyvpn-fi-dns-country-v2/fi_routed_runtime.py'*) root=/opt/mnebyvpn-fi-dns-country-v2 ;;
                 *) exit 2 ;;
               esac
               PYTHONPATH=\"\$root\" python3 -B '$fi_work/refresh.py' refresh '$fi_work'" |
               tee -a "$GITHUB_STEP_SUMMARY" || refresh_result=1
-            echo "$refresh_result" > "$audit/refresh-status"
+            test "$refresh_result" = 0
+            # Both Finnish profiles use the country runtime's shared route bundle.
+            # After its live checks, reread both BY and both RU policies before
+            # confirming that CoreDNS still matches the reconciled snapshot.
+            [[ "$EXPECTED_SHARED_POLICY_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            tar -C scripts -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py |
+              de_node 'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-apply.py" verify-by '"$EXPECTED_SHARED_POLICY_SHA256"
+            DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
+              python3 -B scripts/mnebydns-shared-policy-controller.py verify-ru "$audit/google-source.json"
+            DE_PASS="$DE_PASSWORD" RU_PASS="$RU_PASSWORD" \
+              python3 -B scripts/mnebydns-google-personal-source.py --shared-snapshot "$EXPECTED_SHARED_POLICY_SHA256" > "$audit/shared-after.json"
+            cmp -s "$audit/google-source.json" "$audit/shared-after.json"
+            echo SHARED_FI_SOURCE_VERIFIED=true
+            echo "SHARED_ALL_POLICIES_VERIFIED=$EXPECTED_SHARED_POLICY_SHA256"
+            exit 0
           fi
           capture() {
             local name="$1"; shift
@@ -271,7 +283,7 @@ jobs:
             test "$(cat "$audit/refresh-status")" = 0
           fi
       - name: Publish public Google domain coverage matrix
-        if: always()
+        if: always() && inputs.expected_policy_sha256 == ''
         uses: actions/upload-artifact@v4
         with:
           name: google-flow-coverage

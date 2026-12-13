@@ -39,8 +39,11 @@ def validate(raw, expected):
     return digest, len(existing)
 
 
-def read_source():
-    c = de.inspect(de.SERVICE)
+def read_source(service=None):
+    service = service or de.SERVICE
+    if service not in ("mnebydns-personal-dot-private", "mnebydns-personal-dot"):
+        raise ValueError("unapproved_personal_service")
+    c = de.inspect(service)
     if not c["State"]["Running"]:
         raise ValueError("personal_dns_source_not_running")
     env = de.records(c["Config"])
@@ -61,7 +64,7 @@ def read_source():
     if len(raw) > 8_000_000:
         raise ValueError("personal_policy_too_large")
     digest, count = validate(raw, env[de.HASH_KEY])
-    latest = de.inspect(de.SERVICE)
+    latest = de.inspect(service)
     if latest["Id"] != c["Id"] or not latest["State"]["Running"]:
         raise ValueError("personal_dns_source_changed")
     return raw, digest, count
@@ -88,10 +91,15 @@ def decode_snapshot(blob, expected):
 
 
 if __name__ == "__main__":
-    raw,digest,count=read_source()
-    if sys.argv[1:]==["--export-to-protected-transport"]:
+    args=sys.argv[1:]
+    service=None
+    if args==["--export-to-protected-transport","--legacy"]:
+        service="mnebydns-personal-dot"
+        args=args[:1]
+    raw,digest,count=read_source(service)
+    if args==["--export-to-protected-transport"]:
         sys.stdout.buffer.write(encode_snapshot(raw,digest))
-    elif not sys.argv[1:]:
+    elif not args:
         print(f"BY_SHARED_SOURCE_RULES={count}")
         print(f"BY_SHARED_SOURCE_SHA256={digest}")
     else:

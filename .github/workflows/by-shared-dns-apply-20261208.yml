@@ -1,8 +1,28 @@
 name: Apply the verified BY full shared personal DNS policy
 on:
-  push:
-    branches: [main]
-    paths: [.github/workflows/by-shared-dns-apply-20261208.yml, scripts/by-policy-apply.py]
+  workflow_call:
+    inputs:
+      paid:
+        type: boolean
+        default: false
+      expected_policy_sha256:
+        required: true
+        type: string
+    secrets:
+      RU_PASSWORD:
+        required: true
+      DE_PASSWORD:
+        required: true
+      # Repository secret names used by manual dispatch.
+      SERVER188_SSH_PASSWORD:
+        required: false
+      RELAY89_SSH_PASSWORD:
+        required: false
+  workflow_dispatch:
+    inputs:
+      expected_policy_sha256:
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -13,8 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 7
     env:
-      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
-      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      RU_PASSWORD: ${{ secrets.RU_PASSWORD || secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.DE_PASSWORD || secrets.RELAY89_SSH_PASSWORD }}
+      APPLY_PAID: ${{ inputs.paid || false }}
+      EXPECTED_POLICY_SHA256: ${{ inputs.expected_policy_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -39,8 +61,9 @@ jobs:
               ru 'set -eu; umask 077; w=$(mktemp -d); trap "rm -rf -- $w" EXIT; tar -xf - -C "$w"; python3 -B "$w/by-policy-source.py" --export-to-protected-transport'
           }
           snapshot >"$tmp/snapshot.json"
+          [[ "$EXPECTED_POLICY_SHA256" =~ ^[a-f0-9]{64}$ ]]
           python3 -B - "$tmp/snapshot.json" <<'PYBOUND' >"$tmp/expected"
-          import base64,hashlib,json,re,sys
+          import base64,hashlib,json,re,sys,os
           from pathlib import Path
           path=Path(sys.argv[1])
           assert 10<path.stat().st_size<=700000
@@ -48,8 +71,31 @@ jobs:
           raw=base64.b64decode(value['policy'],validate=True)
           digest=hashlib.sha256(raw).hexdigest()
           assert digest==value['sha256'] and len(set(json.loads(raw)))>=500
+          canonical=(json.dumps(sorted(set(json.loads(raw))),separators=(',',':'),ensure_ascii=True)+'\n').encode()
+          assert hashlib.sha256(canonical).hexdigest()==os.environ['EXPECTED_POLICY_SHA256'], 'shared source differs from RU'
           print(digest)
           PYBOUND
+          cp scripts/{by-policy-apply.py,by-policy-source.py,mnebydns-google-de-personal.py} "$tmp/"
+          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-policy.XXXXXXXX')"
+          [[ "$work" =~ ^/var/lib/mnebydns/\.by-policy\.[A-Za-z0-9]{8}$ ]]
+          tar -C "$tmp" -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py snapshot.json expected |
+            de "set -eu; umask 077; tar -xf - -C $work"
+          if [[ "$APPLY_PAID" == true ]]; then
+            snapshot | cmp -s "$tmp/snapshot.json" -
+            de "python3 -B $work/by-policy-apply.py paid-apply $work" | tee "$tmp/paid.log"
+            grep -Eq '^BY_PAID_POLICY_(NOOP=true|COMMITTED=true rules=[0-9]+)$' "$tmp/paid.log"
+            de "rm -rf -- $work"
+            exit 0
+          fi
+          # Only the owner transaction needs a temporary probe credential.
+          status=0
+          de "python3 -B $work/by-policy-apply.py check-owner $EXPECTED_POLICY_SHA256" || status=$?
+          if [[ "$status" == 0 ]]; then
+            de "rm -rf -- $work"
+            echo BY_SHARED_POLICY_NOOP=true
+            exit 0
+          fi
+          [[ "$status" == 3 ]] || { echo BY_SHARED_POLICY_READBACK_FAILED; exit 2; }
           export BY_TEST_LABEL="$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(12)))')"
           [[ "$BY_TEST_LABEL" =~ ^[a-z0-9]{12}$ ]]
           echo "::add-mask::$BY_TEST_LABEL"
@@ -79,11 +125,7 @@ jobs:
               sys.exit(2)
           PYPROBE
           legacy="$(python3 -B "$tmp/external.py" legacy)"
-          cp scripts/{by-policy-apply.py,by-policy-source.py,mnebydns-google-de-personal.py} "$tmp/"
-          work="$(de 'umask 077; mktemp -d /var/lib/mnebydns/.by-policy.XXXXXXXX')"
-          [[ "$work" =~ ^/var/lib/mnebydns/\.by-policy\.[A-Za-z0-9]{8}$ ]]
-          tar -C "$tmp" -cf - by-policy-apply.py by-policy-source.py mnebydns-google-de-personal.py snapshot.json expected sni |
-            de "umask 077; tar -xf - -C $work"
+          de "umask 077; cat > $work/sni" < "$tmp/sni"
           de "python3 -B $work/by-policy-apply.py apply $work" >"$tmp/apply.log" 2>&1 &
           child=$!
           accepted=no
@@ -107,5 +149,6 @@ jobs:
           test "$status" -eq 0 && test "$accepted" = yes
           grep -Fxq BY_FULL_SHARED_POLICY_COMMITTED=true "$tmp/apply.log"
           python3 -B "$tmp/external.py" denied 2>"$tmp/denied.err"
+          echo BY_SHARED_POLICY_SYNC_VERIFIED=true
           test "$(python3 -B "$tmp/external.py" legacy)" = "$legacy"
           de "test -f $work/accepted && rm -rf -- $work"

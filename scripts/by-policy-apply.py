@@ -265,8 +265,149 @@ def apply_transaction(work, snapshot, expected_digest, label):
         print('BY_FULL_SHARED_POLICY_COMMITTED=true',flush=True)
 
 
+PAID_ROOT=Path('/var/lib/mnebydns/by-de89-customers-v1')
+PAID_UNIT='mnebydns-by-de-customer.service'
+PAID_DROP=Path('/etc/systemd/system')/(PAID_UNIT+'.d')/'70-shared-de-policy.conf'
+
+
+def paid_env(digest):
+    if not re.fullmatch(r'[0-9a-f]{64}',digest):
+        raise ValueError('bad_paid_policy_digest')
+    return ('[Service]\nEnvironment=MNEBYDNS_BY_ROUTE_POLICY_FILE='+str(PAID_ROOT/('policy-shared-'+digest+'.json'))+
+            '\nEnvironment=MNEBYDNS_BY_ROUTE_POLICY_SHA256='+digest+'\n').encode()
+
+
+def current_policy(unit,root):
+    run('systemctl','is-active','--quiet',unit)
+    pid=subprocess.check_output(['systemctl','show','-p','MainPID','--value',unit],text=True,timeout=6).strip()
+    if not pid.isdigit() or int(pid)<=0:
+        raise ValueError('by_listener_unavailable')
+    env=dict(row.split('=',1) for row in Path('/proc/'+pid+'/environ').read_bytes().decode().split('\0') if '=' in row)
+    path=Path(env['MNEBYDNS_BY_ROUTE_POLICY_FILE'])
+    if path.parent!=root or path.is_symlink() or not path.is_file():
+        raise ValueError('unexpected_by_policy_path')
+    meta=path.stat()
+    if meta.st_uid!=0 or meta.st_mode&0o022 or not 1<=meta.st_size<=500000:
+        raise ValueError('unsafe_by_policy_file')
+    raw=path.read_bytes()
+    digest=hashlib.sha256(raw).hexdigest()
+    if digest!=env['MNEBYDNS_BY_ROUTE_POLICY_SHA256']:
+        raise ValueError('by_policy_digest_mismatch')
+    return raw,digest
+
+
+def paid_current():
+    raw,digest=current_policy(PAID_UNIT,PAID_ROOT)
+    digest,count=source.validate(raw,digest)
+    if count<500:raise ValueError('incomplete_paid_policy')
+    return raw,digest
+
+
+def paid_denial():
+    # A disposable unknown hostname checks the paid listener's public and
+    # local transport and fail-closed admission, without creating any grants.
+    sni='by-'+secrets.token_hex(6)+'.by.mnebyvpn.site'
+    for endpoint,port in (('127.0.0.1',18859),(str(ADDR),853)):
+        with tls(endpoint,port,sni) as sock:
+            if query(sock,'example.com',1)[:2]!=(2,0):
+                raise ValueError('paid_unknown_credential_not_denied')
+
+
+def paid_rollback(work):
+    with decision_lock(work):
+        if (work/'paid-accepted').exists() or (work/'paid-restored').exists():
+            return
+        record=json.loads((work/'paid-transaction.json').read_bytes())
+        expected=paid_env(record['digest'])
+        previous=bytes.fromhex(record['previous']) if record['previous'] is not None else None
+        current=PAID_DROP.read_bytes() if PAID_DROP.exists() else None
+        pending=work/'paid-recovery-pending'
+        if current==expected and current!=previous:
+            atomic(pending,b'yes\n',0o600)
+            if previous is None:PAID_DROP.unlink(missing_ok=True)
+            else:atomic(PAID_DROP,previous)
+        elif current!=previous:
+            raise ValueError('paid_policy_rollback_refused_drift')
+        if pending.exists():
+            run('systemctl','daemon-reload')
+            run('systemctl','restart',PAID_UNIT)
+        if paid_current()[1]!=record['before_digest']:
+            raise ValueError('paid_policy_rollback_readback_failed')
+        atomic(work/'paid-restored',b'yes\n',0o600)
+
+
+def paid_apply(work,snapshot,expected_digest):
+    if PAID_ROOT.is_symlink() or not PAID_ROOT.is_dir() or PAID_ROOT.stat().st_uid!=0 or PAID_ROOT.stat().st_mode&0o022:
+        raise ValueError('unexpected_paid_runtime')
+    if PAID_DROP.parent.is_symlink() or PAID_DROP.is_symlink():
+        raise ValueError('unsafe_paid_dropin')
+    raw,digest,count=source.decode_snapshot(snapshot,expected_digest)
+    if count<500:raise ValueError('incomplete_shared_policy')
+    with os.fdopen(os.open(PAID_ROOT/'.shared-policy.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        old,before_digest=paid_current()
+        if set(json.loads(old))==set(json.loads(raw)):
+            print('BY_PAID_POLICY_NOOP=true',flush=True)
+            return
+        previous=PAID_DROP.read_bytes() if PAID_DROP.exists() else None
+        PAID_DROP.parent.mkdir(mode=0o755,exist_ok=True)
+        atomic(work/'paid-transaction.json',json.dumps({'digest':digest,'before_digest':before_digest,
+               'previous':previous.hex() if previous is not None else None}).encode(),0o600)
+        timer='mnebydns-by-paid-policy-rollback-'+work.name.split('.')[-1]
+        run('systemd-run','--unit='+timer,'--on-active=160s','/usr/bin/python3','-B',str(Path(__file__).resolve()),'paid-rollback',str(work))
+        try:
+            with decision_lock(work):
+                if (work/'paid-restored').exists() or (work/'paid-recovery-pending').exists():
+                    raise ValueError('paid_policy_already_rolled_back')
+                candidate=PAID_ROOT/('policy-shared-'+digest+'.json')
+                if candidate.is_symlink():raise ValueError('unsafe_paid_candidate')
+                if candidate.exists() and candidate.read_bytes()!=raw:
+                    raise ValueError('paid_candidate_digest_collision')
+                if not candidate.exists():atomic(candidate,raw)
+                atomic(PAID_DROP,paid_env(digest))
+                run('systemctl','daemon-reload')
+                run('systemctl','restart',PAID_UNIT)
+            for _ in range(20):
+                try:
+                    if paid_current()==(raw,digest):
+                        paid_denial()
+                        break
+                except (OSError,ValueError,subprocess.SubprocessError):
+                    pass
+                time.sleep(1)
+            else:raise ValueError('paid_policy_live_verification_failed')
+            with decision_lock(work):
+                if (work/'paid-restored').exists() or (work/'paid-recovery-pending').exists():
+                    raise ValueError('paid_policy_already_rolled_back')
+                if PAID_DROP.read_bytes()!=paid_env(digest) or paid_current()!=(raw,digest):
+                    raise ValueError('paid_policy_commit_refused_drift')
+                atomic(work/'paid-accepted',b'yes\n',0o600)
+        except BaseException:
+            paid_rollback(work)
+            raise
+        run('systemctl','stop',timer+'.timer')
+        print('BY_PAID_POLICY_COMMITTED=true rules='+str(count),flush=True)
+
+
+def matches_policy(raw,expected):
+    rules=json.loads(raw)
+    if not isinstance(rules,list) or not all(isinstance(rule,str) for rule in rules):
+        raise ValueError('invalid_by_policy')
+    canonical=(json.dumps(sorted(set(rules)),separators=(',',':'),ensure_ascii=True)+'\n').encode()
+    return hashlib.sha256(canonical).hexdigest()==expected
+
+
 def main():
-    if len(sys.argv)!=3 or sys.argv[1] not in ('apply','rollback'):
+    if len(sys.argv)==3 and sys.argv[1] in ('check-owner','verify-by'):
+        expected=sys.argv[2]
+        if not re.fullmatch(r'[a-f0-9]{64}',expected):
+            raise SystemExit(2)
+        if not matches_policy(current_policy(UNIT,ROOT)[0],expected):
+            raise SystemExit(3)
+        if sys.argv[1]=='verify-by' and not matches_policy(paid_current()[0],expected):
+            raise SystemExit(3)
+        return
+    if len(sys.argv)!=3 or sys.argv[1] not in ('apply','rollback','paid-apply','paid-rollback'):
         raise SystemExit(2)
     op,folder=sys.argv[1:]
     work=Path(folder)
@@ -276,6 +417,12 @@ def main():
         raise SystemExit(2)
     if op=='rollback':
         rollback(work)
+        return
+    if op=='paid-rollback':
+        paid_rollback(work)
+        return
+    if op=='paid-apply':
+        paid_apply(work,(work/'snapshot.json').read_bytes(),(work/'expected').read_text().strip())
         return
     label=(work/'sni').read_text().strip()
     if not re.fullmatch(r'[a-z0-9]{12}',label):

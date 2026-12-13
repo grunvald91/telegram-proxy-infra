@@ -42,21 +42,41 @@ def generate(before, base, source):
     require(render_core(old, base).encode() == core and render_nginx(old).encode() == nginx, 'live_bundle_renderer')
     old_origin = country_corefile(core.replace(b'tls://.:18855 {', b'tls://.:8853 {'))
     require(country == old_origin and deployed_nginx == production_nginx(nginx), 'active_fi_config_drift')
-    domains = [hostname(x) for x in source['hosts']]
-    require(1 <= len(domains) <= 41 and domains == sorted(set(domains)) and 'flow.google' in domains,
-            'invalid_source_hosts')
-    digest = source['core_sha256']
-    require(re.fullmatch(r'[a-f0-9]{64}', digest), 'invalid_source_digest')
-    added = [name for name in domains if not covered(old, name)]
-    if not added:
-        return before, added
-    policy = dict(old, exact=sorted(set(old['exact']) | set(added)))
+    if 'catalog' in source:
+        target=source['catalog']
+        require(isinstance(target,dict) and set(target)=={'exact','families'},'invalid_shared_catalog')
+        for k in ('exact','families'):
+            rows=target[k]
+            require(isinstance(rows,list) and rows==sorted(set(rows)) and all(hostname(n)==n for n in rows),'invalid_shared_catalog')
+        rules=sorted(set(target['exact'])|set(target['families'])|{'*.'+n for n in target['families']})
+        require(500<=len(rules)<=30000,'incomplete_shared_catalog')
+        raw=(json.dumps(rules,separators=(',',':'),ensure_ascii=True)+'\n').encode()
+        require(checksum(raw)==source['policy_sha256'],'shared_catalog_digest')
+        digest=source['core_sha256']
+        require(re.fullmatch(r'[a-f0-9]{64}',digest),'invalid_source_digest')
+        changes=sorted(set(old['exact'])^set(target['exact']) | (set(old['families'])^set(target['families'])))
+        if not changes:
+            return before,[]
+        policy=dict(old,exact=target['exact'],families=target['families'])
+        if 'source_sha256' in old:policy['source_sha256']=digest
+        added=changes
+    else:
+        domains = [hostname(x) for x in source['hosts']]
+        require(1 <= len(domains) <= 41 and domains == sorted(set(domains)) and 'flow.google' in domains,
+                'invalid_source_hosts')
+        digest = source['core_sha256']
+        require(re.fullmatch(r'[a-f0-9]{64}', digest), 'invalid_source_digest')
+        added = [name for name in domains if not covered(old, name)]
+        if not added:
+            return before, added
+        policy = dict(old, exact=sorted(set(old['exact']) | set(added)))
     # Preserve source hash provenance for the installed base and record the
     # reference used for the additive delta in the deployment receipt.
     coredns = render_core(policy, base).encode()
     proxy = render_nginx(policy).encode()
     serialized = (json.dumps(policy, sort_keys=True) + '\n').encode()
     updated = dict(manifest, exact_count=len(policy['exact']),
+                   family_count=len(policy['families']) if 'catalog' in source else manifest.get('family_count',len(policy['families'])),
                    config_sha256=dict(zip(BUNDLE, map(checksum, (serialized, coredns, proxy)))))
     new_manifest = (json.dumps(updated, sort_keys=True) + '\n').encode()
     origin = country_corefile(coredns.replace(b'tls://.:18855 {', b'tls://.:8853 {'))
@@ -201,6 +221,38 @@ def verify(names):
     return [name for name, dns, tls in results if not dns or tls != 'verified']
 
 
+def verify_full(old, target):
+    """Check changed DNS semantics and existing strict TLS controls.
+    Generated files are also compared byte-for-byte before accepting the release.
+    """
+    exact=set(old['exact'])^set(target['exact'])
+    roots=set(old['families'])^set(target['families'])
+    # A bounded, deterministic sample is separate from the byte-for-byte
+    # validation of the full rendered bundle. Always include changed families,
+    # including a nested wildcard example, before sampling changed exact names.
+    family_names=sorted(roots|{'qa.sync.'+r for r in roots if len(r)<=245})
+    if len(family_names)>40:
+        raise RuntimeError('shared_fi_family_change_exceeds_live_probe_budget')
+    names=family_names+sorted(exact-set(family_names))[:40-len(family_names)]
+    controls=['chatgpt.com','gemini.google.com','flow.google.com','www.youtube.com']
+    for h in ('chatgpt.site','pocket-grove.hedgehoglw.chatgpt.site'):
+        if covered(target,h):controls.append(h)
+    def check(h):
+        if covered(target,h):
+            got=dns_probe(h,CONNECTION,{FI})
+            return None if got=={k:'routed' if k=='A' else 'empty' for k in RR} else h
+        try:
+            code,count,ips=wire_query(h,1,*CONNECTION)
+            return None if code in (0,3) and FI not in ips else h
+        except (OSError,ValueError,EOFError):
+            return h
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        failures=[h for h in pool.map(check,names) if h is not None]
+    failures.extend(verify(controls))
+    print('SHARED_FI_DNS_CHANGED_SAMPLES='+str(len(names)),flush=True)
+    return failures
+
+
 def apply(work, before, after, source):
     snapshot(work / 'before', before)
     snapshot(work / 'after', after)
@@ -213,9 +265,14 @@ def apply(work, before, after, source):
     try:
         install(before, after)
         start()
-        failures = verify(source['hosts'])
-        if failures:
-            rollback(work)
+        if 'catalog' in source:
+            failures=verify_full(json.loads(before[0]),source['catalog'])
+            require(not failures,'shared_fi_live_verification_failed')
+            require(tuple(read(x,500000) for x in FILES)==after,'shared_fi_readback_mismatch')
+        else:
+            failures = verify(source['hosts'])
+            if failures:
+                rollback(work)
         immutable(work / 'committed', (source['core_sha256'] + '\n').encode())
     except Exception:
         rollback(work)
@@ -225,10 +282,19 @@ def apply(work, before, after, source):
 
 
 def refresh(work):
-    source = json.loads(read(work / 'source.json', 16000))
+    source = json.loads(read(work / 'source.json', 500000))
     before = tuple(read(x, 500000) for x in FILES)
     private_core = read(STATE / 'PrivateCorefile', 120000).decode('ascii')
     after, added = generate(before, private_core, source)
+    if 'catalog' in source:
+        require(healthy(),'shared_fi_existing_runtime_not_healthy')
+        if not added:
+            require(not verify_full(json.loads(before[0]),source['catalog']),'shared_fi_noop_live_verification_failed')
+            print('SHARED_FI_POLICY_NOOP=true',flush=True)
+            return
+        require(not apply(work,before,after,source),'shared_fi_verification_failed')
+        print('SHARED_FI_POLICY_COMMITTED=true changes='+str(len(added)),flush=True)
+        return
     if not healthy():
         restore_existing_runtime()
         # Restore the previously verified regional service before any new

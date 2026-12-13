@@ -1,0 +1,106 @@
+name: Shared DNS policy autosync
+on:
+  pull_request:
+    branches: [main]
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','scripts/by-policy-source.py','scripts/by-policy-apply.py','scripts/test_by_policy_source.py','scripts/test_by_policy_apply.py','.github/workflows/by-shared-dns-apply-20261208.yml','scripts/mnebydns-google-personal-source.py','.github/workflows/fi-dns-final-live-readiness.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
+  push:
+    branches: [main]
+    paths: ['scripts/mnebydns-shared-policy-sync.py','scripts/test_mnebydns_shared_policy_sync.py','scripts/mnebydns-shared-policy-controller.py','scripts/mnebydns-google-de-personal.py','scripts/by-policy-source.py','scripts/by-policy-apply.py','scripts/test_by_policy_source.py','scripts/test_by_policy_apply.py','.github/workflows/by-shared-dns-apply-20261208.yml','scripts/mnebydns-google-personal-source.py','.github/workflows/fi-dns-final-live-readiness.yml','nodekit/fi_shared_routes.py','nodekit/google_fi_personal_refresh.py','nodekit/tests/test_google_personal_refresh.py','.github/workflows/shared-dns-policy-autosync.yml']
+  workflow_run:
+    workflows: ['MNEBYDNS owner domain queue reconciler: guarded exact-host canary','Commit permanent ChatGPT Sites to shared stable checkpoint']
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mnebydns-google-public-443-change
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          python3 -B scripts/test_mnebydns_shared_policy_sync.py
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_shared_routes.py'
+          python3 -m unittest discover -s nodekit/tests -p 'test_google_personal_refresh.py'
+          python3 -m unittest discover -s scripts -p 'test_by_policy_*.py'
+  inspect:
+    needs: offline
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compile the confirmed common policy and compare the active RU consumer
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -B scripts/mnebydns-shared-policy-controller.py inspect "$RUNNER_TEMP/shared-policy"
+      - name: Save compiled domain catalog (no credentials)
+        uses: actions/upload-artifact@v4
+        with:
+          name: confirmed-shared-dns-policy
+          path: ${{ runner.temp }}/shared-policy/snapshot.json
+          retention-days: 1
+          if-no-files-found: error
+  reconcile-ru:
+    needs: inspect
+    # Live reconciliation is allowed only after the code is accepted into main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      RU_PASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    outputs:
+      policy_sha256: ${{ steps.sync.outputs.policy_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with:
+          name: confirmed-shared-dns-policy
+          path: ${{ runner.temp }}/shared-policy
+      - name: Reconcile active RU personal DNS via existing guarded release
+        id: sync
+        run: |
+          set -Eeuo pipefail
+          test -n "$RU_PASS" && test -n "$DE_PASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+          python3 -B scripts/mnebydns-shared-policy-controller.py apply-ru "$RUNNER_TEMP/shared-policy/snapshot.json"
+  reconcile-by-owner:
+    needs: reconcile-ru
+    uses: ./.github/workflows/by-shared-dns-apply-20261208.yml
+    with:
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+  reconcile-by-paid:
+    # Order the transactions, but a failed owner transaction must not block paid DNS.
+    needs: [reconcile-ru, reconcile-by-owner]
+    if: ${{ !cancelled() && needs.reconcile-ru.result == 'success' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/by-shared-dns-apply-20261208.yml
+    with:
+      paid: true
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+  reconcile-fi:
+    needs: [reconcile-ru, reconcile-by-owner, reconcile-by-paid]
+    uses: ./.github/workflows/fi-dns-final-live-readiness.yml
+    with:
+      expected_policy_sha256: ${{ needs.reconcile-ru.outputs.policy_sha256 }}
+    secrets: inherit
