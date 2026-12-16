@@ -73,7 +73,7 @@ jobs:
           grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
           work="$RUNNER_TEMP/unified-schema"
           mkdir -m 700 "$work"
-          for name in 0162_unified_account_membership.sql 0163_unified_account_handoff.sql 0164_unified_account_customer_reads.sql; do
+          for name in 0162_unified_account_membership.sql 0163_unified_account_handoff.sql 0164_unified_account_customer_reads.sql 0165_unified_account_telegram_dns.sql 0166_unified_vpn_notice_recipient.sql; do
             git -C vpn-reviewed show "HEAD:db/migrations/$name" >"$work/$name"
             test -s "$work/$name"
           done
