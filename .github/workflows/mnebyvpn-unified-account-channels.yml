@@ -1,0 +1,111 @@
+name: RU188 promote approved unified account channels
+"on":
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mnebyvpn-unified-account-channels.yml
+      - scripts/mnebyvpn-unified-account-channels.sh
+      - scripts/mnebyvpn-purchase-notices-promote.sh
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact merged and staged MNEBYVPN PR 304 SHA
+        required: true
+      schema_run_id:
+        description: Successful canonical RU188 unified account schema workflow run
+        required: true
+      notice_since_utc:
+        description: New order cutover in UTC (YYYY-MM-DDTHH:MM:SSZ, immutable once staged)
+        required: true
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-unified-account-channels
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          bash -n scripts/mnebyvpn-unified-account-channels.sh scripts/mnebyvpn-purchase-notices-promote.sh
+  promote:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: node-fi
+    env:
+      SRC: ${{ inputs.source_sha }}
+      SCHEMA_RUN: ${{ inputs.schema_run_id }}
+      CUTOFF: ${{ inputs.notice_since_utc }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Require exact green source and completed production schema
+        run: |
+          set -Eeuo pipefail
+          [[ "$SRC" =~ ^[0-9a-f]{40}$ && "$SCHEMA_RUN" =~ ^[0-9]+$ ]]
+          [[ "$CUTOFF" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          source=https://api.github.com/repos/grunvald91/Mnebyvpn
+          infra=https://api.github.com/repos/grunvald91/telegram-proxy-infra
+          curl -fsS --retry 3 "$source/pulls/304" | jq -e --arg sha "$SRC" '
+            .merged and .base.ref == "main" and .merge_commit_sha == $sha' >/dev/null
+          curl -fsS --retry 3 "$source/actions/workflows/offline-contracts.yml/runs?head_sha=$SRC&per_page=10" |
+            jq -e --arg sha "$SRC" 'any(.workflow_runs[]; .head_sha==$sha and .head_branch=="main" and .conclusion=="success")' >/dev/null
+          curl -fsS --retry 3 "$infra/pulls/622" | jq -e '.merged and .base.ref=="main"' >/dev/null
+          curl -fsS --retry 3 "$infra/actions/runs/$SCHEMA_RUN" | jq -e '
+            .repository.full_name=="grunvald91/telegram-proxy-infra" and
+            .head_branch=="main" and .event=="workflow_dispatch" and
+            .path==".github/workflows/mnebyvpn-unified-account-schema.yml" and .conclusion=="success"' >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass
+      - name: Promote existing web, bot and notice containers without mutating customer records
+        shell: bash
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$RU_PASSWORD"
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/unified-account-channels"
+          mkdir -m 0700 "$work"
+          cat > "$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            BatchMode no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          dir=''
+          cleanup(){
+            set +e
+            if [[ "$dir" =~ ^/run/unified-account-channels\.[A-Za-z0-9]{8}$ ]];then
+              ru "rm -rf -- '$dir'" >/dev/null 2>&1
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir -p "$work/source"
+          cp scripts/mnebyvpn-{unified-account-channels,auto-web-promote,main-bot-promote,purchase-notices-promote}.sh "$work/source/"
+          tar -czf "$work/source.tgz" -C "$work/source" .
+          dir=$(ru 'umask 077; mktemp -d /run/unified-account-channels.XXXXXXXX')
+          [[ "$dir" =~ ^/run/unified-account-channels\.[A-Za-z0-9]{8}$ ]]
+          SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ru.cfg" "$work/source.tgz" "ru-controller:$dir/source.tgz"
+          ru "tar --no-same-owner -xzf '$dir/source.tgz' -C '$dir'; chmod -R go-rwx '$dir'; timeout 540s bash '$dir/mnebyvpn-unified-account-channels.sh' '$SRC' '$CUTOFF'"
