@@ -25,6 +25,16 @@ test -s "$ROOT/releases/$SHA/apps/service/src/purchase-notification-worker.ts"
 test -s "$ROOT/releases/$SHA/packages/notifications/src/vpn-purchase.ts"
 test -s "$ROOT/releases/$SHA/packages/notifications/src/vpn-trial-ready.ts"
 test -s "$BOT/web.env"
+notice_cutover=()
+if [[ -e "$BOT/purchase-notices-cutover.env" || -L "$BOT/purchase-notices-cutover.env" ]]; then
+  test -f "$BOT/purchase-notices-cutover.env"
+  test ! -L "$BOT/purchase-notices-cutover.env"
+  test "$(stat -c '%u:%a' "$BOT/purchase-notices-cutover.env")" = '0:600'
+  grep -Eq '^MNEBYVPN_ACCOUNT_NOTICE_SINCE=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$BOT/purchase-notices-cutover.env"
+  test "$(wc -l < "$BOT/purchase-notices-cutover.env")" = 1
+  ! grep -Evq '^MNEBYVPN_ACCOUNT_NOTICE_SINCE=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$BOT/purchase-notices-cutover.env"
+  notice_cutover=(--env-file "$BOT/purchase-notices-cutover.env")
+fi
 grep -Eq '^DATABASE_URL=postgresql://' "$BOT/web.env" || exit 2
 grep -Eq '^TELEGRAM_TOKEN_BOT=[0-9]{5,20}:[A-Za-z0-9_-]{25,}$' "$BOT/web.env" || {
   echo 'Existing private Telegram token is not configured'; exit 2;
@@ -73,7 +83,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
   --tmpfs /tmp:rw,nosuid,nodev,size=8m \
   --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 48 --memory 160m --cpus 0.2 \
-  --env-file "$BOT/web.env" -e MNEBYVPN_PURCHASE_NOTICE_WORKER=enabled \
+  --env-file "$BOT/web.env" "${notice_cutover[@]}" -e MNEBYVPN_PURCHASE_NOTICE_WORKER=enabled \
   --entrypoint node "$IMAGE" --experimental-strip-types \
   apps/service/src/purchase-notification-worker.ts >/dev/null
 for _ in $(seq 1 8); do
