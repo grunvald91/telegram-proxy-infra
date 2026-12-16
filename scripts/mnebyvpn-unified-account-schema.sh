@@ -72,6 +72,7 @@ BEGIN
  IF pg_temp.unified_count()<>20
     OR NOT has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_merge_accounts(uuid,uuid)','EXECUTE')
     OR NOT has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_finalize_handoff(text,text,uuid)','EXECUTE')
+    OR NOT has_column_privilege('mnebyvpn_site_auth','public.mnebyvpn_account_handoffs','confirm_hash','INSERT')
     OR has_table_privilege('mnebyvpn_site_auth','public.mnebyvpn_account_pairs','INSERT,UPDATE,DELETE')
     OR has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_purchase_notice_pair(uuid)','EXECUTE')
     OR EXISTS (SELECT 1 FROM unified_approval_objects o
