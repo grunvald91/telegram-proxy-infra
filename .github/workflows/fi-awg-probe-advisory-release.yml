@@ -1,0 +1,123 @@
+name: RU188 promote verified FI AWG advisory probe policy
+"on":
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/fi-awg-probe-advisory-release.yml
+      - nodekit/fi_awg_probe_advisory_release.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/fi-awg-probe-advisory-release.yml
+      - nodekit/fi_awg_probe_advisory_release.py
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-awg-probe-advisory
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate pins, policy and current immutable worker helper
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile nodekit/fi_awg_probe_advisory_release.py
+          PYTHONPATH=nodekit python3 - <<'CHECK'
+          from fi_awg_probe_advisory_release import FIX,SOURCE_BLOBS,WORKER_FILES,SQL_FILE
+          assert len(FIX)==40 and all(c in '0123456789abcdef' for c in FIX)
+          assert set(SOURCE_BLOBS)==set(WORKER_FILES)|{SQL_FILE}
+          assert all(len(s)==40 and all(c in '0123456789abcdef' for c in s) for s in SOURCE_BLOBS.values())
+          CHECK
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_unified_subscription_activate.py'
+  promote:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: node-fi
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 22b70a02dd38e1a7cb98ee0dd5b8e22a4354de11
+          path: vpn
+          persist-credentials: false
+      - name: Require merged and green MNEBYVPN source
+        run: |
+          set -Eeuo pipefail
+          repo=https://api.github.com/repos/grunvald91/Mnebyvpn
+          patch=$(curl -fsS --retry 3 "$repo/pulls/302")
+          fix=$(git -C vpn rev-parse HEAD)
+          merged=$(jq -er --arg fix "$fix" 'select(.merged == true and .head.sha == $fix and .base.ref == "main")|.merge_commit_sha' <<<"$patch")
+          [[ "$merged" =~ ^[0-9a-f]{40}$ ]]
+          curl -fsS --retry 3 "$repo/actions/workflows/offline-contracts.yml/runs?head_sha=$merged&per_page=10" |
+            jq -e --arg sha "$merged" 'any(.workflow_runs[]; .head_sha == $sha and .head_branch == "main" and .conclusion == "success")' >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass
+      - name: Stage and promote only signed FI217 provisioning logic and SQL
+        shell: bash
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$RU_PASSWORD"
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/fi-awg-advisory"
+          mkdir -m 0700 "$work"
+          cat > "$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            BatchMode no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          dir=''
+          cleanup(){
+            set +e
+            if [[ "$dir" =~ ^/run/fi-awg-advisory\.[A-Za-z0-9]{8}$ ]];then
+              ru "rm -rf -- '$dir'" >/dev/null 2>&1
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir -p "$work/source"
+          cp nodekit/fi_awg_{probe_advisory_release,unified_subscription_activate,customer_web_release}.py "$work/source/"
+          PYTHONPATH=nodekit python3 - <<'STAGE'
+          from pathlib import Path
+          import os
+          import shutil
+          from fi_awg_probe_advisory_release import SOURCE_BLOBS,sha
+          stage=Path(os.environ['RUNNER_TEMP'])/'fi-awg-advisory'/'source'
+          for rel,pin in SOURCE_BLOBS.items():
+              file=Path('vpn')/rel
+              assert sha(file.read_bytes())==pin
+              out=stage/rel
+              out.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(file,out)
+          STAGE
+          tar -czf "$work/source.tgz" -C "$work/source" .
+          dir=$(ru 'umask 077; mktemp -d /run/fi-awg-advisory.XXXXXXXX')
+          [[ "$dir" =~ ^/run/fi-awg-advisory\.[A-Za-z0-9]{8}$ ]]
+          SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ru.cfg" "$work/source.tgz" "ru-controller:$dir/source.tgz"
+          ru "tar --no-same-owner -xzf '$dir/source.tgz' -C '$dir'; chmod -R go-rwx '$dir'; timeout 200s python3 '$dir/fi_awg_probe_advisory_release.py' '$dir'"
