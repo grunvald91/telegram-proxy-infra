@@ -32,6 +32,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           bash -n scripts/mnebyvpn-unified-account-schema.sh
+          test "$(grep -Fxc 'DO $$' scripts/mnebyvpn-unified-account-schema.sh)" = 2
+          test "$(grep -Fxc 'END $$;' scripts/mnebyvpn-unified-account-schema.sh)" = 2
+          ! grep -Fx 'DO $' scripts/mnebyvpn-unified-account-schema.sh
+          ! grep -Fx 'END $;' scripts/mnebyvpn-unified-account-schema.sh
           grep -F 'pg_advisory_xact_lock' scripts/mnebyvpn-unified-account-schema.sh
           grep -F -- '--schema-only' scripts/mnebyvpn-unified-account-schema.sh
           grep -F 'FLAGS_UNCHANGED=true;SERVICES_UNCHANGED=true' scripts/mnebyvpn-unified-account-schema.sh
