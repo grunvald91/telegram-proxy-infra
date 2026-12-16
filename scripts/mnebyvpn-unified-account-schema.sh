@@ -71,7 +71,7 @@ done
 cat >>"$psqlsrc" <<'SQL'
 \endif
 \echo VALIDATION
-DO $
+DO $$
 BEGIN
  IF pg_temp.unified_count()<>20 THEN
    RAISE EXCEPTION 'unified object contract not met' USING ERRCODE='P1602'; END IF;
@@ -88,7 +88,7 @@ BEGIN
       (NOT has_function_privilege(oid,'public.mnebyvpn_begin_tg_handoff(bigint,text,text,text)','EXECUTE')
        OR has_function_privilege(oid,'public.mnebyvpn_merge_accounts(uuid,uuid)','EXECUTE')))
  THEN RAISE EXCEPTION 'unified role contract not met' USING ERRCODE='P1603'; END IF;
-END $;
+END $$;
 \echo COMMITTING
 COMMIT;
 SQL
