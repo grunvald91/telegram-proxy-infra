@@ -5,10 +5,7 @@ umask 077
 root=/opt/mnebyvpn
 src=${1:?expected source SHA}
 cutoff=${2:?UTC notice cutoff}
-[[ $src =~ ^[0-9a-f]{40}$ && $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
-[[ $(date -u -d "$cutoff" +%Y-%m-%dT%H:%M:%SZ) == "$cutoff" ]]
-(( $(date -u -d "$cutoff" +%s) <= $(date -u +%s) + 60 ))
-(( $(date -u -d "$cutoff" +%s) >= $(date -u +%s) - 86400 ))
+[[ $src =~ ^[0-9a-f]{40}$ ]]
 test "$(id -u)" -eq 0
 test "$(cat "$root/staging/active_sha")" = "$src"
 image=$(docker image inspect -f '{{.Id}}' "mnebyvpn-stage-web:$src")
@@ -21,6 +18,20 @@ docker exec mnebyvpn-stage-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U mnebyvpn_
           to_regprocedure('public.mnebyvpn_merge_accounts(uuid,uuid)') IS NOT NULL AND
           to_regprocedure('public.mnebyvpn_purchase_notice_pair(uuid)') IS NOT NULL)::text
 " | grep -Fxq true
+cutoff_env="$root/bot/purchase-notices-cutover.env"
+if [[ -f "$cutoff_env" ]]; then
+  test ! -L "$cutoff_env"
+  test "$(stat -c '%u:%a' "$cutoff_env")" = '0:600'
+  existing_cutoff=$(sed -n 's/^MNEBYVPN_ACCOUNT_NOTICE_SINCE=//p' "$cutoff_env")
+  if [[ "$cutoff" == AUTO ]]; then cutoff="$existing_cutoff"; fi
+  test "$cutoff" = "$existing_cutoff"
+else
+  if [[ "$cutoff" == AUTO ]]; then cutoff=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
+  (( $(date -u -d "$cutoff" +%s) <= $(date -u +%s) + 60 ))
+  (( $(date -u -d "$cutoff" +%s) >= $(date -u +%s) - 86400 ))
+fi
+[[ $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+[[ $(date -u -d "$cutoff" +%Y-%m-%dT%H:%M:%SZ) == "$cutoff" ]]
 python3 - "$root" "$cutoff" <<'PY'
 import os, stat, sys, tempfile
 from pathlib import Path
