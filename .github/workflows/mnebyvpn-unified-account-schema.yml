@@ -89,7 +89,7 @@ jobs:
           done
           (cd "$work" && sha256sum --strict --check --status <<'MIGRATION_PINS'
           fd5d247270ff68e9f5334116b29b0a58c5c8240d75e99db1f17288a3f8df0d2b  0162_unified_account_membership.sql
-          e5944ab18426a17aefeaa02e8d0c377622361314962161c0c9566326f1989a0e  0163_unified_account_handoff.sql
+          c8fc82d9c4eda457ba5c0fffdfde894719e38754656c4f84eaafd52a7431c56b  0163_unified_account_handoff.sql
           b0f52bacf84cf5ee511841a9f287b8824405d02092f8bbaafde8ba9981ba38e8  0164_unified_account_customer_reads.sql
           a8b94198eb6b32cc732218d6ef3d9fb9d30920d2a587694649c0dc32474894c0  0165_unified_account_telegram_dns.sql
           bb29cd7c05692bf44cd7ce7b31ab06f23abcb66e99ac4b1ee3450ea0d6847e50  0166_unified_vpn_notice_recipient.sql
