@@ -1,0 +1,110 @@
+name: Promote canonical MNEBYVPN unified account schema
+"on":
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mnebyvpn-unified-account-schema.yml
+      - scripts/mnebyvpn-unified-account-schema.sh
+  workflow_dispatch:
+    inputs:
+      reviewed_source_sha:
+        description: Exact reviewed and green Mnebyvpn PR 304 merge SHA
+        required: true
+        type: string
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-canonical-account-schema
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate protected schema script
+        run: |
+          set -Eeuo pipefail
+          bash -n scripts/mnebyvpn-unified-account-schema.sh
+          grep -F 'pg_advisory_xact_lock' scripts/mnebyvpn-unified-account-schema.sh
+          grep -F -- '--schema-only' scripts/mnebyvpn-unified-account-schema.sh
+          grep -F 'FLAGS_UNCHANGED=true;SERVICES_UNCHANGED=true' scripts/mnebyvpn-unified-account-schema.sh
+          ! grep -E 'systemctl|docker (start|stop|restart|compose)|set -x' scripts/mnebyvpn-unified-account-schema.sh
+
+  promote:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: node-fi
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Require exact reviewed Mnebyvpn main merge and successful offline contracts
+        env:
+          SOURCE_SHA: ${{ inputs.reviewed_source_sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          repo=repos/grunvald91/Mnebyvpn
+          gh api "$repo/pulls/304" | jq -e --arg sha "$SOURCE_SHA" \
+            '.merged and .merge_commit_sha==$sha and .base.ref=="main" and .base.repo.full_name=="grunvald91/Mnebyvpn"' >/dev/null
+          gh api "$repo/actions/workflows/offline-contracts.yml/runs?head_sha=$SOURCE_SHA&event=push&per_page=10" |
+            jq -e --arg sha "$SOURCE_SHA" 'any(.workflow_runs[]; .head_sha==$sha and .head_branch=="main" and .event=="push" and .conclusion=="success")' >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: ${{ inputs.reviewed_source_sha }}
+          path: vpn-reviewed
+          persist-credentials: false
+      - name: Apply exact additive SQL in one pinned canonical transaction
+        env:
+          SOURCE_SHA: ${{ inputs.reviewed_source_sha }}
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$RU_PASSWORD"
+          test "$(git -C vpn-reviewed rev-parse HEAD)" = "$SOURCE_SHA"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/unified-schema"
+          mkdir -m 700 "$work"
+          for name in 0162_unified_account_membership.sql 0163_unified_account_handoff.sql 0164_unified_account_customer_reads.sql; do
+            git -C vpn-reviewed show "HEAD:db/migrations/$name" >"$work/$name"
+            test -s "$work/$name"
+          done
+          install -m 0600 scripts/mnebyvpn-unified-account-schema.sh "$work/apply.sh"
+          cat >"$work/ssh.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            BatchMode no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F "$work/ssh.cfg" ru-controller "$@"; }
+          stage=''
+          cleanup(){
+            if [[ "$stage" =~ ^/run/mnebyvpn-unified\.[A-Za-z0-9]{8}$ ]]; then ru "rm -rf -- '$stage'" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          stage=$(ru 'umask 077; mktemp -d /run/mnebyvpn-unified.XXXXXXXX')
+          [[ "$stage" =~ ^/run/mnebyvpn-unified\.[A-Za-z0-9]{8}$ ]]
+          SSHPASS="$RU_PASSWORD" sshpass -e scp -F "$work/ssh.cfg" "$work/"*.sql "$work/apply.sh" "ru-controller:$stage/"
+          ru "chmod 600 '$stage/'*.sql '$stage/apply.sh'; bash '$stage/apply.sh' '$stage'"
