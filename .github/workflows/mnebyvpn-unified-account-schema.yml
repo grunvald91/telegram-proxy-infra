@@ -5,6 +5,11 @@ name: Promote canonical MNEBYVPN unified account schema
     paths:
       - .github/workflows/mnebyvpn-unified-account-schema.yml
       - scripts/mnebyvpn-unified-account-schema.sh
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/mnebyvpn-unified-account-schema.yml
+      - scripts/mnebyvpn-unified-account-schema.sh
   workflow_dispatch:
     inputs:
       reviewed_source_sha:
@@ -34,7 +39,7 @@ jobs:
 
   promote:
     needs: verify
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: node-fi
@@ -42,26 +47,31 @@ jobs:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - name: Require exact reviewed Mnebyvpn main merge and successful offline contracts
+        id: source
         env:
           SOURCE_SHA: ${{ inputs.reviewed_source_sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           repo=repos/grunvald91/Mnebyvpn
-          gh api "$repo/pulls/304" | jq -e --arg sha "$SOURCE_SHA" \
-            '.merged and .merge_commit_sha==$sha and .base.ref=="main" and .base.repo.full_name=="grunvald91/Mnebyvpn"' >/dev/null
+          merged=$(gh api "$repo/pulls/304" | jq -er             'select(.merged and .base.ref=="main" and .base.repo.full_name=="grunvald91/Mnebyvpn")|.merge_commit_sha')
+          [[ "$merged" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            [[ "$SOURCE_SHA" = "$merged" ]]
+          fi
+          SOURCE_SHA=$merged
+          printf 'sha=%s\n' "$SOURCE_SHA" >>"$GITHUB_OUTPUT"
           gh api "$repo/actions/workflows/offline-contracts.yml/runs?head_sha=$SOURCE_SHA&event=push&per_page=10" |
             jq -e --arg sha "$SOURCE_SHA" 'any(.workflow_runs[]; .head_sha==$sha and .head_branch=="main" and .event=="push" and .conclusion=="success")' >/dev/null
       - uses: actions/checkout@v4
         with:
           repository: grunvald91/Mnebyvpn
-          ref: ${{ inputs.reviewed_source_sha }}
+          ref: ${{ steps.source.outputs.sha }}
           path: vpn-reviewed
           persist-credentials: false
       - name: Apply exact additive SQL in one pinned canonical transaction
         env:
-          SOURCE_SHA: ${{ inputs.reviewed_source_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
         run: |
           set -Eeuo pipefail
@@ -77,6 +87,14 @@ jobs:
             git -C vpn-reviewed show "HEAD:db/migrations/$name" >"$work/$name"
             test -s "$work/$name"
           done
+          (cd "$work" && sha256sum --strict --check --status <<'MIGRATION_PINS'
+          fd5d247270ff68e9f5334116b29b0a58c5c8240d75e99db1f17288a3f8df0d2b  0162_unified_account_membership.sql
+          e5944ab18426a17aefeaa02e8d0c377622361314962161c0c9566326f1989a0e  0163_unified_account_handoff.sql
+          b0f52bacf84cf5ee511841a9f287b8824405d02092f8bbaafde8ba9981ba38e8  0164_unified_account_customer_reads.sql
+          a8b94198eb6b32cc732218d6ef3d9fb9d30920d2a587694649c0dc32474894c0  0165_unified_account_telegram_dns.sql
+          bb29cd7c05692bf44cd7ce7b31ab06f23abcb66e99ac4b1ee3450ea0d6847e50  0166_unified_vpn_notice_recipient.sql
+          MIGRATION_PINS
+          )
           install -m 0600 scripts/mnebyvpn-unified-account-schema.sh "$work/apply.sh"
           cat >"$work/ssh.cfg" <<CFG
           Host ru-controller
