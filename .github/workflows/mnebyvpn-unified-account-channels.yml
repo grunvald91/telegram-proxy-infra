@@ -59,7 +59,7 @@ jobs:
             .merged and .base.ref == "main" and .merge_commit_sha == $sha' >/dev/null
           curl -fsS --retry 3 "$source/actions/workflows/offline-contracts.yml/runs?head_sha=$SRC&per_page=10" |
             jq -e --arg sha "$SRC" 'any(.workflow_runs[]; .head_sha==$sha and .head_branch=="main" and .conclusion=="success")' >/dev/null
-          schema_sha=$(curl -fsS --retry 3 "$infra/pulls/622" | jq -er '
+          schema_sha=$(curl -fsS --retry 3 "$infra/pulls/625" | jq -er '
             select(.merged and .base.ref=="main")|.merge_commit_sha')
           [[ "$schema_sha" =~ ^[0-9a-f]{40}$ ]]
           if [[ -z "$SCHEMA_RUN" ]]; then
