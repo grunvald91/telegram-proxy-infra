@@ -12,7 +12,7 @@ for file in 0162_unified_account_membership.sql 0163_unified_account_handoff.sql
   [[ $(tail -n1 "$stage/$file") = 'COMMIT;' ]]
 done
 db=mnebyvpn-stage-postgres
-pg=(docker exec -i "$db" psql -X -q -A -t -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage)
+pg=(docker exec -i "$db" psql -X -q -A -t -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U mnebyvpn_stage -d mnebyvpn_stage)
 install -d -m 0700 /root/mnebyvpn-controller/unified-schema-backups
 exec 8>/root/mnebyvpn-controller/unified-schema-backups/deploy.lock
 flock -w 20 8
@@ -24,6 +24,7 @@ if ! timeout 45s docker exec "$db" pg_dump --schema-only --no-comments --no-secu
 fi
 psqlsrc="$stage/apply.sql"
 cat >"$psqlsrc" <<'SQL'
+\echo BASELINE
 BEGIN;
 SET LOCAL lock_timeout='8s';
 SET LOCAL statement_timeout='35s';
@@ -50,27 +51,31 @@ CREATE FUNCTION pg_temp.unified_count() RETURNS integer LANGUAGE sql AS $$
             AND tgname='mnebyvpn_keep_paired_account_identities' AND tgenabled='O')
        + (SELECT count(DISTINCT p.proname) FROM unified_approval_reads r JOIN pg_proc p
            ON p.proname=r.name WHERE p.pronamespace='public'::regnamespace
-           AND p.prosecdef AND p.prosrc LIKE '%mnebyvpn_account_member_ids%'))::int
+           AND p.prosecdef = (r.name<>'telegram_regional_dns_subscription')
+           AND p.prosrc LIKE '%mnebyvpn_account_member_ids%'))::int
 $$;
 DO $$
 BEGIN
  IF current_user<>'mnebyvpn_stage' OR current_database()<>'mnebyvpn_stage'
     OR pg_temp.unified_count() NOT IN (0,20)
     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='mnebyvpn_site_auth')
- THEN RAISE EXCEPTION 'unexpected schema or role baseline'; END IF;
+ THEN RAISE EXCEPTION 'unexpected schema or role baseline' USING ERRCODE='P1601'; END IF;
 END $$;
 SELECT pg_temp.unified_count()=0 AS apply_new \gset
 \if :apply_new
 SQL
 for file in 0162_unified_account_membership.sql 0163_unified_account_handoff.sql 0164_unified_account_customer_reads.sql 0165_unified_account_telegram_dns.sql 0166_unified_vpn_notice_recipient.sql; do
+  printf '\\echo MIGRATION_%s\n' "${file:0:4}" >>"$psqlsrc"
   sed '/^BEGIN;$/d; /^COMMIT;$/d' "$stage/$file" >>"$psqlsrc"
 done
 cat >>"$psqlsrc" <<'SQL'
 \endif
-DO $$
+\echo VALIDATION
+DO $
 BEGIN
- IF pg_temp.unified_count()<>20
-    OR NOT has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_merge_accounts(uuid,uuid)','EXECUTE')
+ IF pg_temp.unified_count()<>20 THEN
+   RAISE EXCEPTION 'unified object contract not met' USING ERRCODE='P1602'; END IF;
+ IF NOT has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_merge_accounts(uuid,uuid)','EXECUTE')
     OR NOT has_function_privilege('mnebyvpn_site_auth','public.mnebyvpn_finalize_handoff(text,text,uuid)','EXECUTE')
     OR NOT has_column_privilege('mnebyvpn_site_auth','public.mnebyvpn_account_handoffs','confirm_hash','INSERT')
     OR has_table_privilege('mnebyvpn_site_auth','public.mnebyvpn_account_pairs','INSERT,UPDATE,DELETE')
@@ -82,12 +87,15 @@ BEGIN
     OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname='mnebyvpn_bot' AND
       (NOT has_function_privilege(oid,'public.mnebyvpn_begin_tg_handoff(bigint,text,text,text)','EXECUTE')
        OR has_function_privilege(oid,'public.mnebyvpn_merge_accounts(uuid,uuid)','EXECUTE')))
- THEN RAISE EXCEPTION 'unified role or object contract not met'; END IF;
-END $$;
+ THEN RAISE EXCEPTION 'unified role contract not met' USING ERRCODE='P1603'; END IF;
+END $;
+\echo COMMITTING
 COMMIT;
 SQL
 if ! timeout 90s "${pg[@]}" <"$psqlsrc" >"$stage/psql.out" 2>"$stage/psql.err"; then
-  echo 'UNIFIED_DB_MIGRATIONS=BLOCKED_OR_ROLLED_BACK'
+  stage_marker=$(grep -Ex 'BASELINE|MIGRATION_016[2-6]|VALIDATION|COMMITTING' "$stage/psql.out" | tail -n 1 || true)
+  sqlstate=$(sed -nE 's/^ERROR:[[:space:]]+([A-Z0-9]{5})[[:space:]]*$/\1/p' "$stage/psql.err" | tail -n 1)
+  printf 'UNIFIED_DB_MIGRATIONS=BLOCKED_OR_ROLLED_BACK;STAGE=%s;SQLSTATE=%s\n' "${stage_marker:-UNKNOWN}" "${sqlstate:-UNKNOWN}"
   exit 1
 fi
 echo 'UNIFIED_DB_MIGRATIONS=VERIFIED;SCHEMA_BACKUP=PRIVATE;FLAGS_UNCHANGED=true;SERVICES_UNCHANGED=true'
