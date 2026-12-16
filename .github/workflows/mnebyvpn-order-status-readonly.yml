@@ -1,0 +1,66 @@
+name: MNEBYVPN paid order diagnostic (read-only)
+on:
+  push:
+    branches: [audit/mnebyvpn-telegram-order-20261216]
+    paths: ['.github/workflows/mnebyvpn-order-status-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - name: Aggregate recent payment, provisioning and notification states
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS" || { echo 'audit_access=not_configured'; exit 2; }
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y sshpass; }
+          sshpass -e ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=12 -o LogLevel=ERROR root@188.120.254.223 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          for unit in mnebyvpn-bot-info mnebyvpn-public-web mnebyvpn-purchase-notice-worker; do
+            state="$(docker inspect --format '{{.State.Status}}' "$unit" 2>/dev/null || true)"
+            case "$state" in running|restarting|exited|created|paused|dead) ;; *) state=not_found ;; esac
+            printf '%s=%s\n' "$unit" "$state"
+          done
+          if ! docker exec -i mnebyvpn-bot-info node - 2>/dev/null <<'NODE'
+          const {Pool}=require('pg');
+          if (!process.env.DATABASE_URL) {console.log('audit=database_not_configured');process.exit(2);}
+          const db=new Pool({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:4000,max:1});
+          (async()=>{
+            const conn=await db.connect();
+            try {
+              await conn.query('BEGIN READ ONLY');
+              await conn.query("SET LOCAL statement_timeout = '8000ms'");
+              const r=await conn.query(`
+                SELECT coalesce(c.channel,'other') AS channel, coalesce(o.provider,'none') AS provider,
+                  o.product, o.state AS order_state,
+                  EXISTS(SELECT 1 FROM verified_payment_events p WHERE p.order_id=o.id) AS provider_confirmed,
+                  coalesce(e.state,'none') AS access, coalesce(pn.status,'none') AS payment_notice,
+                  coalesce(n.status,'none') AS ready_notice,
+                  CASE WHEN n.last_error_code IN ('telegram_chat_unavailable','retry_limit') THEN n.last_error_code
+                       WHEN n.last_error_code IS NULL THEN 'none' ELSE 'other' END AS ready_error,
+                  count(*)::int AS orders
+                FROM orders o JOIN accounts a ON a.id=o.account_id AND a.telegram_user_id IS NOT NULL
+                LEFT JOIN checkout_requests c ON c.order_id=o.id
+                LEFT JOIN entitlements e ON e.source_order_id=o.id AND e.product='vpn'
+                LEFT JOIN vpn_purchase_notifications n ON n.order_id=o.id AND n.kind='READY'
+                LEFT JOIN vpn_purchase_notifications pn ON pn.order_id=o.id AND pn.kind='PAYMENT'
+                WHERE o.amount_minor>0 AND o.product IN ('vpn','bundle') AND
+                  (o.created_at>=now()-interval '36 hours' OR EXISTS(
+                      SELECT 1 FROM verified_payment_events p WHERE p.order_id=o.id AND p.verified_at>=now()-interval '36 hours'))
+                GROUP BY 1,2,3,4,5,6,7,8,9 ORDER BY 1,2,3,4,5,6,7,8,9
+              `);
+              const safe=['channel','provider','product','order_state','access','payment_notice','ready_notice','ready_error'];
+              const rows=r.rows.map(row=>{
+                for(const key of safe) if(!/^[a-zA-Z_]{1,48}$/.test(row[key])) row[key]='other';
+                return row;
+              });
+              console.log('order_states='+JSON.stringify(rows));
+            } finally {await conn.query('ROLLBACK').catch(()=>{});conn.release();}
+          })().catch(e=>{console.log('audit_error='+(/^[A-Z0-9]{5}$/.test(e.code??'')?e.code:'unavailable'));process.exitCode=2;}).finally(()=>db.end());
+          NODE
+          then echo 'audit=failed'; exit 2; fi
+          REMOTE
