@@ -1,0 +1,118 @@
+name: AdminVPS DE89 and FI217 read-only SSH incident check
+on:
+  push:
+    branches: [audit/adminvps-ssh-20261217]
+    paths: ['.github/workflows/adminvps-ssh-audit-20261217.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [de89, fi217]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install SSH helper
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass
+      - name: Inspect retained logs and key inventory with pinned host identity
+        env:
+          NODE: ${{ matrix.node }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_PINS: ${{ secrets.NODEKIT_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          pins=$(mktemp)
+          trap 'rm -f "$pins"' EXIT
+          case "$NODE" in
+            de89)
+              host=89.125.90.101
+              export SSHPASS="$DE_PASSWORD"
+              echo '89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x' > "$pins"
+              ;;
+            fi217)
+              host=217.11.167.91
+              export SSHPASS="$FI_PASSWORD"
+              printf '%s\n' "$FI_PINS" | awk -v h="$host" '$1==h && $2=="ssh-ed25519" && NF>=3 {print $1,$2,$3}' | sort -u > "$pins"
+              ;;
+            *) exit 2 ;;
+          esac
+          test -n "$SSHPASS" || { echo "AUDIT_AUTH=CONFIG_NOT_AVAILABLE"; exit 3; }
+          test "$(wc -l < "$pins")" -eq 1 || { echo "AUDIT_PIN=CONFIG_NOT_AVAILABLE"; exit 4; }
+          unset DE_PASSWORD FI_PASSWORD FI_PINS
+          sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$pins" -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=14 \
+            -o NumberOfPasswordPrompts=1 -o ForwardAgent=no -o ClearAllForwardings=yes "root@$host" 'python3 -' <<'PY'
+          import collections, datetime, glob, gzip, os, re, stat, subprocess
+          from pathlib import Path
+          if os.geteuid() != 0:
+              raise SystemExit('AUDIT_NOT_ROOT')
+          print('AUDIT_PINNED_SSH=OK')
+          ioc = re.compile(r'(?<![\d.])45\.128\.206\.69(?![\d.])')
+          accepted = re.compile(r'Accepted (publickey|password|keyboard-interactive) for ')
+          selected = collections.Counter()
+          def count(label, lines):
+              for line in lines:
+                  selected[label+'_lines'] += 1
+                  if ioc.search(line):
+                      selected[label+'_ioc'] += 1
+                      if accepted.search(line):
+                          selected[label+'_ioc_accepted'] += 1
+                  if accepted.search(line):
+                      selected[label+'_accepted'] += 1
+          paths = sorted(glob.glob('/var/log/auth.log*') + glob.glob('/var/log/secure*'))
+          for f in paths:
+              if not re.fullmatch(r'/var/log/(?:auth\.log|secure)(?:[.\-][0-9]+)*(?:\.gz)?',f): continue
+              try:
+                  with (gzip.open if f.endswith('.gz') else open)(f,'rt',errors='replace') as fd:
+                      count('auth',fd)
+                  selected['auth_files'] += 1
+              except OSError:
+                  selected['auth_errors'] += 1
+          for label, args in [('journal',['journalctl','--no-pager','-o','short-iso','-u','ssh.service','-u','sshd.service','-u','ssh.socket','-u','sshd.socket']),('sshd_config',['sshd','-T'])]:
+              try:
+                  p=subprocess.run(args,capture_output=True,text=True,errors='replace',timeout=40)
+              except (OSError,subprocess.TimeoutExpired):
+                  print(label+'_status=unavailable')
+                  continue
+              print(f'{label}_status={p.returncode}')
+              if label=='journal':
+                  lines=p.stdout.splitlines();count(label,lines)
+                  dates=[x[:10] for x in lines if re.match(r'^\d{4}-\d{2}-\d{2}T',x)]
+                  print('journal_first_day='+min(dates,default='unknown'))
+              else:
+                  for x in p.stdout.splitlines():
+                      k,_,v=x.partition(' ')
+                      if k in ('authorizedkeysfile','authorizedkeyscommand','trustedusercakeys'):
+                          print(k+'_standard='+str(v in ('none','.ssh/authorized_keys .ssh/authorized_keys2','.ssh/authorized_keys')).lower())
+          utc=datetime.timezone.utc
+          files=set()
+          for entry in Path('/etc/passwd').read_text(errors='replace').splitlines():
+              row=entry.split(':')
+              if len(row)==7 and row[5].startswith('/') and row[5]!='/':
+                  for name in ('authorized_keys','authorized_keys2'):
+                      p=Path(row[5])/'.ssh'/name
+                      if p.is_file(): files.add(p)
+          keys=0
+          mtimes=[]
+          newest_ctime=[]
+          for p in files:
+              try:
+                  st=p.stat()
+                  if not stat.S_ISREG(st.st_mode) or st.st_size>1048576: continue
+                  keys += sum(1 for line in p.read_text(errors='replace').splitlines() if line.strip() and not line.lstrip().startswith('#'))
+                  mtimes.append(st.st_mtime)
+                  newest_ctime.append(st.st_ctime)
+              except OSError:
+                  selected['key_read_errors'] += 1
+          def day(values):
+              return datetime.datetime.fromtimestamp(max(values),utc).date().isoformat() if values else 'none'
+          print(f'keys_files={len(files)} keys_entries={keys} latest_mtime_utc={day(mtimes)} latest_ctime_utc={day(newest_ctime)} key_read_errors={selected["key_read_errors"]}')
+          for k in ('auth_files','auth_errors','auth_lines','auth_ioc','auth_ioc_accepted','auth_accepted','journal_lines','journal_ioc','journal_ioc_accepted','journal_accepted'):
+              print(f'{k}={selected[k]}')
+          print('AUDIT_READONLY_DONE')
+          PY
