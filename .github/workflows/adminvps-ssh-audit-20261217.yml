@@ -58,7 +58,7 @@ jobs:
           sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$pins" -o GlobalKnownHostsFile=/dev/null \
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=14 \
             -o NumberOfPasswordPrompts=1 -o ForwardAgent=no -o ClearAllForwardings=yes "root@$host" 'PYTHONDONTWRITEBYTECODE=1 python3 -' <<'PY'
-          import datetime as dt, collections, glob, os, re, stat, subprocess
+          import datetime as dt, collections, glob, hashlib, os, re, stat, subprocess
           from pathlib import Path
           assert os.geteuid()==0
           start=dt.datetime(2026,12,15,tzinfo=dt.timezone.utc).timestamp()
@@ -133,11 +133,38 @@ jobs:
                   if p.startswith('/etc/'):conffiles+=1
                   else:binaries+=1
               print(f'PACKAGE {pkg} status={checked.returncode} config_diff={conffiles} nonconfig_diff={binaries}')
-          deleted=0
-          for p in glob.glob('/proc/[0-9]*/exe'):
+          print('SUDOERS_MODE='+oct(Path('/etc/sudoers').stat().st_mode & 0o777))
+          cron=run(['dpkg','-V','cron'],30)
+          if cron is not None:
+              for ln in cron.stdout.splitlines():
+                  p=ln.split()[-1] if ln.split() else ''
+                  if p in ('/etc/crontab','/etc/default/cron','/etc/init.d/cron','/etc/pam.d/cron','/etc/cron.daily/standard','/etc/cron.d/.placeholder'):
+                      try: print('CRON_CONFIG_DIFF path='+p+' mtime='+utc(os.lstat(p).st_mtime))
+                      except OSError:print('CRON_CONFIG_DIFF path='+p+' missing=true')
+                  elif p.startswith('/'):print('CRON_CONFIG_DIFF path=withheld')
+          def sha(p):
               try:
-                  if os.readlink(p).endswith(' (deleted)'):deleted+=1
-              except OSError:pass
-          print(f'PROCESS deleted_executable_count={deleted}')
+                  if os.stat(p).st_size>100_000_000:return None
+                  h=hashlib.sha256()
+                  with open(p,'rb') as f:
+                      for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+                  return h.hexdigest()
+              except OSError:return None
+          seen=collections.Counter()
+          for p in glob.glob('/proc/[0-9]*/exe'):
+              try: link=os.readlink(p)
+              except OSError: continue
+              if not link.endswith(' (deleted)'):continue
+              dest=link[:-10]
+              name=os.path.basename(dest)
+              path=dest if re.fullmatch(r'/(?:usr/)?(?:s?bin)/[A-Za-z0-9_.-]+',dest) else ''
+              d=run(['dpkg-query','-S',path],6) if path else None
+              pkg=(d.stdout.split(':',1)[0].strip() if d and d.returncode==0 else '')
+              if not re.fullmatch(r'[A-Za-z0-9+.-]+',pkg):pkg='unowned_or_unknown'
+              running=sha(p); disk=sha(dest) if path else None
+              cmp=('same' if running==disk else 'different') if running and disk else 'unavailable'
+              seen[(name if path and pkg!='unowned_or_unknown' else 'withheld',pkg,cmp)]+=1
+          for (name,pkg,cmp),n in sorted(seen.items()):
+              print(f'DELETED_EXE name={name} package={pkg} compare_disk={cmp} count={n}')
           print('FORENSIC_READONLY_DONE')
           PY
