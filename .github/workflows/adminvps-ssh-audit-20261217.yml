@@ -1,0 +1,108 @@
+name: AdminVPS read-only Finland process provenance
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/adminvps-ssh-audit-20261217.yml']
+  push:
+    branches: [audit/adminvps-ssh-20261217]
+    paths: ['.github/workflows/adminvps-ssh-audit-20261217.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event_name == 'push' || (github.head_ref == 'audit/adminvps-ssh-20261217' && github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [fi217]
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Install SSH helper
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass
+      - name: Inspect retained logs and key inventory with pinned host identity
+        env:
+          NODE: ${{ matrix.node }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          pins=$(mktemp)
+          ru_pin=$(mktemp)
+          trap 'rm -f "$pins" "$ru_pin"' EXIT
+          case "$NODE" in
+            de89)
+              host=89.125.90.101
+              export SSHPASS="$DE_PASSWORD"
+              echo '89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x' > "$pins"
+              ;;
+            fi217)
+              host=217.11.167.91
+              export SSHPASS="$FI_PASSWORD"
+              echo '188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq' > "$ru_pin"
+              test -n "$RU_PASSWORD" || { echo "CONTROLLER_AUTH_UNAVAILABLE"; exit 3; }
+              SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$ru_pin" \
+                -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+                -o ForwardAgent=no -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 \
+                'f=/root/mnebyvpn-controller/fi-known_hosts; test -f "$f" && test ! -L "$f" && test "$(stat -c "%u:%a" "$f")" = 0:600 && cat "$f"' |
+                awk -v h="$host" '$1=="fi.mnebyvpn.site" && $2=="ssh-ed25519" && NF==3 {print h,$2,$3}' | sort -u > "$pins"
+              ;;
+            *) exit 2 ;;
+          esac
+          test -n "$SSHPASS" || { echo "AUDIT_AUTH=CONFIG_NOT_AVAILABLE"; exit 3; }
+          test "$(wc -l < "$pins")" -eq 1 || { echo "AUDIT_PIN=CONFIG_NOT_AVAILABLE"; exit 4; }
+          unset DE_PASSWORD FI_PASSWORD RU_PASSWORD
+          sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$pins" -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=14 \
+            -o NumberOfPasswordPrompts=1 -o ForwardAgent=no -o ClearAllForwardings=yes "root@$host" 'PYTHONDONTWRITEBYTECODE=1 python3 -' <<'PY'
+          import datetime as dt, glob, gzip, os, re, subprocess
+          from pathlib import Path
+          assert os.geteuid()==0
+          def read(p):
+              try:return Path(p).read_text(errors='replace')[:65536]
+              except OSError:return ''
+          def link(p):
+              try:return os.readlink(p)
+              except OSError:return ''
+          known={'runc','runc:[2:INIT]','containerd','containerd-shim','containerd-shim-runc-v2','dockerd','dbus-daemon','agetty','systemd','python3','python3.10','python3.12','sshd','ssh','xray','sing-box','coredns','awg','nginx','sh','bash','redis-server','postgres','node','unattended-upgrades','slirp4netns'}
+          def visible(p):
+              name=read(p+'/comm').strip()
+              if name in known:return name
+              if name.startswith('containerd-shim'):return 'containerd-shim'
+              return 'unidentified'
+          def workpath(path):
+              if re.match(r'^/(usr/)?s?bin/',path):return 'system_bin'
+              if path.startswith('/memfd:') or path.startswith('memfd:'):
+                  return 'runc_clone_memfd' if re.match(r'^/?memfd:runc[_-]cloned',path) else 'other_memfd'
+              if path.startswith('/run/'):return 'run'
+              if path.startswith('/tmp/') or path.startswith('/var/tmp/') or path.startswith('/dev/shm/'):return 'temporary'
+              if path.startswith('/opt/'):return 'opt'
+              return 'other'
+          for entry in glob.glob('/proc/[0-9]*/exe'):
+              path=link(entry)
+              if not path.endswith(' (deleted)'):continue
+              base=entry.rsplit('/',1)[0]; dest=path[:-10]
+              status=read(base+'/status'); cg=read(base+'/cgroup')
+              par=re.search(r'^PPid:\s+([0-9]+)',status,re.M)
+              uid=re.search(r'^Uid:\s+([0-9]+)',status,re.M)
+              context='container' if re.search(r'docker|containerd|kubepods|libpod|lxc',cg,re.I) else 'host_or_unknown'
+              parent=visible('/proc/'+par[1]) if par else 'unidentified'
+              # Report names only from the fixed system allowlist; never export argv or environment.
+              print(f'PROVENANCE name={visible(base)} parent={parent} context={context} path_class={workpath(dest)} root={bool(uid and uid[1]=="0")}')
+              if workpath(dest) in ('system_bin','other') and not re.fullmatch(r'/(usr/)?s?bin/[a-zA-Z0-9_.-]+',dest):
+                  m=re.fullmatch(r'/opt/[a-zA-Z0-9_./-]{1,160}',dest)
+                  if m and not re.search(r'key|secret|token|creden|password',dest,re.I):
+                      print('PROVENANCE_APP_PATH '+dest)
+          for p in glob.glob('/var/log/dpkg.log*'):
+              if not re.fullmatch(r'/var/log/dpkg\.log(?:\.[0-9]+)?(?:\.gz)?',p):continue
+              try:
+                  with (gzip.open if p.endswith('.gz') else open)(p,'rt',errors='replace') as fd:
+                      for l in fd:
+                          m=re.match(r'(2026-12-(?:15|16|17) [0-9:]{8}) upgrade (python3\.12-minimal|util-linux|dbus-daemon|sudo|openssh-server)(?::[A-Za-z0-9_-]+)? ',l)
+                          if m:print('PACKAGE_UPGRADE '+m[1]+' '+m[2])
+              except OSError:pass
+          print('FI_PROVENANCE_READONLY_DONE')
+          PY
