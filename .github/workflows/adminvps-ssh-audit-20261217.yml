@@ -1,5 +1,8 @@
 name: AdminVPS DE89 and FI217 read-only SSH incident check
 on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/adminvps-ssh-audit-20261217.yml']
   push:
     branches: [audit/adminvps-ssh-20261217]
     paths: ['.github/workflows/adminvps-ssh-audit-20261217.yml']
@@ -7,6 +10,7 @@ permissions:
   contents: read
 jobs:
   audit:
+    if: github.event_name == 'push' || (github.head_ref == 'audit/adminvps-ssh-20261217' && github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
