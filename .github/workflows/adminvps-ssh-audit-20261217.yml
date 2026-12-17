@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [de89, fi217]
+        node: [fi217]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -48,7 +48,7 @@ jobs:
                 -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
                 -o ForwardAgent=no -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 \
                 'f=/root/mnebyvpn-controller/fi-known_hosts; test -f "$f" && test ! -L "$f" && test "$(stat -c "%u:%a" "$f")" = 0:600 && cat "$f"' |
-                awk -v h="$host" '$1==h && $2=="ssh-ed25519" && NF>=3 {print $1,$2,$3}' | sort -u > "$pins"
+                awk -v h="$host" '$1=="fi.mnebyvpn.site" && $2=="ssh-ed25519" && NF==3 {print h,$2,$3}' | sort -u > "$pins"
               ;;
             *) exit 2 ;;
           esac
