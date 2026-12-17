@@ -25,13 +25,14 @@ jobs:
           NODE: ${{ matrix.node }}
           DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
-          FI_PINS: ${{ secrets.NODEKIT_SSH_KNOWN_HOSTS }}
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           pins=$(mktemp)
-          trap 'rm -f "$pins"' EXIT
+          ru_pin=$(mktemp)
+          trap 'rm -f "$pins" "$ru_pin"' EXIT
           case "$NODE" in
             de89)
               host=89.125.90.101
@@ -41,17 +42,23 @@ jobs:
             fi217)
               host=217.11.167.91
               export SSHPASS="$FI_PASSWORD"
-              printf '%s\n' "$FI_PINS" | awk -v h="$host" '$1==h && $2=="ssh-ed25519" && NF>=3 {print $1,$2,$3}' | sort -u > "$pins"
+              echo '188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq' > "$ru_pin"
+              test -n "$RU_PASSWORD" || { echo "CONTROLLER_AUTH_UNAVAILABLE"; exit 3; }
+              SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$ru_pin" \
+                -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+                -o ForwardAgent=no -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 \
+                'f=/root/mnebyvpn-controller/fi-known_hosts; test -f "$f" && test ! -L "$f" && test "$(stat -c "%u:%a" "$f")" = 0:600 && cat "$f"' |
+                awk -v h="$host" '$1==h && $2=="ssh-ed25519" && NF>=3 {print $1,$2,$3}' | sort -u > "$pins"
               ;;
             *) exit 2 ;;
           esac
           test -n "$SSHPASS" || { echo "AUDIT_AUTH=CONFIG_NOT_AVAILABLE"; exit 3; }
           test "$(wc -l < "$pins")" -eq 1 || { echo "AUDIT_PIN=CONFIG_NOT_AVAILABLE"; exit 4; }
-          unset DE_PASSWORD FI_PASSWORD FI_PINS
+          unset DE_PASSWORD FI_PASSWORD RU_PASSWORD
           sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$pins" -o GlobalKnownHostsFile=/dev/null \
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=14 \
             -o NumberOfPasswordPrompts=1 -o ForwardAgent=no -o ClearAllForwardings=yes "root@$host" 'python3 -' <<'PY'
-          import collections, datetime, glob, gzip, os, re, stat, subprocess
+          import base64, collections, datetime, glob, gzip, hashlib, os, re, stat, subprocess
           from pathlib import Path
           if os.geteuid() != 0:
               raise SystemExit('AUDIT_NOT_ROOT')
@@ -59,6 +66,8 @@ jobs:
           ioc = re.compile(r'(?<![\d.])45\.128\.206\.69(?![\d.])')
           accepted = re.compile(r'Accepted (publickey|password|keyboard-interactive) for ')
           selected = collections.Counter()
+          events = set()
+          key_ids = collections.defaultdict(list)
           def count(label, lines):
               for line in lines:
                   selected[label+'_lines'] += 1
@@ -66,6 +75,12 @@ jobs:
                       selected[label+'_ioc'] += 1
                       if accepted.search(line):
                           selected[label+'_ioc_accepted'] += 1
+                          ts = re.search(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:.+Z-]+',line)
+                          who = re.search(r'Accepted (publickey|password|keyboard-interactive) for ([a-zA-Z0-9_-]+) from 45\.128\.206\.69\b',line)
+                          fp = re.search(r'SHA256:[a-zA-Z0-9+/]+',line)
+                          if who:
+                              when = ts[0][:19] if ts else (line[:15] if re.match(r'^[A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8}',line) else 'unknown')
+                              events.add((when,who[1],'root' if who[2]=='root' else 'nonroot',fp[0] if fp else ''))
                   if accepted.search(line):
                       selected[label+'_accepted'] += 1
           paths = sorted(glob.glob('/var/log/auth.log*') + glob.glob('/var/log/secure*'))
@@ -104,11 +119,19 @@ jobs:
           keys=0
           mtimes=[]
           newest_ctime=[]
-          for p in files:
+          for p in sorted(files):
               try:
                   st=p.stat()
                   if not stat.S_ISREG(st.st_mode) or st.st_size>1048576: continue
-                  keys += sum(1 for line in p.read_text(errors='replace').splitlines() if line.strip() and not line.lstrip().startswith('#'))
+                  for num,line in enumerate(p.read_text(errors='replace').splitlines(),1):
+                      if not line.strip() or line.lstrip().startswith('#'): continue
+                      keys += 1
+                      parts=re.search(r'(?:^|\s)(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+|sk-ssh-ed25519@openssh.com) ([A-Za-z0-9+/=]+)',line)
+                      if not parts: continue
+                      try: raw=base64.b64decode(parts[1],validate=True)
+                      except ValueError: continue
+                      fp='SHA256:'+base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('=')
+                      key_ids[fp].append(('root' if p.parent.parent == Path('/root') else 'nonroot')+':'+str(num))
                   mtimes.append(st.st_mtime)
                   newest_ctime.append(st.st_ctime)
               except OSError:
@@ -118,5 +141,7 @@ jobs:
           print(f'keys_files={len(files)} keys_entries={keys} latest_mtime_utc={day(mtimes)} latest_ctime_utc={day(newest_ctime)} key_read_errors={selected["key_read_errors"]}')
           for k in ('auth_files','auth_errors','auth_lines','auth_ioc','auth_ioc_accepted','auth_accepted','journal_lines','journal_ioc','journal_ioc_accepted','journal_accepted'):
               print(f'{k}={selected[k]}')
+          for when,method,who,fp in sorted(events):
+              print(f'ioc_event={when};method={method};account={who};current_key={",".join(key_ids[fp]) or "none"}')
           print('AUDIT_READONLY_DONE')
           PY
