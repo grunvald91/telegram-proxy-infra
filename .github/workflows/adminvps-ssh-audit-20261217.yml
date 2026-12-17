@@ -1,4 +1,4 @@
-name: AdminVPS read-only file timeline and integrity audit
+name: AdminVPS read-only Finland process provenance
 on:
   pull_request:
     branches: [main]
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [de89, fi217]
+        node: [fi217]
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -58,113 +58,51 @@ jobs:
           sshpass -e ssh -T -F /dev/null -o "UserKnownHostsFile=$pins" -o GlobalKnownHostsFile=/dev/null \
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=14 \
             -o NumberOfPasswordPrompts=1 -o ForwardAgent=no -o ClearAllForwardings=yes "root@$host" 'PYTHONDONTWRITEBYTECODE=1 python3 -' <<'PY'
-          import datetime as dt, collections, glob, hashlib, os, re, stat, subprocess
+          import datetime as dt, glob, gzip, os, re, subprocess
           from pathlib import Path
           assert os.geteuid()==0
-          start=dt.datetime(2026,12,15,tzinfo=dt.timezone.utc).timestamp()
-          roots={
-            'ssh':['/etc/ssh','/root/.ssh','/etc/passwd','/etc/group','/etc/shadow','/etc/gshadow'],
-            'privilege':['/etc/sudoers','/etc/sudoers.d','/etc/pam.d','/etc/ld.so.preload','/etc/ld.so.conf.d'],
-            'persistence':['/etc/systemd/system','/etc/init.d','/etc/cron.d','/etc/cron.hourly','/etc/cron.daily','/var/spool/cron','/etc/crontab','/etc/rc.local','/etc/profile.d','/root/.bashrc','/root/.profile'],
-            'network':['/etc/ufw','/etc/nftables.conf','/etc/iptables','/etc/nginx','/etc/wireguard','/etc/amnezia','/etc/amneziawg','/etc/xray','/etc/sing-box','/etc/coredns'],
-            'service_code':['/opt','/usr/local/bin','/usr/local/sbin'],
-          }
-          known=re.compile(r'^(/etc/(?:passwd|shadow|group|gshadow|sudoers|crontab|rc\.local|ld\.so\.preload|nftables\.conf)|/root/\.ssh/authorized_keys2?|/etc/ssh/sshd_config(?:\.d/[A-Za-z0-9_.-]+)?|/etc/systemd/system/[A-Za-z0-9_.@-]+\.(?:service|timer|socket)(?:\.d/[A-Za-z0-9_.-]+\.conf)?|/etc/cron\.d/[A-Za-z0-9_.-]+|/usr/local/(?:bin|sbin)/[A-Za-z0-9_.-]+)$')
-          def utc(t):return dt.datetime.fromtimestamp(t,dt.timezone.utc).isoformat(timespec='seconds')
-          def tail_safe(p):return str(p) if known.fullmatch(str(p)) and not re.search(r'password|token|secret|credential',str(p),re.I) else '(path withheld)'
-          def run(args, timeout=40):
-              try:return subprocess.run(args,capture_output=True,text=True,errors='replace',timeout=timeout)
-              except (OSError,subprocess.TimeoutExpired):return None
-          def scan(roots):
-              visited=set(); changes=[]; errors=0; limited=False
-              def onerror(_):nonlocal errors;errors+=1
-              for root in roots:
-                  if len(visited)>12000:limited=True;break
-                  names=[root] if os.path.islink(root) or not os.path.isdir(root) else []
-                  if not names:
-                      for d,sub,files in os.walk(root,onerror=onerror,followlinks=False):
-                          sub[:]=[x for x in sub if x not in {'.git','node_modules','__pycache__','.venv','logs','backups','cache','data','venv'}]
-                          names.extend(os.path.join(d,n) for n in files+sub if not os.path.isdir(os.path.join(d,n)) or os.path.islink(os.path.join(d,n)))
-                          if len(names)+len(visited)>12000:limited=True;break
-                  for p in names:
-                      if len(visited)>12000:limited=True;break
-                      if p in visited:continue
-                      visited.add(p)
-                      try: st=os.lstat(p)
-                      except FileNotFoundError:continue
-                      except OSError:errors+=1;continue
-                      if max(st.st_mtime,st.st_ctime)>=start:
-                          changes.append((st.st_mtime,st.st_ctime,p,'link' if stat.S_ISLNK(st.st_mode) else 'file'))
-              return sorted(changes,key=lambda x:(max(x[:2]),x[2])),len(visited),errors,limited
-          print('FORENSIC_SINCE='+utc(start))
-          for category,paths in roots.items():
-              changes,n,err,limited=scan(paths)
-              print(f'TIMELINE {category} checked={n} changed={len(changes)} access_errors={err} limited={str(limited).lower()}')
-              suppressed=0
-              for m,c,p,k in changes:
-                  if tail_safe(p)=='(path withheld)':suppressed+=1;continue
-                  print(f'FILE {category} mtime={utc(m)} ctime={utc(c)} kind={k} path={tail_safe(p)}')
-              if suppressed: print(f'WITHHELD {category} count={suppressed}')
-              # Only export aggregate metadata for folders that may contain configuration secrets.
-              categories=collections.Counter()
-              if category in {'network','service_code','persistence'}:
-                  for m,c,p,k in changes:
-                      parent=next((x for x in paths if p==x or p.startswith(x+'/')),'other')
-                      categories[(parent,utc(max(m,c))[:10])] += 1
-                  for (parent,d),n in sorted(categories.items()):print(f'GROUP {category} root={parent} day={d} changed={n}')
-          uid0=sum(1 for line in Path('/etc/passwd').read_text(errors='replace').splitlines() if len(line.split(':'))==7 and line.split(':')[2]=='0')
-          print(f'ACCOUNT uid_zero_count={uid0}')
-          units=run(['systemctl','list-unit-files','--no-legend','--no-pager'])
-          if units is not None:
-              print('SYSTEMD_LIST_STATUS='+str(units.returncode))
-          ss=run(['ss','-Htnp','state','established','( sport = :22 )'])
-          ls=run(['ss','-Hltn','sport = :22'])
-          if ss is not None:print(f"SSH_ESTABLISHED status={ss.returncode} total={len(ss.stdout.splitlines())} matches_reported_ip={sum('45.128.206.69:' in l for l in ss.stdout.splitlines())}")
-          if ls is not None:print(f'SSH_LISTEN status={ls.returncode} total={len(ls.stdout.splitlines())}')
-          for pkg in ['openssh-server','openssh-client','sudo','systemd','cron','libpam-modules','bash','coreutils','util-linux','iproute2','iptables','nftables']:
-              status=run(['dpkg-query','-W','-f','${db:Status-Status}',pkg],10)
-              if status is None or status.returncode or status.stdout.strip()!='installed':continue
-              checked=run(['dpkg','-V',pkg],50)
-              if checked is None:print(f'PACKAGE {pkg} verification=timeout_or_unavailable');continue
-              conffiles=0; binaries=0
-              for line in checked.stdout.splitlines():
-                  p=line.split()[-1] if line.split() else ''
-                  if not p.startswith('/'):continue
-                  if p.startswith('/etc/'):conffiles+=1
-                  else:binaries+=1
-              print(f'PACKAGE {pkg} status={checked.returncode} config_diff={conffiles} nonconfig_diff={binaries}')
-          print('SUDOERS_MODE='+oct(Path('/etc/sudoers').stat().st_mode & 0o777))
-          cron=run(['dpkg','-V','cron'],30)
-          if cron is not None:
-              for ln in cron.stdout.splitlines():
-                  p=ln.split()[-1] if ln.split() else ''
-                  if p in ('/etc/crontab','/etc/default/cron','/etc/init.d/cron','/etc/pam.d/cron','/etc/cron.daily/standard','/etc/cron.d/.placeholder'):
-                      try: print('CRON_CONFIG_DIFF path='+p+' mtime='+utc(os.lstat(p).st_mtime))
-                      except OSError:print('CRON_CONFIG_DIFF path='+p+' missing=true')
-                  elif p.startswith('/'):print('CRON_CONFIG_DIFF path=withheld')
-          def sha(p):
+          def read(p):
+              try:return Path(p).read_text(errors='replace')[:65536]
+              except OSError:return ''
+          def link(p):
+              try:return os.readlink(p)
+              except OSError:return ''
+          known={'runc','runc:[2:INIT]','containerd','containerd-shim','containerd-shim-runc-v2','dockerd','dbus-daemon','agetty','systemd','python3','python3.10','python3.12','sshd','ssh','xray','sing-box','coredns','awg','nginx','sh','bash','redis-server','postgres','node','unattended-upgrades','slirp4netns'}
+          def visible(p):
+              name=read(p+'/comm').strip()
+              if name in known:return name
+              if name.startswith('containerd-shim'):return 'containerd-shim'
+              return 'unidentified'
+          def workpath(path):
+              if re.match(r'^/(usr/)?s?bin/',path):return 'system_bin'
+              if path.startswith('/memfd:') or path.startswith('memfd:'):
+                  return 'runc_clone_memfd' if re.match(r'^/?memfd:runc[_-]cloned',path) else 'other_memfd'
+              if path.startswith('/run/'):return 'run'
+              if path.startswith('/tmp/') or path.startswith('/var/tmp/') or path.startswith('/dev/shm/'):return 'temporary'
+              if path.startswith('/opt/'):return 'opt'
+              return 'other'
+          for entry in glob.glob('/proc/[0-9]*/exe'):
+              path=link(entry)
+              if not path.endswith(' (deleted)'):continue
+              base=entry.rsplit('/',1)[0]; dest=path[:-10]
+              status=read(base+'/status'); cg=read(base+'/cgroup')
+              par=re.search(r'^PPid:\s+([0-9]+)',status,re.M)
+              uid=re.search(r'^Uid:\s+([0-9]+)',status,re.M)
+              context='container' if re.search(r'docker|containerd|kubepods|libpod|lxc',cg,re.I) else 'host_or_unknown'
+              parent=visible('/proc/'+par[1]) if par else 'unidentified'
+              # Report names only from the fixed system allowlist; never export argv or environment.
+              print(f'PROVENANCE name={visible(base)} parent={parent} context={context} path_class={workpath(dest)} root={bool(uid and uid[1]=="0")}')
+              if workpath(dest) in ('system_bin','other') and not re.fullmatch(r'/(usr/)?s?bin/[a-zA-Z0-9_.-]+',dest):
+                  m=re.fullmatch(r'/opt/[a-zA-Z0-9_./-]{1,160}',dest)
+                  if m and not re.search(r'key|secret|token|creden|password',dest,re.I):
+                      print('PROVENANCE_APP_PATH '+dest)
+          for p in glob.glob('/var/log/dpkg.log*'):
+              if not re.fullmatch(r'/var/log/dpkg\.log(?:\.[0-9]+)?(?:\.gz)?',p):continue
               try:
-                  if os.stat(p).st_size>100_000_000:return None
-                  h=hashlib.sha256()
-                  with open(p,'rb') as f:
-                      for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
-                  return h.hexdigest()
-              except OSError:return None
-          seen=collections.Counter()
-          for p in glob.glob('/proc/[0-9]*/exe'):
-              try: link=os.readlink(p)
-              except OSError: continue
-              if not link.endswith(' (deleted)'):continue
-              dest=link[:-10]
-              name=os.path.basename(dest)
-              path=dest if re.fullmatch(r'/(?:usr/)?(?:s?bin)/[A-Za-z0-9_.-]+',dest) else ''
-              d=run(['dpkg-query','-S',path],6) if path else None
-              pkg=(d.stdout.split(':',1)[0].strip() if d and d.returncode==0 else '')
-              if not re.fullmatch(r'[A-Za-z0-9+.-]+',pkg):pkg='unowned_or_unknown'
-              running=sha(p); disk=sha(dest) if path else None
-              cmp=('same' if running==disk else 'different') if running and disk else 'unavailable'
-              seen[(name if path and pkg!='unowned_or_unknown' else 'withheld',pkg,cmp)]+=1
-          for (name,pkg,cmp),n in sorted(seen.items()):
-              print(f'DELETED_EXE name={name} package={pkg} compare_disk={cmp} count={n}')
-          print('FORENSIC_READONLY_DONE')
+                  with (gzip.open if p.endswith('.gz') else open)(p,'rt',errors='replace') as fd:
+                      for l in fd:
+                          m=re.match(r'(2026-12-(?:15|16|17) [0-9:]{8}) upgrade (python3\.12-minimal|util-linux|dbus-daemon|sudo|openssh-server)(?::[A-Za-z0-9_-]+)? ',l)
+                          if m:print('PACKAGE_UPGRADE '+m[1]+' '+m[2])
+              except OSError:pass
+          print('FI_PROVENANCE_READONLY_DONE')
           PY
