@@ -1,0 +1,80 @@
+name: Verify live Finland Smart DNS with an expiring test profile
+on:
+  push:
+    branches: [repair/vpn-subscription-20261221]
+    paths: ['.github/workflows/fi-smartdns-production-canary-20261221.yml']
+permissions:
+  contents: read
+concurrency:
+  group: fi-smartdns-production-synthetic
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'grunvald91/telegram-proxy-infra' && github.actor == 'grunvald91'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
+          persist-credentials: false
+      - name: Verify ordinary lookup and routed lookup; remove only test fixture
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
+          PYTHONPATH=nodekit python3 - <<'PY'
+          import hashlib,os,secrets,subprocess,sys,uuid
+          from fi_external_customer_e2e import await_positive,positive,a_addresses,FI,PROVIDER
+          a,o,e=[str(uuid.uuid4()) for _ in range(3)]
+          de,fi=secrets.token_hex(6),secrets.token_hex(6)
+          digest=hashlib.sha256(de.encode()).hexdigest()
+          hostname=fi+'.fi.mnebyvpn.site'
+          def sql(query):
+              cmd=['sshpass','-e','ssh','-T','-F','/dev/null','-o','StrictHostKeyChecking=yes','-o','GlobalKnownHostsFile=/dev/null','-o','UserKnownHostsFile='+os.getcwd()+'/ops/mnebydns-owner-ssh-known_hosts','-o','ConnectTimeout=10','-o','ClearAllForwardings=yes','root@188.120.254.223','docker exec -i mnebyvpn-stage-postgres psql -XqAt -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage']
+              r=subprocess.run(cmd,input=query,text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=22)
+              if r.returncode: raise RuntimeError('FIXTURE_SQL_FAILED')
+              return r.stdout.strip()
+          if sql("SELECT enabled::text FROM public.fi_dns_meter_gate WHERE singleton;")!='true':
+              print('PRODUCTION_DNS_GATE_IS_NOT_ENABLED; test did not change it')
+              raise SystemExit(4)
+          ok=False
+          try:
+              if sql(f"""BEGIN;
+              INSERT INTO accounts(id) VALUES('{a}');
+              INSERT INTO orders(id,account_id,product,provider,amount_minor,currency,state)
+              VALUES('{o}','{a}','smart_dns','{PROVIDER}',0,'RUB','PAID');
+              INSERT INTO entitlements(id,account_id,source_order_id,product,state,revision,starts_at,expires_at,dns_query_quota_per_30d)
+              VALUES('{e}','{a}','{o}','smart_dns','ACTIVE',1,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',2);
+              DO $canary$ BEGIN
+                IF issue_personal_dns_credential('{e}','{de}','{digest}',2)<>'ISSUED' THEN RAISE EXCEPTION 'fixture'; END IF;
+                IF public.issue_regional_dns_credential('{a}','{e}','FI','{fi}',0)<>'ISSUED' THEN RAISE EXCEPTION 'fixture'; END IF;
+              END $canary$;
+              COMMIT; SELECT 'READY';""")!='READY': raise RuntimeError('FIXTURE_NOT_READY')
+              await_positive(hostname,'example.com',seconds=55)
+              print('FI_PERSONAL_DOT_FREE_LOOKUP=PASS',flush=True)
+              reply=positive(hostname,'www.youtube.com')
+              if FI not in a_addresses(reply,'www.youtube.com'): raise RuntimeError('FIXTURE_ROUTE_NOT_FINLAND')
+              print('FI_PERSONAL_DOT_YOUTUBE_ROUTE=PASS',flush=True)
+              ok=True
+          except Exception as exc:
+              print('FI_PERSONAL_DOT_TEST_FAILED='+type(exc).__name__,flush=True)
+          finally:
+              try:
+                  removed=sql(f"""BEGIN;
+                  DELETE FROM fi_dns_meter_requests WHERE entitlement_id='{e}';
+                  DELETE FROM personal_dns_query_reservations WHERE entitlement_id='{e}';
+                  DELETE FROM personal_dns_query_windows WHERE entitlement_id='{e}';
+                  DELETE FROM fi_dns_regional_credentials WHERE entitlement_id='{e}';
+                  DELETE FROM personal_dns_credentials WHERE entitlement_id='{e}';
+                  DELETE FROM entitlements WHERE id='{e}' AND account_id='{a}' AND source_order_id='{o}';
+                  DELETE FROM orders WHERE id='{o}' AND account_id='{a}' AND provider='{PROVIDER}' AND amount_minor=0;
+                  DELETE FROM accounts WHERE id='{a}' AND telegram_user_id IS NULL;
+                  COMMIT; SELECT (NOT EXISTS(SELECT 1 FROM accounts WHERE id='{a}'))::text;""")=='true'
+              except Exception:
+                  removed=False
+              print('FI_TEST_PROFILE_REMOVED='+str(removed).lower(),flush=True)
+          sys.exit(0 if ok and removed else 2)
+          PY
