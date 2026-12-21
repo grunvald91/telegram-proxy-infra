@@ -56,7 +56,7 @@ jobs:
           digest="$1"
           test "$(realpath /var/www/bandbook)" = /var/www/bandbook
           test -f /var/www/bandbook/index.html
-          curl --silent --show-error --fail --max-time 12 --resolve bandbook.site:4443:127.0.0.1 https://bandbook.site:4443/ -o /dev/null
+          curl --silent --show-error --fail --max-time 12 https://bandbook.site/ -o /dev/null
           cd /var/www/bandbook
           test ! -L road.html
           if test -e road.html; then
@@ -80,7 +80,7 @@ jobs:
           chmod 0644 "$tmp"
           if test "$existed" = yes; then backup="$(mktemp .road-backup.XXXXXXXX)"; cp -p road.html "$backup"; fi
           mv -Tf -- "$tmp" road.html
-          if ! curl --silent --show-error --fail --max-time 12 --resolve bandbook.site:4443:127.0.0.1 https://bandbook.site:4443/road.html -o "$got" || ! printf '%s  %s\n' "$digest" "$got" | sha256sum -c --status; then
+          if ! curl --silent --show-error --fail --max-time 12 https://bandbook.site/road.html -o "$got" || ! printf '%s  %s\n' "$digest" "$got" | sha256sum -c --status; then
             if test "$existed" = yes; then mv -Tf -- "$backup" road.html; else rm -f -- road.html; fi
             echo "BandBook origin verification failed; only the route file was rolled back." >&2
             exit 1
