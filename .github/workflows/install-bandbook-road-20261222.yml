@@ -21,24 +21,22 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/road"
           cd "$RUNNER_TEMP/road"
-          for file in index.html style.css app.js; do
+          for file in style.css app.js; do
             curl --fail --silent --show-error --max-time 20 "https://routes-grunwald.maltedpatio16.chatgpt.site/$file" --output "$file"
           done
           sha256sum -c <<'HASH'
-          0a0908d625de0075a7ed0fa60073092846f5ac8d2f4111ef6da3c689498d0a83  index.html
           a564a5b88cfb692f1eeda843c5b229407cb96b59988cec184cd5f4c68882ad76  style.css
           61df90b5c7edb6dd81d9cf0f57faa3954fa0472c3f123ec8642a4b8e5f5fe910  app.js
           HASH
           python3 - <<'PY'
           from pathlib import Path
-          html = Path('index.html').read_text()
+          html = '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#183c30"><title>Мои маршруты</title><link rel="stylesheet" href="style.css"></head><body><header><div class="wrap"><p class="brand">МОИ МАРШРУТЫ</p><h1 id="day"></h1><p id="subtitle"></p></div></header><main class="wrap"><nav id="dates" aria-label="Дни маршрута"></nav><div id="view"></div><footer>Отметки сохраняются на этом устройстве.</footer></main></body></html>'
           css = Path('style.css').read_text()
           js = Path('app.js').read_text()
           assert '</script' not in js.lower()
           assert '</style' not in css.lower()
           assert 'noindex,nofollow' in html
           html = html.replace('<link rel="stylesheet" href="style.css">', '<style>'+css+'</style>')
-          html = html.replace('<script defer src="app.js"></script>', '')
           html = html.replace('</body>', '<script>'+js+'</script></body>')
           Path('road.html').write_text('<!-- bandbook-road-managed-v1 -->\n'+html)
           PY
