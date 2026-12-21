@@ -1,4 +1,4 @@
-name: FI networking failure classification (read-only)
+name: FI persistent network ownership check (read-only)
 "on":
   push:
     branches: [diag/fi-tls-phases-20261221]
@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Classify existing networking initialization failure
+      - name: Verify which persistent network configuration owns eth0
         env:
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
@@ -49,34 +49,24 @@ jobs:
           assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
           PY
           fi_node "python3 -" <<'PY_NETWORK'
-          import json,re,subprocess
+          import subprocess,re
           from pathlib import Path
           def cmd(*args):
               return subprocess.run(args,capture_output=True,text=True,timeout=10).stdout.strip()
-          for entry in json.loads(cmd("ip","-j","link","show")):
-              print("LINK",entry["ifname"],entry["operstate"])
-          for unit in ("networking.service","ifup@eth0.service","systemd-networkd.service","NetworkManager.service","cloud-init.service"):
-              print(unit,cmd("systemctl","show",unit,"-p","ActiveState","-p","UnitFileState","-p","Result","-p","ExecMainStatus","-p","ActiveEnterTimestamp","-p","InactiveEnterTimestamp").replace("\n"," "))
-          for path in [Path("/etc/network/interfaces"),*Path("/etc/network/interfaces.d").glob("*")]:
-              if path.is_file() and not path.is_symlink() and path.stat().st_size<16384:
-                  for line in path.read_text(errors="replace").splitlines():
-                      m=re.match(r"^\s*(auto|allow-hotplug|iface)\s+([A-Za-z0-9._:-]+)(?:\s+(inet6?)\s+([a-z]+))?\s*$",line)
-                      if m:print("IFUPDOWN",path.name,*[x for x in m.groups() if x])
-          print("DEFAULT_ROUTE_PRESENT",bool(cmd("ip","-4","route","show","default")))
+          for line in cmd("networkctl","status","eth0","--no-pager","--full").splitlines():
+              if re.match(r"^\s*(State|Online state|Network File|Link File|Activation Policy|Required For Online):",line):
+                  print(line.strip())
+          for root in ("/etc/netplan","/etc/systemd/network","/run/systemd/network","/usr/lib/systemd/network"):
+              paths=sorted(Path(root).glob("*.yaml"))+sorted(Path(root).glob("*.network"))
+              for path in paths:
+                  if path.is_file():print("NETWORK_CONFIG",root,path.name)
+          print("NETPLAN_GENERATOR",Path("/usr/lib/systemd/system-generators/netplan").is_file() or Path("/lib/systemd/system-generators/netplan").is_file())
           for unit in ("networking.service","ifup@eth0.service"):
-              log=cmd("journalctl","-b","-u",unit,"--no-pager","-o","cat","-n","80").lower()
-              for label,pat in {
-                  "file_exists":"file exists",
-                  "device_missing":"cannot find device|no such device|does not exist",
-                  "unknown_interface":"unknown interface",
-                  "failed_bring_up":"failed to bring up",
-                  "already_configured":"already configured|already up",
-                  "dhcp_failure":"no dhcpoffers|no lease|dhcp.*failed|dhclient.*failed",
-                  "permission_denied":"permission denied|operation not permitted",
-                  "invalid_argument":"invalid argument",
-                  "network_unreachable":"network is unreachable",
-                  "gateway_missing":"nexthop has invalid gateway",
-              }.items():
-                  count=len(re.findall(pat,log))
-                  if count:print("NETWORK_ERROR",unit,label,count)
+              for line in cmd("journalctl","-b","-u",unit,"--no-pager","-o","cat","-n","80").splitlines():
+                  if re.search(r"ifup:|RTNETLINK answers:|Error:|Cannot|failed|already|Skipping|gateway",line,re.I):
+                      # Network service diagnostics only; redact addresses and long tokens.
+                      line=re.sub(r"(?<![\w])(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?","[ip]",line)
+                      line=re.sub(r"[A-Fa-f0-9:]{12,}","[address]",line)
+                      line=re.sub(r"[A-Za-z0-9+/=_-]{40,}","[redacted]",line)
+                      print("BOOT_NETWORK_LOG",unit,line[:250])
           PY_NETWORK
