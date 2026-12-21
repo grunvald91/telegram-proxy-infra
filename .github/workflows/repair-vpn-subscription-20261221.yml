@@ -1,4 +1,4 @@
-name: Full read-only Finland incident audit
+name: Identify actual Finland DNS and proxy listeners
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -37,46 +37,16 @@ jobs:
           grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/=]+$' "$pin"
           SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" -o HostKeyAlias=fi.mnebyvpn.site -o UserKnownHostsFile="$pin" root@217.11.167.91 'bash -se' <<'REMOTE'
           set -euo pipefail
-          echo '=== SYSTEM ==='
-          date -u '+utc=%FT%TZ'
-          uname -sr
-          uptime
-          df -P / | tail -1
-          free -m | sed -n '1,2p'
-          printf 'inode-use='; df -Pi / | awk 'NR==2 {print $5}'
-          printf 'root-boot='; uptime -s
-          printf 'systemd='; systemctl is-system-running || true
-          echo '=== SERVICE STATES ==='
-          systemctl list-units --all --type=service --no-legend --plain --no-pager | awk '$1 ~ /nginx|dns|proxy|xray|awg|mneby|postgres|docker|ssh|firewall|netfilter|nftables/ { print $1,$2,$3,$4 }'
-          systemctl --failed --no-legend --plain --no-pager | awk '{print $1,$2,$3,$4}'
-          echo '=== LISTENING PORTS ==='
-          ss -H -lntu | awk '{print $1,$5}' | sort -u
-          echo '=== SERVICE INTERFACES ==='
-          ip -br link show | awk '{print $1,$2}'
-          test -c /dev/net/tun && echo 'tun present' || true
-          echo '=== CONTAINERS ==='
-          if command -v docker >/dev/null; then timeout 8s docker ps -a --format '{{.Names}} {{.Status}}' || true; fi
-          echo '=== AWG EVENTS DECEMBER 18 ==='
-          for unit in mnebyvpn-nodekit-awg@fi-test-01.service mnebyvpn-nodekit-awg-watchdog@fi-test-01.service mnebyvpn-nodekit-awg-egress@fi-test-01.service; do
-            printf '%s\n' "$unit"
-            journalctl -u "$unit" --no-pager --since '2026-12-18 06:35 UTC' --until '2026-12-18 07:10 UTC' -o cat | grep -Eio 'stopping|stopped|starting|started|failed|exit-code|signal=TERM|removed|deactivat(ed|ing)|dependency failed|reboot|shutdown' | sort | uniq -c || true
-            systemctl show -p ActiveEnterTimestamp -p InactiveEnterTimestamp -p Result -p ExecMainStatus "$unit"
+          echo '=== OPERATING LISTENERS (no command lines) ==='
+          ss -Hltnp | awk '$4 ~ /:(443|853|19894|2096|14443|8853)$/ { print $4,$6 }'
+          echo '=== PROXY PROCESS NAMES (no arguments) ==='
+          ps -eo comm= | grep -Ei 'nginx|telemt|mtg|mtproxy|xray|sing-box|haproxy|dnscrypt|coredns|dnsdist|dot' | sort | uniq -c || true
+          echo '=== PUBLIC SERVICE CHECK FROM NODE ==='
+          command -v timeout >/dev/null
+          for port in 443 853 2096 19894; do
+            if timeout 4 bash -c 'exec 3<>/dev/tcp/217.11.167.91/$1' _ "$port" >/dev/null 2>&1; then printf '%s opens locally\n' "$port"; else printf '%s not open locally\n' "$port"; fi
           done
-          echo '=== SSH ACCESS COUNTS ==='
-          journalctl -u ssh -u sshd --since '2026-12-15 00:00 UTC' --no-pager -o short-iso | awk '
-            /Accepted (publickey|password)/ { day=substr($1,1,10); n[day]++; if ($0 ~ / for root /) root[day]++; if ($0 ~ / from 45[.]128[.]206[.]69 /) flagged[day]++ }
-            END { for (day in n) printf "%s accepted=%d root=%d incident_ip=%d\n",day,n[day],root[day],flagged[day] }' | sort || true
-          echo '=== PERSISTENCE AND RECENT CHANGE SIGNALS ==='
-          for f in /root/.ssh/authorized_keys /etc/crontab /etc/rc.local /etc/ld.so.preload; do
-            if test -e "$f" || test -L "$f"; then stat -c '%n %F changed=%z' -- "$f"; fi
-          done
-          for d in /etc/ssh /etc/systemd/system /etc/cron.d /usr/local/bin /opt/mnebyvpn-nodekit; do
-            if test -d "$d"; then printf '%s recent_file_or_symlink_count=' "$d"; find "$d" -xdev \( -type f -o -type l \) -newerct '2026-12-15 00:00 UTC' -printf '.' | wc -c; fi
-          done
-          if test -f /root/.ssh/authorized_keys; then awk '!/^[[:space:]]*(#|$)/ {n++} END {print "root_key_entries=" n+0}' /root/.ssh/authorized_keys; fi
-          if command -v dpkg >/dev/null; then
-            printf 'package_verification_entries='
-            (timeout 25s dpkg -V openssh-server systemd sudo nginx 2>/dev/null || true) | wc -l
-          fi
-          echo '=== READ_ONLY_COMPLETE ==='
+          echo '=== STOP EVENT SOURCES (classification without raw messages) ==='
+          journalctl --since '2026-12-18 06:48 UTC' --until '2026-12-18 06:53 UTC' --no-pager -o cat |
+            grep -Eio 'COMMAND=[^ ]*/systemctl (stop|restart|disable)|reached target shutdown|stopping networking|link is down|lost carrier|start request repeated too quickly|session opened for user root|session closed for user root' | sort | uniq -c || true
           REMOTE
