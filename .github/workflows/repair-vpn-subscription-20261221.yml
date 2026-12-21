@@ -1,4 +1,4 @@
-name: Identify actual Finland DNS and proxy listeners
+name: Guarded Finland AmneziaWG service recovery
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -18,7 +18,7 @@ jobs:
         with:
           ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
           persist-credentials: false
-      - name: Check pinned hosts and report only service state
+      - name: Check trusted deployment and attempt a single AWG start
         shell: bash
         env:
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
@@ -35,18 +35,41 @@ jobs:
           ru 'test -f /root/mnebyvpn-controller/fi-known_hosts; test ! -L /root/mnebyvpn-controller/fi-known_hosts; test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = "0:600"; cat /root/mnebyvpn-controller/fi-known_hosts' > "$pin"
           test "$(wc -l < "$pin")" -eq 1
           grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/=]+$' "$pin"
+          checks="$RUNNER_TEMP/fi-code-checks"
+          for name in awg_lifecycle.py awg_peer_grants.py fi_awg_production_policy.py install_components.py; do
+            h=$(sha256sum "nodekit/$name" | cut -d' ' -f1)
+            printf '%s  /opt/mnebyvpn-nodekit/%s\n' "$h" "$name" >> "$checks"
+          done
+          # Never treat a manifest on the remote host as the sole baseline.
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" -o HostKeyAlias=fi.mnebyvpn.site -o UserKnownHostsFile="$pin" root@217.11.167.91 'sha256sum --strict -c -' < "$checks"
           SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" -o HostKeyAlias=fi.mnebyvpn.site -o UserKnownHostsFile="$pin" root@217.11.167.91 'bash -se' <<'REMOTE'
           set -euo pipefail
-          echo '=== OPERATING LISTENERS (no command lines) ==='
-          ss -Hltnp | awk '$4 ~ /:(443|853|19894|2096|14443|8853)$/ { print $4,$6 }'
-          echo '=== PROXY PROCESS NAMES (no arguments) ==='
-          ps -eo comm= | grep -Ei 'nginx|telemt|mtg|mtproxy|xray|sing-box|haproxy|dnscrypt|coredns|dnsdist|dot' | sort | uniq -c || true
-          echo '=== PUBLIC SERVICE CHECK FROM NODE ==='
-          command -v timeout >/dev/null
-          for port in 443 853 2096 19894; do
-            if timeout 4 bash -c 'exec 3<>/dev/tcp/217.11.167.91/$1' _ "$port" >/dev/null 2>&1; then printf '%s opens locally\n' "$port"; else printf '%s not open locally\n' "$port"; fi
+          main=mnebyvpn-nodekit-awg@fi-test-01.service
+          guard=mnebyvpn-nodekit-awg-watchdog@fi-test-01.service
+          egress=mnebyvpn-nodekit-awg-egress@fi-test-01.service
+          for unit in "$main" "$egress" "$guard"; do
+            file=$(systemctl show -p FragmentPath --value "$unit")
+            case "$file" in /etc/systemd/system/mnebyvpn-nodekit-awg*.service) ;; *) echo 'unexpected unit location'; exit 10;; esac
+            test ! -L "$file"; test "$(stat -c '%u' "$file")" = 0
+            test -z "$(systemctl show -p DropInPaths --value "$unit")" || { echo 'unexpected service override, no change'; exit 11; }
           done
-          echo '=== STOP EVENT SOURCES (classification without raw messages) ==='
-          journalctl --since '2026-12-18 06:48 UTC' --until '2026-12-18 06:53 UTC' --no-pager -o cat |
-            grep -Eio 'COMMAND=[^ ]*/systemctl (stop|restart|disable)|reached target shutdown|stopping networking|link is down|lost carrier|start request repeated too quickly|session opened for user root|session closed for user root' | sort | uniq -c || true
+          if ! timeout 25s python3 /opt/mnebyvpn-nodekit/awg_lifecycle.py --node-id fi-test-01 --mode validate >/dev/null 2>&1; then
+            echo 'Signed production configuration did not pass the installed validator; no services started.'
+            exit 12
+          fi
+          echo 'Pinned runtime sources and production validation passed'
+          if ! systemctl is-active --quiet "$main"; then
+            timeout 30s systemctl start "$main" >/dev/null 2>&1 || { echo 'AWG unit start failed'; systemctl show -p Result -p ExecMainStatus "$main"; exit 13; }
+          fi
+          ip link show dev awg0 >/dev/null
+          if ! timeout 30s systemctl start "$egress" "$guard" >/dev/null 2>&1; then
+            echo 'Required protective services failed; reverting the AWG start'
+            timeout 30s systemctl stop "$main" >/dev/null 2>&1 || true
+            exit 14
+          fi
+          for unit in "$main" "$egress" "$guard"; do
+            systemctl is-active --quiet "$unit"
+          done
+          ip link show dev awg0 >/dev/null
+          echo 'AmneziaWG interface, egress and enforcement watchdog all active'
           REMOTE
