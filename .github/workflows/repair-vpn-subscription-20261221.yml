@@ -1,4 +1,4 @@
-name: Audit Finland subscription visibility
+name: Audit Finland transport and delivery units
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -18,14 +18,28 @@ jobs:
         with:
           ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
           persist-credentials: false
-      - name: Run existing reviewed aggregate-only audit
-        env:
-          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      - name: Check pinned hosts and report only service state
         shell: bash
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
         run: |
           set -euo pipefail
-          test -n "$SSHPASS"
+          umask 077
+          test "$FI_USER" = root
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
-          known="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
-          grep -q '^188\.120\.254\.223 ssh-ed25519 ' "$known"
-          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 'python3 -' < nodekit/fi_awg_subscription_runtime_inventory.py
+          opts=(-o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 -o ClearAllForwardings=yes -o ForwardAgent=no -o UpdateHostKeys=no)
+          ru() { SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 "$@"; }
+          ru 'for unit in mnebyvpn-awg-delivery.service mnebyvpn-awg-delivery.timer; do printf "%s\n" "$unit"; systemctl show -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p UnitFileState "$unit"; done'
+          pin="$RUNNER_TEMP/fi-known"
+          ru 'test -f /root/mnebyvpn-controller/fi-known_hosts; test ! -L /root/mnebyvpn-controller/fi-known_hosts; test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = "0:600"; cat /root/mnebyvpn-controller/fi-known_hosts' > "$pin"
+          test "$(wc -l < "$pin")" -eq 1
+          grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/=]+$' "$pin"
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" -o HostKeyAlias=fi.mnebyvpn.site -o UserKnownHostsFile="$pin" root@217.11.167.91 'bash -se' <<'REMOTE'
+          for unit in mnebyvpn-nodekit-awg@fi-test-01.service mnebyvpn-nodekit-awg-watchdog@fi-test-01.service mnebyvpn-nodekit-awg-egress@fi-test-01.service; do
+            printf '%s\n' "$unit"
+            systemctl show -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p UnitFileState "$unit"
+          done
+          if ip link show dev awg0 >/dev/null 2>&1; then echo 'awg0=present'; else echo 'awg0=missing'; fi
+          REMOTE
