@@ -22,13 +22,20 @@ jobs:
           python3 - <<'PY'
           import socket,ssl,struct
           addr='217.11.167.91'
-          name='aaaaaaaaaaaa.fi.dns.mnebyvpn.site'
+          names=('aaaaaaaaaaaa.fi.mnebyvpn.site','aaaaaaaaaaaa.fi.dns.mnebyvpn.site')
           dns=bytes.fromhex('193A01000001000000000000')+b'\x07example\x03com\x00\x00\x01\x00\x01'
           ctx=ssl.create_default_context()
-          with socket.create_connection((addr,853),timeout=7) as raw:
-            with ctx.wrap_socket(raw,server_hostname=name) as sock:
-              print('FI_DOT_VALID_CERT=true')
-              sock.sendall(struct.pack('!H',len(dns))+dns)
-              if sock.recv(2)!=b'': raise SystemExit('Fixture must not receive client DNS answers')
-              print('FI_DOT_UNENTITLED_DENIED=true')
+          for name in names:
+            try:
+              with socket.create_connection((addr,853),timeout=7) as raw:
+                with ctx.wrap_socket(raw,server_hostname=name) as sock:
+                  print('FI_DOT_VALID_CERT=true host_zone='+name.split('.',1)[1])
+                  sock.sendall(struct.pack('!H',len(dns))+dns)
+                  if sock.recv(2)!=b'': raise SystemExit('Fixture must not receive client DNS answers')
+                  print('FI_DOT_UNENTITLED_DENIED=true')
+                  break
+            except OSError as exc:
+              print('FI_DOT_HANDSHAKE_FAILED host_zone='+name.split('.',1)[1]+' '+type(exc).__name__)
+          else:
+            raise SystemExit(1)
           PY
