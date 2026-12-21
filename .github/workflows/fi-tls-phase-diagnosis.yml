@@ -1,4 +1,4 @@
-name: FI runtime status after restoration (read-only)
+name: FI networking failure classification (read-only)
 "on":
   push:
     branches: [diag/fi-tls-phases-20261221]
@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Recheck current service states and startup configuration
+      - name: Classify existing networking initialization failure
         env:
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
@@ -48,25 +48,35 @@ jobs:
           raw = base64.b64decode(key, validate=True)
           assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
           PY
-          fi_node "python3 -" <<'PY_RUNTIME'
-          import subprocess
-          units=(
-              "mnebyvpn-nodekit-awg@fi-test-01.service",
-              "mnebyvpn-nodekit-awg-egress@fi-test-01.service",
-              "mnebyvpn-nodekit-awg-watchdog@fi-test-01.service",
-              "mnebyvpn-fi-dns-country.service",
-              "mnebyvpn-fi-public-dot.socket",
-              "mnebyvpn-fi-public-https.socket",
-              "mnebyvpn-fi-sni-routed-v3.service",
-              "mnebyvpn-fi-sni-egress-guard.service",
-              "networking.service",
-              "ifup@eth0.service",
-          )
+          fi_node "python3 -" <<'PY_NETWORK'
+          import json,re,subprocess
+          from pathlib import Path
           def cmd(*args):
               return subprocess.run(args,capture_output=True,text=True,timeout=10).stdout.strip()
-          print("SYSTEM",cmd("systemctl","is-system-running"))
-          for unit in units:
-              print(unit,cmd("systemctl","show",unit,"-p","ActiveState","-p","UnitFileState","-p","Result","-p","NRestarts").replace("\n"," "))
-          for line in cmd("systemctl","list-units","--state=failed","--plain","--no-legend","--no-pager").splitlines():
-              if line.split():print("FAILED_UNIT",line.split()[0])
-          PY_RUNTIME
+          for entry in json.loads(cmd("ip","-j","link","show")):
+              print("LINK",entry["ifname"],entry["operstate"])
+          for unit in ("networking.service","ifup@eth0.service","systemd-networkd.service","NetworkManager.service","cloud-init.service"):
+              print(unit,cmd("systemctl","show",unit,"-p","ActiveState","-p","UnitFileState","-p","Result","-p","ExecMainStatus","-p","ActiveEnterTimestamp","-p","InactiveEnterTimestamp").replace("\n"," "))
+          for path in [Path("/etc/network/interfaces"),*Path("/etc/network/interfaces.d").glob("*")]:
+              if path.is_file() and not path.is_symlink() and path.stat().st_size<16384:
+                  for line in path.read_text(errors="replace").splitlines():
+                      m=re.match(r"^\s*(auto|allow-hotplug|iface)\s+([A-Za-z0-9._:-]+)(?:\s+(inet6?)\s+([a-z]+))?\s*$",line)
+                      if m:print("IFUPDOWN",path.name,*[x for x in m.groups() if x])
+          print("DEFAULT_ROUTE_PRESENT",bool(cmd("ip","-4","route","show","default")))
+          for unit in ("networking.service","ifup@eth0.service"):
+              log=cmd("journalctl","-b","-u",unit,"--no-pager","-o","cat","-n","80").lower()
+              for label,pat in {
+                  "file_exists":"file exists",
+                  "device_missing":"cannot find device|no such device|does not exist",
+                  "unknown_interface":"unknown interface",
+                  "failed_bring_up":"failed to bring up",
+                  "already_configured":"already configured|already up",
+                  "dhcp_failure":"no dhcpoffers|no lease|dhcp.*failed|dhclient.*failed",
+                  "permission_denied":"permission denied|operation not permitted",
+                  "invalid_argument":"invalid argument",
+                  "network_unreachable":"network is unreachable",
+                  "gateway_missing":"nexthop has invalid gateway",
+              }.items():
+                  count=len(re.findall(pat,log))
+                  if count:print("NETWORK_ERROR",unit,label,count)
+          PY_NETWORK
