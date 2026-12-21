@@ -1,4 +1,4 @@
-name: FI TLS phase diagnosis (read-only)
+name: FI runtime status after restoration (read-only)
 "on":
   push:
     branches: [diag/fi-tls-phases-20261221]
@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Compare external TLS, FI local proxy, and origin; aggregate errors
+      - name: Recheck current service states and startup configuration
         env:
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
@@ -48,73 +48,25 @@ jobs:
           raw = base64.b64decode(key, validate=True)
           assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
           PY
-          cat > "$work/probe.py" <<'PY_PROBE'
-          import collections
-          import concurrent.futures
-          import re
-          import socket
-          import ssl
+          fi_node "python3 -" <<'PY_RUNTIME'
           import subprocess
-          import sys
-          import time
-          
-          HOSTS=("chatgpt.com","claude.ai","grok.com")
-          def test(mode,host):
-              stage="connect"
-              try:
-                  addr,port={"public":("217.11.167.91",443),"loopback":("127.0.0.1",14443),"origin":(host,443)}[mode]
-                  with socket.create_connection((addr,port),timeout=6) as raw:
-                      stage="tls"
-                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as tls:
-                          stage="http"
-                          tls.sendall(("GET /cdn-cgi/trace HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode())
-                          data=tls.recv(1024)
-                          if not data.startswith(b"HTTP/1."):
-                              return "http_invalid"
-                  return "ok"
-              except (OSError,ValueError) as exc:
-                  return stage+"_"+type(exc).__name__
-          
-          def sample(modes):
-              counters=collections.defaultdict(collections.Counter)
-              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                  for iteration in range(6):
-                      for mode in modes:
-                          for host,result in zip(HOSTS,pool.map(lambda host:test(mode,host),HOSTS)):
-                              counters[mode,host][result]+=1
-                      if iteration<5:time.sleep(2)
-              for (mode,host),counts in sorted(counters.items()):
-                  print("TLS_PHASE",mode,host,dict(sorted(counts.items())),flush=True)
-          
-          if sys.argv[1]=="runner":
-              sample(("public",))
-          else:
-              sample(("loopback","origin"))
-              for unit in ("mnebyvpn-fi-sni-routed-v3.service","mnebyvpn-fi-public-https.service"):
-                  result=subprocess.run(["journalctl","-u",unit,"--since","-30 min","--no-pager","-o","cat"],capture_output=True,timeout=10,check=True)
-                  s=result.stdout.decode(errors="replace").lower()
-                  for label,pat in {
-                      "worker_connections":r"worker_connections are not enough",
-                      "connect_timeout":r"upstream timed out.*connect",
-                      "upstream_timeout":r"upstream timed out",
-                      "connection_refused":r"connection refused",
-                      "resolver_failure":r"could not be resolved|resolver timed out|no resolver defined",
-                      "connection_reset":r"connection reset",
-                      "no_route":r"no route to host|network is unreachable",
-                      "too_many_files":r"too many open files",
-                  }.items():
-                      print("JOURNAL_COUNT",unit,label,len(re.findall(pat,s)))
-              from pathlib import Path
-              p=Path("/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/RoutedNginxV2.conf")
-              for line in p.read_text().splitlines():
-                  for key in ("worker_connections","proxy_connect_timeout","proxy_timeout","resolver_timeout"):
-                      m=re.search(r"\b"+key+r"\s+(\d+[smh]?)\s*;",line)
-                      if m:print("CONFIG",key,m.group(1))
-              out=subprocess.check_output(["ss","-Htn","state","established"],text=True,timeout=10)
-              for port in (443,14443):
-                  print("ESTABLISHED_PORT",port,sum(bool(re.search(r":"+str(port)+r"\s",line)) for line in out.splitlines()))
-          PY_PROBE
-          python3 "$work/probe.py" runner &
-          pid=$!
-          fi_node 'python3 - fi' < "$work/probe.py"
-          wait "$pid"
+          units=(
+              "mnebyvpn-nodekit-awg@fi-test-01.service",
+              "mnebyvpn-nodekit-awg-egress@fi-test-01.service",
+              "mnebyvpn-nodekit-awg-watchdog@fi-test-01.service",
+              "mnebyvpn-fi-dns-country.service",
+              "mnebyvpn-fi-public-dot.socket",
+              "mnebyvpn-fi-public-https.socket",
+              "mnebyvpn-fi-sni-routed-v3.service",
+              "mnebyvpn-fi-sni-egress-guard.service",
+              "networking.service",
+              "ifup@eth0.service",
+          )
+          def cmd(*args):
+              return subprocess.run(args,capture_output=True,text=True,timeout=10).stdout.strip()
+          print("SYSTEM",cmd("systemctl","is-system-running"))
+          for unit in units:
+              print(unit,cmd("systemctl","show",unit,"-p","ActiveState","-p","UnitFileState","-p","Result","-p","NRestarts").replace("\n"," "))
+          for line in cmd("systemctl","list-units","--state=failed","--plain","--no-legend","--no-pager").splitlines():
+              if line.split():print("FAILED_UNIT",line.split()[0])
+          PY_RUNTIME
