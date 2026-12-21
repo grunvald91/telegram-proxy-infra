@@ -1,4 +1,4 @@
-name: Restore VPN subscription read access
+name: Audit Finland subscription visibility
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -18,7 +18,7 @@ jobs:
         with:
           ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
           persist-credentials: false
-      - name: Confirm and restore only the two required read-only columns
+      - name: Run existing reviewed aggregate-only audit
         env:
           SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
         shell: bash
@@ -28,57 +28,4 @@ jobs:
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
           known="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
           grep -q '^188\.120\.254\.223 ssh-ed25519 ' "$known"
-          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 'bash -se' <<'REMOTE'
-          set -euo pipefail
-          docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mnebyvpn-public-web |
-            grep -q '^VPN_SUBSCRIPTION_DATABASE_URL=postgresql://mnebyvpn_sub_ro:'
-          echo 'subscription service uses the dedicated reader'
-          db(){ docker exec -i mnebyvpn-stage-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage "$@"; }
-          state=$(db -c "SELECT has_column_privilege('mnebyvpn_sub_ro','public.orders','id','SELECT'),has_column_privilege('mnebyvpn_sub_ro','public.orders','state','SELECT'),has_table_privilege('mnebyvpn_sub_ro','public.orders','SELECT,INSERT,UPDATE,DELETE');" </dev/null)
-          echo 'Reader role privilege query completed'
-          case "$state" in
-            'f|f|f'|'t|f|f'|'f|t|f') ;;
-            't|t|f') echo 'Required privileges already present; no database change'; exit 0 ;;
-            *) echo 'Unexpected order privileges; no change'; exit 4 ;;
-          esac
-          db <<'SQL'
-          BEGIN;
-          SET LOCAL statement_timeout = '5s';
-          SET LOCAL lock_timeout = '3s';
-          SET LOCAL ROLE mnebyvpn_sub_ro;
-          SELECT a.telegram_user_id,e.id,e.revision,e.expires_at
-          FROM public.vpn_subscription_links l
-          JOIN public.entitlements e ON e.id=l.entitlement_id
-          JOIN public.accounts a ON a.id=e.account_id
-          JOIN public.provisioning_state p ON p.entitlement_id=e.id AND p.adapter='vpn'
-          WHERE false AND l.revoked_at IS NULL AND e.product='vpn' AND e.state='ACTIVE'
-          AND e.expires_at>clock_timestamp() AND p.applied_revision=e.revision AND p.last_observed_at IS NOT NULL;
-          RESET ROLE;
-          GRANT SELECT (id,state) ON public.orders TO mnebyvpn_sub_ro;
-          SET LOCAL ROLE mnebyvpn_sub_ro;
-          SELECT e.expires_at FROM public.vpn_subscription_links l
-          JOIN public.entitlements e ON e.id=l.entitlement_id
-          JOIN public.orders o ON o.id=e.source_order_id
-          WHERE false AND l.revoked_at IS NULL AND e.product='vpn' AND e.state IN ('ACTIVE','EXPIRED')
-          AND e.starts_at IS NOT NULL AND e.expires_at IS NOT NULL
-          AND e.expires_at<=clock_timestamp() AND o.state IN ('PAID','TRIAL');
-          RESET ROLE;
-          DO $check$ BEGIN
-            IF NOT has_column_privilege('mnebyvpn_sub_ro','public.orders','id','SELECT')
-               OR NOT has_column_privilege('mnebyvpn_sub_ro','public.orders','state','SELECT')
-               OR has_table_privilege('mnebyvpn_sub_ro','public.orders','SELECT,INSERT,UPDATE,DELETE')
-            THEN RAISE EXCEPTION 'Privilege check failed'; END IF;
-          END $check$;
-          COMMIT;
-          SQL
-          echo 'Two order metadata columns granted; no customer records changed'
-          REMOTE
-      - name: Verify the public reader on both entry points
-        shell: bash
-        run: |
-          set -euo pipefail
-          for base in https://mnebyvpn.site https://cdn.servgo.ru:8443; do
-            result=$(curl -sS --connect-timeout 8 --max-time 15 -w '%{http_code}' "$base/sub/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?client=incy")
-            test "$result" = '{"code":"SUBSCRIPTION_NOT_ACTIVE"}404' || { echo "Unexpected subscription HTTP status: ${result: -3}"; exit 1; }
-            echo 'Public reader returns the expected 404, not backend unavailable'
-          done
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o ConnectTimeout=12 -o NumberOfPasswordPrompts=1 root@188.120.254.223 'python3 -' < nodekit/fi_awg_subscription_runtime_inventory.py
