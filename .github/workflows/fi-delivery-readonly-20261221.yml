@@ -1,4 +1,4 @@
-name: Inventory Finland worker file revisions without starting it
+name: Resume verified Finland profile delivery
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -15,7 +15,7 @@ jobs:
         with:
           ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
           persist-credentials: false
-      - name: Read actual import graph fingerprints
+      - name: Start only the verified installed subscription delivery release
         env:
           SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
         run: |
@@ -41,17 +41,22 @@ jobs:
           while read -r hash path; do
             f="$wd/$path"
             test -f "$f" && test ! -L "$f" && test "$(stat -c '%u' "$f")" = 0
-            printf 'deployed_blob=%s %s\n' "$(git hash-object --no-filters "$f")" "$path"
+            test "$(git hash-object --no-filters "$f")" = "$hash" || { echo "Approved source mismatch: $path"; exit 19; }
           done <<'HASHES'
           ca548e7a05ede7109b9dfcb8e0a92399af37f5e2 apps/service/src/awg-controller-delivery-worker.ts
           0be2822b92b6e6b255a7c6f636615128ec121e63 packages/provisioning/src/awg-device-registration-worker.ts
-          44a7b22c7259b20230b80261fbe224b8cfa4f454 packages/provisioning/src/awg-in-subscription.ts
-          54183bbe3ab610918b08a9be2e5b306f37b5ca65 packages/provisioning/src/awg-subscriber-material.ts
+          fb617bd3886240ffe24694e028f2f2df83783581 packages/provisioning/src/awg-in-subscription.ts
+          2152b16f2f297b80c8749043f5068034c4b93e02 packages/provisioning/src/awg-subscriber-material.ts
           516706e898f6e59599172ce3c65d9f2295a4876e packages/provisioning/src/awg-trusted-ssh-delivery.ts
           e8829944ca4d27e1d8b8679efa681f6bb3abe373 packages/provisioning/src/awg-offline-maintenance.ts
           b5b6fbdbd4f7c4a8162384cebadcf87734370f87 packages/provisioning/src/awg-controller-grants.ts
           5332712d9981802e4fa5a21d2dd70278763c97f5 packages/provisioning/src/awg-controller-outbox.ts
           HASHES
-          f="$wd/packages/provisioning/src/incy-subscription-presentation.ts"
-          if test -f "$f" && test ! -L "$f"; then printf 'deployed_blob=%s %s\n' "$(git hash-object --no-filters "$f")" packages/provisioning/src/incy-subscription-presentation.ts; else echo 'presentation module absent'; fi
+          echo 'Installed source matches the reviewed release'
+          if ! systemctl is-active --quiet "$u"; then
+            timeout 30s systemctl start "$u" || { echo 'Profile worker did not start'; exit 20; }
+          fi
+          sleep 6
+          systemctl is-active --quiet "$u" || { echo 'Profile worker did not stay running'; exit 21; }
+          echo 'Finland profile delivery worker active'
           RU
