@@ -1,0 +1,32 @@
+name: Identify installed Finland delivery worker release
+on:
+  push:
+    branches: [repair/vpn-subscription-20261221]
+    paths: ['.github/workflows/fi-delivery-readonly-20261221.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'grunvald91/telegram-proxy-infra' && github.actor == 'grunvald91'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
+          persist-credentials: false
+      - name: Read current approved worker revision and diagnostic class
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
+          known="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o ConnectTimeout=10 root@188.120.254.223 'bash -se' <<'RU'
+          set -euo pipefail
+          u=mnebyvpn-awg-delivery.service
+          systemctl show "$u" -p ActiveState -p Result -p ExecMainStatus -p NeedDaemonReload -p UnitFileState
+          wd=$(systemctl show "$u" -p WorkingDirectory --value)
+          if [[ "$wd" =~ ^/opt/mnebyvpn-controller/awg-worker-releases/([0-9a-f]{40})$ ]]; then printf 'installed-source=%s\n' "${BASH_REMATCH[1]}"; else echo 'installed-source=nonstandard'; fi
+          journalctl -u "$u" -n 120 --no-pager -o cat | grep -Eio 'ERR_MODULE_NOT_FOUND|Cannot find module|ECONNREFUSED|ETIMEDOUT|EACCES|permission denied|No such file or directory|missing approval|Start request repeated too quickly|Failed with result|host key verification failed|SQLSTATE [0-9A-Z]{5}' | sort | uniq -c || true
+          RU
