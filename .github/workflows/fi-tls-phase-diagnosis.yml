@@ -1,0 +1,120 @@
+name: FI TLS phase diagnosis (read-only)
+"on":
+  push:
+    branches: [diag/fi-tls-phases-20261221]
+    paths: [.github/workflows/fi-tls-phase-diagnosis.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compare external TLS, FI local proxy, and origin; aggregate errors
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]]
+          work=$(mktemp -d "$RUNNER_TEMP/fi-public-https.XXXXXXXX")
+          common=(-F /dev/null -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+            -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no
+            -o ClearAllForwardings=yes -o ControlMaster=no -o PubkeyAuthentication=no
+            -o PreferredAuthentications=password -o ConnectTimeout=12 -o LogLevel=ERROR)
+          fi_opts=("${common[@]}" -o "UserKnownHostsFile=$work/fi-known" -o HostKeyAlias=fi.mnebyvpn.site)
+          fi_node() { SSHPASS="$FI_PASSWORD" sshpass -e ssh -T "${fi_opts[@]}" root@217.11.167.91 "$@"; }
+          trap 'rm -rf -- "$work"' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T "${common[@]}" -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 \
+            'p=/root/mnebyvpn-controller/fi-known_hosts; test -f "$p" && test ! -L "$p" && test "$(stat -c %u:%a "$p")" = 0:600 && cat "$p"' > "$work/fi-known"
+          python3 - "$work/fi-known" <<'PY'
+          import base64
+          from pathlib import Path
+          import sys
+          
+          data = Path(sys.argv[1]).read_bytes()
+          assert len(data) < 512 and data.count(b"\n") == 1 and data.endswith(b"\n")
+          name, kind, key = data.decode("ascii").strip().split()
+          assert (name, kind) == ("fi.mnebyvpn.site", "ssh-ed25519")
+          raw = base64.b64decode(key, validate=True)
+          assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+          PY
+          cat > "$work/probe.py" <<'PY_PROBE'
+          import collections
+          import concurrent.futures
+          import re
+          import socket
+          import ssl
+          import subprocess
+          import sys
+          import time
+          
+          HOSTS=("chatgpt.com","claude.ai","grok.com")
+          def test(mode,host):
+              stage="connect"
+              try:
+                  addr,port={"public":("217.11.167.91",443),"loopback":("127.0.0.1",14443),"origin":(host,443)}[mode]
+                  with socket.create_connection((addr,port),timeout=6) as raw:
+                      stage="tls"
+                      with ssl.create_default_context().wrap_socket(raw,server_hostname=host) as tls:
+                          stage="http"
+                          tls.sendall(("GET /cdn-cgi/trace HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode())
+                          data=tls.recv(1024)
+                          if not data.startswith(b"HTTP/1."):
+                              return "http_invalid"
+                  return "ok"
+              except (OSError,ValueError) as exc:
+                  return stage+"_"+type(exc).__name__
+          
+          def sample(modes):
+              counters=collections.defaultdict(collections.Counter)
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                  for iteration in range(6):
+                      for mode in modes:
+                          for host,result in zip(HOSTS,pool.map(lambda host:test(mode,host),HOSTS)):
+                              counters[mode,host][result]+=1
+                      if iteration<5:time.sleep(2)
+              for (mode,host),counts in sorted(counters.items()):
+                  print("TLS_PHASE",mode,host,dict(sorted(counts.items())),flush=True)
+          
+          if sys.argv[1]=="runner":
+              sample(("public",))
+          else:
+              sample(("loopback","origin"))
+              for unit in ("mnebyvpn-fi-sni-routed-v3.service","mnebyvpn-fi-public-https.service"):
+                  result=subprocess.run(["journalctl","-u",unit,"--since","-30 min","--no-pager","-o","cat"],capture_output=True,timeout=10,check=True)
+                  s=result.stdout.decode(errors="replace").lower()
+                  for label,pat in {
+                      "worker_connections":r"worker_connections are not enough",
+                      "connect_timeout":r"upstream timed out.*connect",
+                      "upstream_timeout":r"upstream timed out",
+                      "connection_refused":r"connection refused",
+                      "resolver_failure":r"could not be resolved|resolver timed out|no resolver defined",
+                      "connection_reset":r"connection reset",
+                      "no_route":r"no route to host|network is unreachable",
+                      "too_many_files":r"too many open files",
+                  }.items():
+                      print("JOURNAL_COUNT",unit,label,len(re.findall(pat,s)))
+              from pathlib import Path
+              p=Path("/var/lib/mnebyvpn-nodekit/fi-test-01/dns-auth/RoutedNginxV2.conf")
+              for line in p.read_text().splitlines():
+                  for key in ("worker_connections","proxy_connect_timeout","proxy_timeout","resolver_timeout"):
+                      m=re.search(r"\b"+key+r"\s+(\d+[smh]?)\s*;",line)
+                      if m:print("CONFIG",key,m.group(1))
+              out=subprocess.check_output(["ss","-Htn","state","established"],text=True,timeout=10)
+              for port in (443,14443):
+                  print("ESTABLISHED_PORT",port,sum(bool(re.search(r":"+str(port)+r"\s",line)) for line in out.splitlines()))
+          PY_PROBE
+          python3 "$work/probe.py" runner &
+          pid=$!
+          fi_node 'python3 - fi' < "$work/probe.py"
+          wait "$pid"
