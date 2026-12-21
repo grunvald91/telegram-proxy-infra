@@ -51,6 +51,8 @@ GRANT USAGE ON SCHEMA public TO mnebyvpn_sub_ro;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM mnebyvpn_sub_ro;
 GRANT SELECT ON TABLE public.accounts,public.entitlements,
   public.provisioning_state,public.vpn_subscription_links TO mnebyvpn_sub_ro;
+-- Renewal metadata queries require only the order join key and state.
+GRANT SELECT (id,state) ON public.orders TO mnebyvpn_sub_ro;
 -- The AWG read-only site endpoint requires the SAME canonical entitlement
 -- and bearer token, but no INSERT/UPDATE/DELETE and no private key access.
 -- AWG tables can be absent on an older node: grant nothing in that case.
@@ -92,6 +94,8 @@ psql_reader() {
 test "$(psql_reader "SELECT count(*) FROM vpn_subscription_links WHERE false;")" = 0
 test "$(psql_reader "SELECT has_table_privilege('public.vpn_subscription_links','INSERT');")" = f
 test "$(psql_reader "SELECT has_table_privilege('public.accounts','UPDATE');")" = f
+test "$(psql_reader "SELECT count(*) FROM (SELECT o.id,o.state FROM public.orders o WHERE false) AS metadata;")" = 0
+test "$(psql_reader "SELECT has_table_privilege('public.orders','SELECT,INSERT,UPDATE,DELETE');")" = f
 # Must have exactly the columns needed by the AWG material reader,
 # not table-wide rights or permission to update signed receipts.
 awg_present="$(psql_admin -At -c "
