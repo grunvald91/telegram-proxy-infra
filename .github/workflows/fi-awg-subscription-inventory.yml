@@ -4,11 +4,13 @@ name: RU188 subscriber worker and FI mixed subscription inventory (read-only)
     branches: [main]
     paths:
       - nodekit/fi_awg_subscription_runtime_inventory.py
+      - nodekit/tests/test_fi_awg_subscription_runtime_inventory.py
       - .github/workflows/fi-awg-subscription-inventory.yml
   push:
     branches: [main]
     paths:
       - nodekit/fi_awg_subscription_runtime_inventory.py
+      - nodekit/tests/test_fi_awg_subscription_runtime_inventory.py
       - .github/workflows/fi-awg-subscription-inventory.yml
   workflow_dispatch:
 permissions: {contents: read}
@@ -23,6 +25,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 -m py_compile nodekit/fi_awg_subscription_runtime_inventory.py
+          python3 -m unittest discover -s nodekit/tests -p test_fi_awg_subscription_runtime_inventory.py
           python3 - <<'PY'
           import ast
           from pathlib import Path

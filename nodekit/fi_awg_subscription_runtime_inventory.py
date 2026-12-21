@@ -2,6 +2,7 @@
 """RU188 read-only native FI217 subscription inventory; never print account secrets."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
 from pathlib import Path
@@ -13,6 +14,56 @@ import sys
 WEB=Path("/opt/mnebyvpn/public/web.env")
 WORKER=Path("/root/mnebyvpn-controller/config/awg-delivery.env")
 CURRENT="eec5b86c62b6c58bdbda8735c7e75fd9f38fd859"
+ADVISORY="22b70a02dd38e1a7cb98ee0dd5b8e22a4354de11"
+# The advisory release intentionally replaces three worker modules only.
+# Keep these pins in sync with fi_awg_unified_subscription_activate.py and
+# fi_awg_probe_advisory_release.py. This audit is streamed standalone over SSH.
+CURRENT_SOURCE={
+    "apps/service/src/awg-controller-delivery-worker.ts": "ca548e7a05ede7109b9dfcb8e0a92399af37f5e2",
+    "packages/provisioning/src/awg-device-registration-worker.ts": "e3f0be01038942b4e0785e7e9b8d355480f2dbed",
+    "packages/provisioning/src/awg-in-subscription.ts": "fb617bd3886240ffe24694e028f2f2df83783581",
+    "packages/provisioning/src/awg-subscriber-material.ts": "2152b16f2f297b80c8749043f5068034c4b93e02",
+    "packages/provisioning/src/awg-trusted-ssh-delivery.ts": "516706e898f6e59599172ce3c65d9f2295a4876e",
+    "packages/provisioning/src/awg-offline-maintenance.ts": "e8829944ca4d27e1d8b8679efa681f6bb3abe373",
+    "packages/provisioning/src/awg-controller-grants.ts": "26723d9cf9b1b4a04103251ec53777fa5af9d21e",
+    "packages/provisioning/src/awg-controller-outbox.ts": "0b1c1f0906a0a11be8a1c466fa5eb173bd39906b",
+}
+ADVISORY_SOURCE={**CURRENT_SOURCE,
+    "packages/provisioning/src/awg-controller-grants.ts": "b5b6fbdbd4f7c4a8162384cebadcf87734370f87",
+    "packages/provisioning/src/awg-controller-outbox.ts": "5332712d9981802e4fa5a21d2dd70278763c97f5",
+    "packages/provisioning/src/awg-device-registration-worker.ts": "0be2822b92b6e6b255a7c6f636615128ec121e63",
+}
+
+
+def worker_source(release:Path)->str:
+    spec={
+        CURRENT:("APPROVED_20261120", CURRENT_SOURCE),
+        ADVISORY:("APPROVED_20261216_ADVISORY", ADVISORY_SOURCE),
+    }.get(release.name)
+    if spec is None:
+        return "OTHER_REVIEW_REQUIRED"
+    label,pins=spec
+    try:
+        if release.resolve(strict=True)!=release or release.stat().st_uid!=0:
+            return "OTHER_REVIEW_REQUIRED"
+        for rel,expected in pins.items():
+            path=release/rel
+            if path.resolve(strict=True)!=path:
+                return "OTHER_REVIEW_REQUIRED"
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+                meta=os.fstat(stream.fileno())
+                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid!=0 or
+                    meta.st_mode&0o077 or meta.st_nlink!=1 or not 0<meta.st_size<=100000):
+                    return "OTHER_REVIEW_REQUIRED"
+                raw=stream.read(100001)
+            if len(raw)!=meta.st_size:
+                return "OTHER_REVIEW_REQUIRED"
+            git_blob=b"blob "+str(len(raw)).encode("ascii")+bytes(1)+raw
+            if hashlib.sha1(git_blob).hexdigest()!=expected:
+                return "OTHER_REVIEW_REQUIRED"
+        return label
+    except (OSError,ValueError,RuntimeError):
+        return "OTHER_REVIEW_REQUIRED"
 
 
 def call(*argv:str)->str:
@@ -318,7 +369,7 @@ def main()->int:
                  re.fullmatch(r"[a-f0-9]{64}",seed_public) is not None)
         print("FI_AWG_SUB_WORKER_ACTIVE="+("true" if state=="active" else "false"))
         print("FI_AWG_SUB_WORKER_SOURCE="+(
-            "APPROVED_20261120" if release.name==CURRENT else "OTHER_REVIEW_REQUIRED"))
+            worker_source(release)))
         print("FI_AWG_SUB_PG_PRESENT="+(
             "yes" if (release/"node_modules/pg/package.json").is_file() else "no"))
         print("FI_AWG_SUB_WEB_RUNNING="+web_running)
