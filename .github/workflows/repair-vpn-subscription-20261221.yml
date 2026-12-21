@@ -34,7 +34,8 @@ jobs:
             grep -q '^VPN_SUBSCRIPTION_DATABASE_URL=postgresql://mnebyvpn_sub_ro:'
           echo 'subscription service uses the dedicated reader'
           db(){ docker exec -i mnebyvpn-stage-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage "$@"; }
-          state=$(db -c "SELECT has_column_privilege('mnebyvpn_sub_ro','public.orders','id','SELECT'),has_column_privilege('mnebyvpn_sub_ro','public.orders','state','SELECT'),has_table_privilege('mnebyvpn_sub_ro','public.orders','SELECT,INSERT,UPDATE,DELETE');")
+          state=$(db -c "SELECT has_column_privilege('mnebyvpn_sub_ro','public.orders','id','SELECT'),has_column_privilege('mnebyvpn_sub_ro','public.orders','state','SELECT'),has_table_privilege('mnebyvpn_sub_ro','public.orders','SELECT,INSERT,UPDATE,DELETE');" </dev/null)
+          echo 'Reader role privilege query completed'
           case "$state" in
             'f|f|f'|'t|f|f'|'f|t|f') ;;
             't|t|f') echo 'Required privileges already present; no database change'; exit 0 ;;
