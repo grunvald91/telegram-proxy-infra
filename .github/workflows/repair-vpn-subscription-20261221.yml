@@ -1,4 +1,4 @@
-name: Classify Finland startup failures
+name: Full read-only Finland incident audit
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -31,21 +31,52 @@ jobs:
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
           opts=(-o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 -o ClearAllForwardings=yes -o ForwardAgent=no -o UpdateHostKeys=no)
           ru() { SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 "$@"; }
-          ru 'bash -se' <<'RU'
-          unit=mnebyvpn-awg-delivery.service
-          printf 'RU: %s\n' "$unit"
-          journalctl --no-pager -u "$unit" -n 100 -o cat 2>/dev/null | grep -Eio 'start request repeated too quickly|dependency failed|failed with result|read-only file system|no space left on device|cannot find module|module_not_found|err_module_not_found|permission denied|operation not permitted|no such file or directory|address already in use|connection refused|connection timed out|cannot open tun|cannot find device|unable to access interface|result .{0,2}exit-code|protocol not supported|unknown device type|resource temporarily unavailable|invalid argument|network is unreachable|out of memory|password authentication failed|certificate has expired|error code [0-9]{1,3}|failed to parse|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|ENOSPC|SQLSTATE [0-9A-Z]{5}' | sort | uniq -c || true
-          RU
           pin="$RUNNER_TEMP/fi-known"
           ru 'test -f /root/mnebyvpn-controller/fi-known_hosts; test ! -L /root/mnebyvpn-controller/fi-known_hosts; test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = "0:600"; cat /root/mnebyvpn-controller/fi-known_hosts' > "$pin"
           test "$(wc -l < "$pin")" -eq 1
           grep -Eq '^fi\.mnebyvpn\.site ssh-ed25519 [A-Za-z0-9+/=]+$' "$pin"
           SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" -o HostKeyAlias=fi.mnebyvpn.site -o UserKnownHostsFile="$pin" root@217.11.167.91 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          echo '=== SYSTEM ==='
+          date -u '+utc=%FT%TZ'
+          uname -sr
+          uptime
+          df -P / | tail -1
+          free -m | sed -n '1,2p'
+          printf 'inode-use='; df -Pi / | awk 'NR==2 {print $5}'
+          printf 'root-boot='; uptime -s
+          printf 'systemd='; systemctl is-system-running || true
+          echo '=== SERVICE STATES ==='
+          systemctl list-units --all --type=service --no-legend --plain --no-pager | awk '$1 ~ /nginx|dns|proxy|xray|awg|mneby|postgres|docker|ssh|firewall|netfilter|nftables/ { print $1,$2,$3,$4 }'
+          systemctl --failed --no-legend --plain --no-pager | awk '{print $1,$2,$3,$4}'
+          echo '=== LISTENING PORTS ==='
+          ss -H -lntu | awk '{print $1,$5}' | sort -u
+          echo '=== SERVICE INTERFACES ==='
+          ip -br link show | awk '{print $1,$2}'
+          test -c /dev/net/tun && echo 'tun present' || true
+          echo '=== CONTAINERS ==='
+          if command -v docker >/dev/null; then timeout 8s docker ps -a --format '{{.Names}} {{.Status}}' || true; fi
+          echo '=== AWG EVENTS DECEMBER 18 ==='
           for unit in mnebyvpn-nodekit-awg@fi-test-01.service mnebyvpn-nodekit-awg-watchdog@fi-test-01.service mnebyvpn-nodekit-awg-egress@fi-test-01.service; do
             printf '%s\n' "$unit"
+            journalctl -u "$unit" --no-pager --since '2026-12-18 06:35 UTC' --until '2026-12-18 07:10 UTC' -o cat | grep -Eio 'stopping|stopped|starting|started|failed|exit-code|signal=TERM|removed|deactivat(ed|ing)|dependency failed|reboot|shutdown' | sort | uniq -c || true
             systemctl show -p ActiveEnterTimestamp -p InactiveEnterTimestamp -p Result -p ExecMainStatus "$unit"
-            journalctl --no-pager -u "$unit" -n 100 -o cat 2>/dev/null | grep -Eio 'start request repeated too quickly|dependency failed|failed with result|read-only file system|no space left on device|cannot find module|module_not_found|err_module_not_found|permission denied|operation not permitted|no such file or directory|address already in use|connection refused|connection timed out|cannot open tun|cannot find device|unable to access interface|result .{0,2}exit-code|protocol not supported|unknown device type|resource temporarily unavailable|invalid argument|network is unreachable|out of memory|password authentication failed|certificate has expired|error code [0-9]{1,3}|failed to parse|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|ENOSPC|SQLSTATE [0-9A-Z]{5}' | sort | uniq -c || true
           done
-          if test -c /dev/net/tun; then echo 'tun-device=present'; else echo 'tun-device=missing'; fi
-          printf 'boot='; uptime -s
+          echo '=== SSH ACCESS COUNTS ==='
+          journalctl -u ssh -u sshd --since '2026-12-15 00:00 UTC' --no-pager -o short-iso | awk '
+            /Accepted (publickey|password)/ { day=substr($1,1,10); n[day]++; if ($0 ~ / for root /) root[day]++; if ($0 ~ / from 45[.]128[.]206[.]69 /) flagged[day]++ }
+            END { for (day in n) printf "%s accepted=%d root=%d incident_ip=%d\n",day,n[day],root[day],flagged[day] }' | sort || true
+          echo '=== PERSISTENCE AND RECENT CHANGE SIGNALS ==='
+          for f in /root/.ssh/authorized_keys /etc/crontab /etc/rc.local /etc/ld.so.preload; do
+            if test -e "$f" || test -L "$f"; then stat -c '%n %F changed=%z' -- "$f"; fi
+          done
+          for d in /etc/ssh /etc/systemd/system /etc/cron.d /usr/local/bin /opt/mnebyvpn-nodekit; do
+            if test -d "$d"; then printf '%s recent_file_or_symlink_count=' "$d"; find "$d" -xdev \( -type f -o -type l \) -newerct '2026-12-15 00:00 UTC' -printf '.' | wc -c; fi
+          done
+          if test -f /root/.ssh/authorized_keys; then awk '!/^[[:space:]]*(#|$)/ {n++} END {print "root_key_entries=" n+0}' /root/.ssh/authorized_keys; fi
+          if command -v dpkg >/dev/null; then
+            printf 'package_verification_entries='
+            (timeout 25s dpkg -V openssh-server systemd sudo nginx 2>/dev/null || true) | wc -l
+          fi
+          echo '=== READ_ONLY_COMPLETE ==='
           REMOTE
