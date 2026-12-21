@@ -1,4 +1,4 @@
-name: FI persistent network ownership check (read-only)
+name: FI duplicate ifupdown boot configuration repair
 "on":
   push:
     branches: [diag/fi-tls-phases-20261221]
@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Verify which persistent network configuration owns eth0
+      - name: Remove exact duplicate eth0 legacy stanza with backup and no network restart
         env:
           RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
@@ -48,25 +48,94 @@ jobs:
           raw = base64.b64decode(key, validate=True)
           assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
           PY
-          fi_node "python3 -" <<'PY_NETWORK'
-          import subprocess,re
+          fi_node "python3 -" <<'PY_REPAIR'
+          import os,re,stat,subprocess,tempfile
           from pathlib import Path
-          def cmd(*args):
-              return subprocess.run(args,capture_output=True,text=True,timeout=10).stdout.strip()
-          for line in cmd("networkctl","status","eth0","--no-pager","--full").splitlines():
-              if re.match(r"^\s*(State|Online state|Network File|Link File|Activation Policy|Required For Online):",line):
-                  print(line.strip())
-          for root in ("/etc/netplan","/etc/systemd/network","/run/systemd/network","/usr/lib/systemd/network"):
-              paths=sorted(Path(root).glob("*.yaml"))+sorted(Path(root).glob("*.network"))
-              for path in paths:
-                  if path.is_file():print("NETWORK_CONFIG",root,path.name)
-          print("NETPLAN_GENERATOR",Path("/usr/lib/systemd/system-generators/netplan").is_file() or Path("/lib/systemd/system-generators/netplan").is_file())
-          for unit in ("networking.service","ifup@eth0.service"):
-              for line in cmd("journalctl","-b","-u",unit,"--no-pager","-o","cat","-n","80").splitlines():
-                  if re.search(r"ifup:|RTNETLINK answers:|Error:|Cannot|failed|already|Skipping|gateway",line,re.I):
-                      # Network service diagnostics only; redact addresses and long tokens.
-                      line=re.sub(r"(?<![\w])(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?","[ip]",line)
-                      line=re.sub(r"[A-Fa-f0-9:]{12,}","[address]",line)
-                      line=re.sub(r"[A-Za-z0-9+/=_-]{40,}","[redacted]",line)
-                      print("BOOT_NETWORK_LOG",unit,line[:250])
-          PY_NETWORK
+          import json
+          
+          def get(*args):
+              return subprocess.check_output(args,text=True,timeout=10).strip()
+          def need(condition,message):
+              if not condition:raise RuntimeError(message)
+          def live():
+              links=json.loads(get("ip","-j","-4","addr","show","dev","eth0"))
+              routes=json.loads(get("ip","-j","-4","route","show","default"))
+              return ([{"ifname":item["ifname"],"addr_info":[{k:row[k] for k in ("family","local","prefixlen") if k in row} for row in item.get("addr_info",[])]} for item in links],[{k:route[k] for k in ("dst","gateway","dev","protocol","metric","prefsrc") if k in route} for route in routes])
+          p=Path("/etc/network/interfaces")
+          netplan=Path("/etc/netplan/50-cloud-init.yaml")
+          before=live()
+          need(bool(before[0]) and bool(before[1]),"live_ipv4_route_missing")
+          need("Network File: /run/systemd/network/10-netplan-ens3.network" in get("networkctl","status","eth0","--no-pager","--full"),"netplan_does_not_own_eth0")
+          need(netplan.is_file() and not netplan.is_symlink() and netplan.stat().st_uid==0,"persistent_netplan_missing")
+          need("active"==get("systemctl","is-active","systemd-networkd.service"),"networkd_not_active")
+          need(Path("/usr/lib/systemd/system-generators/netplan").is_file() or Path("/lib/systemd/system-generators/netplan").is_file(),"netplan_generator_missing")
+          original=p.read_bytes()
+          meta=p.lstat()
+          need(stat.S_ISREG(meta.st_mode) and meta.st_uid==0 and meta.st_nlink==1 and len(original)<16384,"interfaces_not_regular_root_file")
+          lines=original.decode("utf8").splitlines(keepends=True)
+          auto=[i for i,l in enumerate(lines) if re.fullmatch(r"[ \t]*auto[ \t]+eth0[ \t]*(?:#.*)?\n?",l)]
+          iface=[i for i,l in enumerate(lines) if re.fullmatch(r"[ \t]*iface[ \t]+eth0[ \t]+inet[ \t]+static[ \t]*(?:#.*)?\n?",l)]
+          if not auto and not iface:
+              need("eth0" not in get("ifquery","--list").split(),"ifupdown_eth0_still_present")
+              print("FI_NETWORK_LEGACY_DUPLICATE_ALREADY_REMOVED=true")
+              raise SystemExit(0)
+          need(len(auto)==len(iface)==1,"unexpected_legacy_eth0_structure")
+          first=iface[0]
+          last=first+1
+          while last<len(lines) and (not lines[last].strip() or lines[last].lstrip().startswith("#") or lines[last][0].isspace()):
+              last+=1
+          # Only discard standard duplicate IPv4 directives. Do not remove hooks or
+          # unknown provider-specific routing, custom scripts, or other interfaces.
+          allowed={"address","netmask","gateway","broadcast","network","dns-nameservers","dns-search","dns-domain"}
+          settings={}
+          for line in lines[first+1:last]:
+              fields=line.strip().split()
+              if not fields or fields[0].startswith("#"):continue
+              need(fields[0] in allowed and len(fields)>1 and fields[0] not in settings,"unexpected_legacy_eth0_directive")
+              settings[fields[0]]=fields[1:]
+          need("address" in settings and "gateway" in settings,"legacy_address_or_gateway_missing")
+          import ipaddress
+          legacy_ip=str(ipaddress.ip_interface(settings["address"][0]).ip)
+          addresses={row["local"] for item in before[0] for row in item.get("addr_info",[]) if row.get("family")=="inet"}
+          gateways={route.get("gateway") for route in before[1] if route.get("dev")=="eth0"}
+          need(legacy_ip in addresses and settings["gateway"][0] in gateways,"legacy_and_live_route_mismatch")
+          for candidate in Path("/etc/network/interfaces.d").glob("*"):
+              if candidate.is_file():
+                  need(not re.search(r"^\s*(?:auto|allow-hotplug|iface)\s+.*\beth0\b",candidate.read_text(),re.M),"another_eth0_ifupdown_config")
+          remove={auto[0],*range(first,last)}
+          # Preserve standalone comments and blank lines, including comments following the stanza.
+          updated="".join(l for i,l in enumerate(lines) if i not in remove or not l.strip() or l.lstrip().startswith("#")).encode()
+          need(updated!=original and b"iface lo inet loopback" in updated,"unexpected_render")
+          backup=Path("/var/backups/mnebyvpn-fi-interfaces.before-netplan-dedup-20261221")
+          if backup.exists() or backup.is_symlink():
+              need(not backup.is_symlink() and backup.read_bytes()==original and backup.stat().st_uid==0 and stat.S_IMODE(backup.stat().st_mode)==0o600,"backup_conflict")
+          else:
+              fd=os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+              with os.fdopen(fd,"wb") as stream:
+                  stream.write(original);stream.flush();os.fsync(stream.fileno())
+          def write(data):
+              fd,name=tempfile.mkstemp(prefix=".interfaces-mnebyvpn-",dir=p.parent)
+              try:
+                  with os.fdopen(fd,"wb") as stream:
+                      os.fchmod(stream.fileno(),stat.S_IMODE(meta.st_mode))
+                      os.fchown(stream.fileno(),meta.st_uid,meta.st_gid)
+                      stream.write(data);stream.flush();os.fsync(stream.fileno())
+                  os.replace(name,p)
+              finally:
+                  if os.path.exists(name):os.unlink(name)
+          need(p.read_bytes()==original,"concurrent_config_change")
+          write(updated)
+          try:
+              need("eth0" not in get("ifquery","--list").split(),"duplicate_ifquery_eth0")
+              need("lo" in get("ifquery","--list").split(),"loopback_removed")
+              need(live()==before,"live_ip_or_route_changed")
+              need("State: routable (configured)" in get("networkctl","status","eth0","--no-pager","--full"),"networkd_not_routable")
+          except BaseException:
+              write(original)
+              print("FI_NETWORK_LEGACY_CONFIG_ROLLBACK=true")
+              raise
+          print("FI_NETWORK_LEGACY_DUPLICATE_REMOVED=true")
+          print("FI_NETWORK_BACKUP_SAVED=true")
+          print("FI_NETWORK_LIVE_ROUTE_UNCHANGED=true")
+          print("FI_NETWORK_NO_RESTART=true")
+          PY_REPAIR
