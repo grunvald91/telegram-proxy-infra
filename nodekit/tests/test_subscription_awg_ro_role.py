@@ -31,6 +31,13 @@ class SubscriptionRoleSecurity(unittest.TestCase):
         self.assertNotRegex(source,re.compile(r"GRANT (ALL|INSERT|UPDATE|DELETE)\b"))
         self.assertNotIn("ALTER SYSTEM",source)
 
+    def test_old_subscription_lookup_can_read_only_order_metadata(self):
+        source=SCRIPT.read_text()
+        self.assertIn("GRANT SELECT (id,state) ON public.orders TO mnebyvpn_sub_ro;",source)
+        self.assertIn("SELECT o.id,o.state FROM public.orders o WHERE false",source)
+        self.assertIn("has_table_privilege('public.orders','SELECT,INSERT,UPDATE,DELETE')",source)
+        self.assertNotRegex(source,r"GRANT SELECT (?:ON TABLE|ON) public\.orders\b")
+
     def test_existing_credentials_never_follow_symlinks_or_foreign_owners(self):
         source=SCRIPT.read_text()
         self.assertIn('[[ -e "$DEST" || -L "$DEST" ]]',source)
