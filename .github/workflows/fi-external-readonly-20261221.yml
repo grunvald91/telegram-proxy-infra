@@ -1,4 +1,4 @@
-name: Verify Finland Smart DNS public egress
+name: Verify Finland DNS-over-TLS and HTTPS egress
 on:
   push:
     branches: [repair/vpn-subscription-20261221]
@@ -16,3 +16,31 @@ jobs:
           persist-credentials: false
       - name: Run existing destination egress check on own Finland ingress
         run: python3 scripts/mnebydns_destination_egress.py --ingress 217.11.167.91 --exit-ip 217.11.167.91 --country FI
+      - name: Check one synthetic DNS query over verified TLS
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import socket,ssl,struct
+          addr='217.11.167.91'
+          names=('fi.mnebyvpn.site','dns.mnebyvpn.site','fi.dns.mnebyvpn.site','fi.mnebydns.site')
+          ctx=ssl.create_default_context()
+          dns=bytes.fromhex('193A01000001000000000000')+b'\x07example\x03com\x00\x00\x01\x00\x01'
+          for name in names:
+            try:
+              with socket.create_connection((addr,853),timeout=4) as raw:
+                with ctx.wrap_socket(raw,server_hostname=name) as sock:
+                  sock.sendall(struct.pack('!H',len(dns))+dns)
+                  with sock.makefile('rb') as f:
+                    n=struct.unpack('!H',f.read(2))[0]
+                    data=f.read(n)
+                  if len(data)<12: raise ValueError('SHORT_RESPONSE')
+                  id_,flags,q,a,_,_=struct.unpack_from('!6H',data)
+                  if id_!=0x193a or not flags&0x8000 or flags&15 or a<1:
+                    raise ValueError('DNS_NO_ANSWER')
+                  print('DOT',name,'verified_tls_and_dns_answer')
+                  break
+            except (OSError,ValueError,struct.error) as exc:
+              print('DOT',name,'unverified',type(exc).__name__)
+          else:
+            raise SystemExit(1)
+          PY
