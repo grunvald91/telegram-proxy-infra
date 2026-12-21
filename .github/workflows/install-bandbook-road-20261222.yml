@@ -1,0 +1,101 @@
+name: Install standalone delivery page on BandBook
+on:
+  push:
+    branches: [ops/bandbook-road-static-20261222]
+    paths: [.github/workflows/install-bandbook-road-20261222.yml]
+permissions:
+  contents: read
+concurrency: bandbook-road-static
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 248ea44984b75bf2c01c593d1ff84ae50d9f1cf9
+          persist-credentials: false
+      - name: Fetch and verify exact published route assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/road"
+          cd "$RUNNER_TEMP/road"
+          for file in index.html style.css app.js; do
+            curl --fail --silent --show-error --max-time 20 "https://routes-grunwald.maltedpatio16.chatgpt.site/$file" --output "$file"
+          done
+          sha256sum -c <<'HASH'
+          0a0908d625de0075a7ed0fa60073092846f5ac8d2f4111ef6da3c689498d0a83  index.html
+          a564a5b88cfb692f1eeda843c5b229407cb96b59988cec184cd5f4c68882ad76  style.css
+          61df90b5c7edb6dd81d9cf0f57faa3954fa0472c3f123ec8642a4b8e5f5fe910  app.js
+          HASH
+          python3 - <<'PY'
+          from pathlib import Path
+          html = Path('index.html').read_text()
+          css = Path('style.css').read_text()
+          js = Path('app.js').read_text()
+          assert '</script' not in js.lower()
+          assert '</style' not in css.lower()
+          assert 'noindex,nofollow' in html
+          html = html.replace('<link rel="stylesheet" href="style.css">', '<style>'+css+'</style>')
+          html = html.replace('<script defer src="app.js"></script>', '')
+          html = html.replace('</body>', '<script>'+js+'</script></body>')
+          Path('road.html').write_text('<!-- bandbook-road-managed-v1 -->\n'+html)
+          PY
+      - name: Install only road.html and verify BandBook TLS
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq sshpass; }
+          pin="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+          src="$RUNNER_TEMP/road/road.html"
+          digest="$(sha256sum "$src" | cut -d' ' -f1)"
+          export REMOTE_COMMAND="$(cat <<'REMOTE'
+          set -euo pipefail
+          digest="$1"
+          test "$(realpath /var/www/bandbook)" = /var/www/bandbook
+          test -f /var/www/bandbook/index.html
+          curl --silent --show-error --fail --max-time 12 --resolve bandbook.site:4443:127.0.0.1 https://bandbook.site:4443/ -o /dev/null
+          cd /var/www/bandbook
+          test ! -L road.html
+          if test -e road.html; then
+            test -f road.html
+            grep -q '^<!-- bandbook-road-managed-v1 -->$' road.html
+            existed=yes
+          else
+            existed=no
+          fi
+          tmp="$(mktemp .road-incoming.XXXXXXXX)"
+          got="$(mktemp)"
+          backup=""
+          cleanup() {
+            rm -f -- "$tmp" "$got"
+            if test -n "$backup"; then rm -f -- "$backup"; fi
+          }
+          trap cleanup EXIT
+          cat >"$tmp"
+          printf '%s  %s\n' "$digest" "$tmp" | sha256sum -c --status
+          grep -q '^<!-- bandbook-road-managed-v1 -->$' "$tmp"
+          chmod 0644 "$tmp"
+          if test "$existed" = yes; then backup="$(mktemp .road-backup.XXXXXXXX)"; cp -p road.html "$backup"; fi
+          mv -Tf -- "$tmp" road.html
+          if ! curl --silent --show-error --fail --max-time 12 --resolve bandbook.site:4443:127.0.0.1 https://bandbook.site:4443/road.html -o "$got" || ! printf '%s  %s\n' "$digest" "$got" | sha256sum -c --status; then
+            if test "$existed" = yes; then mv -Tf -- "$backup" road.html; else rm -f -- road.html; fi
+            echo "BandBook origin verification failed; only the route file was rolled back." >&2
+            exit 1
+          fi
+          echo "BANDBOOK_ORIGIN_ROAD_BYTES_VERIFIED=YES"
+          REMOTE
+          )"
+          printf -v remote_safe '%q' "$REMOTE_COMMAND"
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$pin" -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 \
+            root@188.120.254.223 "bash -c $remote_safe bash $digest" <"$src"
+          unset SSHPASS
+          got="$RUNNER_TEMP/road/public-check"
+          curl --silent --show-error --fail --max-time 20 https://bandbook.site/road.html -o "$got"
+          printf '%s  %s\n' "$digest" "$got" | sha256sum -c --status
+          echo "BANDBOOK_PUBLIC_ROAD_BYTES_VERIFIED=YES"
