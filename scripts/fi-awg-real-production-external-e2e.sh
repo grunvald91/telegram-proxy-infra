@@ -173,6 +173,9 @@ file=root/'awge2e0.conf';file.write_text('\n'.join(lines));file.chmod(0o600)
 PY
 sudo env PATH="$ext:/usr/sbin:/usr/bin:/sbin:/bin" WG_QUICK_USERSPACE_IMPLEMENTATION="$ext/amneziawg-go" "$ext/awg-quick" up "$work/$iface.conf" >/dev/null
 client_up=yes
+# Confirm the AWG client actually resolved the advertised ingress.
+[[ "$(sudo "$ext/awg" show "$iface" endpoints | awk 'NF==2 {print $2;exit}')" == 188.120.254.223:51821 ]]
+echo 'FI_AWG_PUBLIC_ENDPOINT_SELECTED=PASS'
 sudo ip route add 10.73.91.1/32 dev "$iface"
 sudo ip route add "$echo_ip/32" dev "$iface"
 sudo ping -I "$iface" -n -c 3 -W 4 10.73.91.1 >/dev/null
