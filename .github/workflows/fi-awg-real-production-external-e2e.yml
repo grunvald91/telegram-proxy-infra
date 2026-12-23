@@ -40,6 +40,8 @@ jobs:
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_production_policy.py' -v
           bash -n scripts/fi-awg-real-production-external-e2e.sh
           bash -n scripts/fi-awg-ru188-udp-ingress.sh
+          sed -n "/root@188\\.120\\.254\\.223 'bash -se' <<'RU'/,/^RU$/p" scripts/fi-awg-ru188-udp-ingress.sh | sed '1d;$d' | bash -n
+          grep -Fq 'FI_AWG_PUBLIC_ENDPOINT_SELECTED=PASS' scripts/fi-awg-real-production-external-e2e.sh
           grep -Fq 'FI_AWG_PUBLIC_ENDPOINT_DNS=PASS' scripts/fi-awg-real-production-external-e2e.sh
           grep -Fq "'Endpoint = '+m['hostname']+':'+str(m['port'])" scripts/fi-awg-real-production-external-e2e.sh
           if grep -Fq 'Endpoint = 217.11.167.91:51821' scripts/fi-awg-real-production-external-e2e.sh; then exit 2; fi
