@@ -1,0 +1,87 @@
+name: FI subscriber runtime reconciliation (read-only)
+"on":
+  push:
+    branches: [diag/fi-subscriber-runtime-20261223]
+    paths: [.github/workflows/fi-subscriber-runtime.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compare public peer bindings and aggregate recent handshakes
+        env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]]
+          work=$(mktemp -d "$RUNNER_TEMP/fi-public-https.XXXXXXXX")
+          common=(-F /dev/null -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+            -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no
+            -o ClearAllForwardings=yes -o ControlMaster=no -o PubkeyAuthentication=no
+            -o PreferredAuthentications=password -o ConnectTimeout=12 -o LogLevel=ERROR)
+          fi_opts=("${common[@]}" -o "UserKnownHostsFile=$work/fi-known" -o HostKeyAlias=fi.mnebyvpn.site)
+          fi_node() { SSHPASS="$FI_PASSWORD" sshpass -e ssh -T "${fi_opts[@]}" root@217.11.167.91 "$@"; }
+          trap 'rm -rf -- "$work"' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T "${common[@]}" -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 \
+            'p=/root/mnebyvpn-controller/fi-known_hosts; test -f "$p" && test ! -L "$p" && test "$(stat -c %u:%a "$p")" = 0:600 && cat "$p"' > "$work/fi-known"
+          python3 - "$work/fi-known" <<'PY'
+          import base64
+          from pathlib import Path
+          import sys
+          
+          data = Path(sys.argv[1]).read_bytes()
+          assert len(data) < 512 and data.count(b"\n") == 1 and data.endswith(b"\n")
+          name, kind, key = data.decode("ascii").strip().split()
+          assert (name, kind) == ("fi.mnebyvpn.site", "ssh-ed25519")
+          raw = base64.b64decode(key, validate=True)
+          assert len(raw) == 51 and raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+          PY
+          python3 - <<'PY'
+          import socket
+          ips={x[4][0] for x in socket.getaddrinfo('fi.mnebyvpn.site',51821,type=socket.SOCK_DGRAM)}
+          print('FI_DNS_V4_MATCH', '217.11.167.91' in ips, 'OTHER_RECORDS',len(ips-{'217.11.167.91'}))
+          PY
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T "${common[@]}" -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 'docker exec -i mnebyvpn-stage-postgres psql -X -qAt -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage' > "$work/expected" <<'SQL'
+          BEGIN READ ONLY;
+          SELECT encode(sha256(convert_to(p.server_public_key,'UTF8')),'hex'),encode(sha256(convert_to(a.peer_public_key||'|'||host(a.client_ipv4)||'/32','UTF8')),'hex')
+          FROM public.vpn_awg_peer_allocations a JOIN public.vpn_awg_node_pools p USING(node_id)
+          JOIN public.entitlements e ON e.id=a.entitlement_id
+          WHERE a.node_id='fi-test-01' AND a.state='applied' AND a.expires_at>now() AND e.expires_at>now();
+          COMMIT;
+          SQL
+          fi_node 'python3 -' > "$work/actual" <<'PY'
+          import time,subprocess,hashlib
+          def read(field):
+              return subprocess.check_output(['/opt/mnebyvpn-amneziawg/awg','show','awg0',field],text=True,timeout=8).strip()
+          def digest(s):return hashlib.sha256(s.encode()).hexdigest()
+          print(digest(read('public-key')),int(read('listen-port'))==51821)
+          hs={k:int(t) for k,t in (s.split() for s in read('latest-handshakes').splitlines())}
+          for row in read('allowed-ips').splitlines():
+              k,ip=row.split(maxsplit=1)
+              t=hs.get(k,0)
+              print(digest(k+'|'+ip),int(time.time()-t) if t else -1)
+          PY
+          python3 - "$work" <<'PY'
+          from pathlib import Path
+          import sys
+          w=Path(sys.argv[1])
+          expected=[s.split('|') for s in (w/'expected').read_text().splitlines()]
+          head,*rows=(w/'actual').read_text().splitlines()
+          server,port=head.split()
+          actual={k:int(t) for k,t in (r.split() for r in rows)}
+          ages=[actual[k] for s,k in expected if k in actual]
+          print('FI_PORT_MATCH',port,'EXPECTED',len(expected),'SERVER_MATCH',sum(s==server for s,k in expected),'BINDINGS_MATCH',len(ages))
+          print('FI_HANDSHAKES_SINCE_START',sum(t>=0 for t in ages),'LAST_15M',sum(0<=t<=900 for t in ages),'LAST_2H',sum(0<=t<=7200 for t in ages))
+          PY
