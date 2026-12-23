@@ -37,6 +37,9 @@ jobs:
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py' -v
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_production_policy.py' -v
           bash -n scripts/fi-awg-real-production-external-e2e.sh
+          grep -Fq 'FI_AWG_PUBLIC_ENDPOINT_DNS=PASS' scripts/fi-awg-real-production-external-e2e.sh
+          grep -Fq "'Endpoint = '+m['hostname']+':'+str(m['port'])" scripts/fi-awg-real-production-external-e2e.sh
+          if grep -Fq 'Endpoint = 217.11.167.91:51821' scripts/fi-awg-real-production-external-e2e.sh; then exit 2; fi
           grep -q 'FI_AWG_LIVE_E2E_REVOKE=PASS' scripts/fi-awg-real-production-external-e2e.sh
           grep -q 'FI_AWG_LIVE_E2E_SYNTHETIC_SLOT=NO_CUSTOMER_ALLOCATION' scripts/fi-awg-real-production-external-e2e.sh
           grep -q -- '--mode fi-prune-stale' scripts/fi-awg-real-production-external-e2e.sh
