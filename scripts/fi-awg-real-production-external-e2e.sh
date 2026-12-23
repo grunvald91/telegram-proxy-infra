@@ -147,6 +147,15 @@ grant_applied=yes
 echo 'FI_AWG_LIVE_E2E_SIGNED_GRANT=PASS'
 echo_ip=$(getent ahostsv4 api.ipify.org | awk '/STREAM/ {print $1;exit}')
 [[ "$echo_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
+# Resolve exactly the customer-visible endpoint; no direct-IP fallback.
+python3 - <<'PY_DNS'
+import socket
+endpoint = 'fi.mnebyvpn.site'
+addresses = {r[4][0] for r in socket.getaddrinfo(endpoint, 51821, type=socket.SOCK_DGRAM)}
+if addresses != {'188.120.254.223'}:
+    raise SystemExit('FI_AWG_PUBLIC_ENDPOINT_DNS_MISMATCH')
+print('FI_AWG_PUBLIC_ENDPOINT_DNS=PASS')
+PY_DNS
 export FI_E2E_WORK="$work" FI_E2E_ECHO="$echo_ip"
 python3 - <<'PY'
 import json,pathlib,os
@@ -157,7 +166,7 @@ lines=['[Interface]','Address = 10.73.91.253/32','PrivateKey = '+key,
 'ListenPort = 0','MTU = 1280','Table = off','Jc = 0','Jmin = 0','Jmax = 0',
 'S1 = 16','S2 = 16','S3 = 16','S4 = 16','H1 = 1','H2 = 2','H3 = 3','H4 = 4',
 'HeaderProtectionKey = '+m['headerKey'],'RandomTrailers = on','DisableCookies = off','',
-'[Peer]','PublicKey = '+m['serverPublicKey'],'Endpoint = 217.11.167.91:51821',
+'[Peer]','PublicKey = '+m['serverPublicKey'],'Endpoint = '+m['hostname']+':'+str(m['port']),
 'AllowedIPs = 10.73.91.1/32, '+os.environ['FI_E2E_ECHO']+'/32',
 'PersistentKeepalive = 10','']
 file=root/'awge2e0.conf';file.write_text('\n'.join(lines));file.chmod(0o600)
