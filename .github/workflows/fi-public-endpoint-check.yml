@@ -1,0 +1,26 @@
+name: FI public endpoint DNS verification
+on:
+  push:
+    branches: [diag/fi-subscriber-runtime-20261223]
+    paths: [.github/workflows/fi-public-endpoint-check.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare public DNS answers with deployed FI address
+        run: |
+          set -eu
+          host=fi.mnebyvpn.site
+          for resolver in system 1.1.1.1 8.8.8.8 $(dig +short NS mnebyvpn.site); do
+            echo FI_RESOLVER="$resolver"
+            for kind in A AAAA; do
+              opts=()
+              if [[ "$resolver" != system ]]; then opts=("@$resolver"); fi
+              dig +time=3 +tries=1 "${opts[@]}" "$host" "$kind" +noall +answer || true
+            done
+          done
+          for url in https://dns.google/resolve https://cloudflare-dns.com/dns-query; do
+            curl -fsS --max-time 8 -H 'accept: application/dns-json' "$url?name=$host&type=A" | jq -c '{Status,Answer}' || true
+          done
