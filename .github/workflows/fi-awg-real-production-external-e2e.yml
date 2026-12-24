@@ -18,6 +18,11 @@ name: FI217 production AWG signed 30-minute live external health and pool proof
       - scripts/fi-awg-ru188-udp-ingress.sh
       - .github/workflows/fi-awg-real-production-external-e2e.yml
   workflow_dispatch:
+    inputs:
+      reconcile_ingress:
+        description: Explicitly reconcile RU188 UDP ingress before isolated test
+        type: boolean
+        default: false
   schedule:
     - cron: '*/30 * * * *'
 permissions: {contents: read}
@@ -49,7 +54,7 @@ jobs:
           grep -q 'FI_AWG_LIVE_E2E_SYNTHETIC_SLOT=NO_CUSTOMER_ALLOCATION' scripts/fi-awg-real-production-external-e2e.sh
           grep -q -- '--mode fi-prune-stale' scripts/fi-awg-real-production-external-e2e.sh
           grep -q 'FI_AWG_LIVE_E2E_CUSTOMER_PEERS_PRESERVED=PASS' scripts/fi-awg-real-production-external-e2e.sh
-          grep -q 'FI_AWG_LIVE_E2E_CUSTOMER_PEERS_PRESERVED=PASS' scripts/fi-awg-real-production-external-e2e.sh
+          grep -q 'FI_AWG_E2E_FAILED_STAGE=' scripts/fi-awg-real-production-external-e2e.sh
           grep -q 'FI_AWG_LIVE_E2E_POOL_FRESH=PASS' scripts/fi-awg-real-production-external-e2e.sh
   live-fi:
     needs: offline
@@ -88,7 +93,7 @@ jobs:
           install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/awgbin/awg-quick"
           chmod 0755 "$RUNNER_TEMP/awgbin/amneziawg-go"
       - name: Reconcile persistent RU188 Finland UDP ingress
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.reconcile_ingress == true
         shell: bash
         run: |
           bash scripts/fi-awg-ru188-udp-ingress.sh
