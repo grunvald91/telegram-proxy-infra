@@ -160,7 +160,7 @@ ru "chmod 0600 '$ru_dir/'*.py"
 stage=fi_stage_permissions
 fi_node "chmod 0600 '$fi_dir/'*.py"
 stage=fi_services_and_slot
-fi_node 'systemctl is-active --quiet mnebyvpn-nodekit-awg@fi-test-01.service && systemctl is-active --quiet mnebyvpn-nodekit-awg-watchdog@fi-test-01.service && systemctl is-active --quiet mnebyvpn-nodekit-awg-egress@fi-test-01.service && ! /opt/mnebyvpn-amneziawg/awg show awg0 allowed-ips | grep -Fq "10.73.91.253/32"'
+fi_node 'systemctl is-active --quiet mnebyvpn-nodekit-awg@fi-test-01.service && systemctl is-active --quiet mnebyvpn-nodekit-awg-watchdog@fi-test-01.service && systemctl is-active --quiet mnebyvpn-nodekit-awg-egress@fi-test-01.service && ips=$(/opt/mnebyvpn-amneziawg/awg show awg0 allowed-ips) && ! printf "%s\n" "$ips" | grep -Fq "10.73.91.253/32"'
 stage=ru_release_state
 ru 'value=$(docker exec mnebyvpn-stage-postgres psql -AtX -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage -c "SELECT enabled::text FROM public.vpn_release_flags WHERE feature='\''vpn_awg_clients'\''"); test "$value" = true -o "$value" = false'
 # Prevent a reserved synthetic address from ever colliding with a paying
@@ -251,7 +251,7 @@ echo 'FI_AWG_LIVE_E2E_ENCRYPTED_BYTES=PASS'
 stage=fi_signed_revoke
 revoke
 [[ "$revoke_applied" == yes ]] || exit 2
-fi_node '! /opt/mnebyvpn-amneziawg/awg show awg0 allowed-ips | grep -Fq "10.73.91.253/32"'
+fi_node 'ips=$(/opt/mnebyvpn-amneziawg/awg show awg0 allowed-ips) && ! printf "%s\n" "$ips" | grep -Fq "10.73.91.253/32"'
 echo 'FI_AWG_LIVE_E2E_REVOKE=PASS'
 stage=proof_prepare
 python3 - "$work" <<'PY'
