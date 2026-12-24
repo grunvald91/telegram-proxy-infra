@@ -207,8 +207,8 @@ echo FALSE_GREEN_AFTER_PROOF_FAILURE
         self.assertIn('stage=fi_preserve_customer_peers\nsleep 50\nfi_node', self.script)
 
     def test_absence_proof_requires_successful_awg_read(self):
-        line=next(l for l in self.script.splitlines() if l.startswith("fi_node 'ips=$("))
-        check=line.removeprefix("fi_node '").removesuffix("'")
+        line=next(l for l in self.script.splitlines() if l.startswith("retry_read fi_revoke_slot fi_node 'ips=$("))
+        check=line.removeprefix("retry_read fi_revoke_slot fi_node '").removesuffix("'")
         check=check.replace('/opt/mnebyvpn-amneziawg/awg','fake_awg')
         failed=self.shell('fake_awg(){ return 12; }\n'+check)
         self.assertNotEqual(failed.returncode,0)
@@ -216,5 +216,33 @@ echo FALSE_GREEN_AFTER_PROOF_FAILURE
         self.assertEqual(absent.returncode,0)
         present=self.shell('fake_awg(){ printf 10.73.91.253/32; }\n'+check)
         self.assertNotEqual(present.returncode,0)
+
+    def test_connections_only_reused_in_private_per_host_socket(self):
+        for role in ('ru','fi'):
+            self.assertIn(f'ControlPath $work/{role}-control', self.script)
+            self.assertIn(f'ssh -F "$work/{role}.cfg" -O exit',self.function('close_ssh'))
+        self.assertEqual(self.script.count('ControlPersist 120'),2)
+        self.assertEqual(self.script.count('StrictHostKeyChecking yes'),2)
+        self.assertEqual(self.script.count('ClearAllForwardings yes'),2)
+        self.assertIn('mkdir -m 0700 "$work"',self.script)
+        self.assertIn("retry_read ru_release_state ru ",self.script)
+        self.assertIn("allocation_count=$(retry_read ru_synthetic_slot ru ",self.script)
+        for marker in ('stage=fi_grant_apply\ngrant_attempted=yes\nfi_node',
+                       'stage=ru_record_proof\nru '):
+            self.assertIn(marker,self.script)
+
+    def test_cleanup_without_attempted_grant_has_no_failure_or_revoke(self):
+        revoke=self.function('revoke')
+        result=self.shell(revoke+'''
+grant_attempted=no
+revoke_applied=no
+ru_dir=/run/fi-awg-real-e2e.12345678
+fi_dir=/run/fi-awg-real-e2e.87654321
+ru_put(){ echo UNEXPECTED; return 3; }
+revoke
+echo OK
+''')
+        self.assertEqual(result.returncode,0)
+        self.assertEqual(result.stdout.strip(),'OK')
 
 if __name__=="__main__":unittest.main()
