@@ -132,4 +132,89 @@ class ProductionCanaryTests(unittest.TestCase):
         with self.assertRaises(m.Blocked):
             m.verify_receipt(cmd,{"signed_command_verified":False,"active":False})
 
+
+
+class ShellCanaryFailClosedTests(unittest.TestCase):
+    script = (Path(__file__).resolve().parents[2] /
+              "scripts/fi-awg-real-production-external-e2e.sh").read_text()
+
+    def function(self, name):
+        start = self.script.index(name + "(){")
+        end = self.script.index("\n}", start) + 2
+        return self.script[start:end]
+
+    def shell(self, body):
+        import subprocess
+        return subprocess.run(['bash','-ce',body], capture_output=True, text=True, timeout=10)
+
+    def test_read_retry_discards_partial_output_and_never_retries_bad_password(self):
+        with tempfile.TemporaryDirectory() as work:
+            fn=self.function("retry_read")
+            r=self.shell(fn + f'\nwork={work!r}\n' + '''
+sleep(){ :; }
+n=0
+probe(){ n=$((n+1)); if [[ $n == 1 ]]; then printf partial; return 3; fi; printf valid; }
+retry_read ru probe
+''')
+            self.assertEqual(r.returncode,0)
+            self.assertEqual(r.stdout,'valid')
+            self.assertIn('READ_RETRY=ru rc=3',r.stderr)
+            r=self.shell(fn + f'\nwork={work!r}\n' + '''
+sleep(){ echo UNEXPECTED; }
+probe(){ return 5; }
+retry_read ru probe
+echo BAD
+''')
+            self.assertEqual(r.returncode,5)
+            self.assertNotIn('UNEXPECTED',r.stdout)
+            self.assertNotIn('BAD',r.stdout)
+
+    def test_revoke_preserves_errexit_and_aborts_before_success_marker(self):
+        with tempfile.TemporaryDirectory() as work:
+            Path(work,'request.json').write_text('{}')
+            fn=self.function('revoke')
+            common=fn+f'\nwork={work!r}\n'+'''
+grant_attempted=yes
+revoke_applied=no
+ru_dir=/run/fi-awg-real-e2e.12345678
+fi_dir=/run/fi-awg-real-e2e.87654321
+ru(){ :; }
+fi_put(){ :; }
+fi_node(){ :; }
+'''
+            fail=self.shell(common+'''
+ru_put(){ return 3; }
+revoke
+echo FALSE_GREEN
+''')
+            self.assertEqual(fail.returncode,3)
+            self.assertNotIn('FALSE_GREEN',fail.stdout)
+            success=self.shell(common+'''
+ru_put(){ :; }
+revoke
+[[ $revoke_applied == yes ]]
+[[ $- == *e* ]]
+false
+echo FALSE_GREEN_AFTER_PROOF_FAILURE
+''')
+            self.assertNotEqual(success.returncode,0)
+            self.assertNotIn('FALSE_GREEN_AFTER_PROOF_FAILURE',success.stdout)
+
+    def test_uncertain_grant_is_eligible_for_cleanup_and_stage_is_reported(self):
+        self.assertIn('stage=fi_grant_apply\ngrant_attempted=yes\nfi_node', self.script)
+        self.assertIn('FI_AWG_E2E_FAILED_STAGE=', self.function('fail_stage'))
+        self.assertIn('stage=ru_record_proof\nru ', self.script)
+        self.assertIn('stage=fi_preserve_customer_peers\nsleep 50\nfi_node', self.script)
+
+    def test_absence_proof_requires_successful_awg_read(self):
+        line=next(l for l in self.script.splitlines() if l.startswith("fi_node 'ips=$("))
+        check=line.removeprefix("fi_node '").removesuffix("'")
+        check=check.replace('/opt/mnebyvpn-amneziawg/awg','fake_awg')
+        failed=self.shell('fake_awg(){ return 12; }\n'+check)
+        self.assertNotEqual(failed.returncode,0)
+        absent=self.shell('fake_awg(){ printf other; }\n'+check)
+        self.assertEqual(absent.returncode,0)
+        present=self.shell('fake_awg(){ printf 10.73.91.253/32; }\n'+check)
+        self.assertNotEqual(present.returncode,0)
+
 if __name__=="__main__":unittest.main()
