@@ -15,8 +15,8 @@ def timestamp(v):
     try:return dt.datetime.fromtimestamp(int(v)/1000000,dt.timezone.utc).isoformat()
     except (ValueError,TypeError,OSError):return None
 PATTERNS={
- 'WG_STARTING':r'starting.*wireguard|starting.*wg-quick', 'WG_STARTED':r'finished.*wireguard|started.*wireguard',
- 'WG_STOPPING':r'stopping.*wireguard|stopping.*wg-quick', 'WG_STOPPED':r'stopped.*wireguard|deactivated successfully',
+ 'WG_STARTING':r'starting.*(?:amneziawg|wireguard)|starting.*wg-quick', 'WG_STARTED':r'finished.*(?:amneziawg|wireguard)|started.*(?:amneziawg|wireguard)',
+ 'WG_STOPPING':r'stopping.*(?:amneziawg|wireguard)|stopping.*wg-quick', 'WG_STOPPED':r'stopped.*wireguard|stopped.*amneziawg',
  'WG_FAILED':r'failed with result|failed to start|main process exited|control process exited',
  'ALREADY_EXISTS':r'file exists|already exists', 'NO_DEVICE':r'cannot find device|no such device|not a wireguard interface',
  'PERMISSION':r'operation not permitted|permission denied', 'INVALID_CONFIG':r'invalid argument|configuration parsing error|line unrecognized',
@@ -50,17 +50,30 @@ if ROLE=='TEST':
     print('OFFLINE_SELFTEST=PASS')
     sys.exit(0)
 emit('UTC',dt.datetime.now(dt.timezone.utc).isoformat())
+try:
+    btime=int(re.search(r'^btime (\d+)$',pathlib.Path('/proc/stat').read_text(),re.M)[1]);emit('BOOT_UTC',dt.datetime.fromtimestamp(btime,dt.timezone.utc).isoformat())
+except (OSError,ValueError,TypeError):emit('BOOT_UTC',None)
 rc,out=call('systemctl','show','wg-quick@tg-relay.service','-p','ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,NRestarts')
 props={};allowed={'ActiveState','SubState','Result','ExecMainStatus','ActiveEnterTimestamp','InactiveEnterTimestamp','StateChangeTimestamp','NRestarts'}
 for line in out.splitlines():
     k,sep,v=line.partition('=')
     if k in allowed and sep:props[k]=v[:100]
 emit('WG_UNIT',{'rc':rc,**props})
+for unit in ('wg-quick@tg-relay.service','mneby-awg-tg-relay.service','awg-quick@tg-relay.service'):
+    rc,out=call('systemctl','is-enabled',unit); st=out.strip();emit('ENABLED_'+unit,st if st in ('enabled','disabled','masked','static','indirect','generated','not-found','enabled-runtime','masked-runtime','alias') else 'unknown')
+    rc,out=call('systemctl','show',unit,'-p','LoadState,ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,NRestarts')
+    props={};
+    for line in out.splitlines():
+        k,sep,v=line.partition('=')
+        if k in allowed|{'LoadState'} and sep:props[k]=v[:100]
+    emit('UNIT_'+unit,{'rc':rc,**props})
+rc,out=call('awg','show','tg-relay','latest-handshakes'); ts=[int(x.split()[-1]) for x in out.splitlines() if len(x.split())==2 and x.split()[-1].isdigit()]
+emit('AWG_HANDSHAKE',{'rc':rc,'peer_count':len(ts),'ages_s':[round(time.time()-t) if t else None for t in ts]})
 rc,out=call('wg','show','tg-relay','latest-handshakes'); ts=[int(x.split()[-1]) for x in out.splitlines() if len(x.split())==2 and x.split()[-1].isdigit()]
 emit('HANDSHAKE',{'rc':rc,'peer_count':len(ts),'ages_s':[round(time.time()-t) if t else None for t in ts]})
 rc,out=call('wg','show','tg-relay','persistent-keepalive');emit('KEEPALIVE',{'rc':rc,'seconds':[v.split()[-1] for v in out.splitlines() if re.fullmatch(r'(?:off|\d+)',v.split()[-1])]})
-rc,out=call('ip','-j','link','show','tg-relay')
-try:link=json.loads(out)[0];emit('WG_LINK',{'mtu':link['mtu'],'operstate':link['operstate'],'flags':[f for f in link['flags'] if f in ('UP','LOWER_UP','POINTOPOINT','NOARP')]})
+rc,out=call('ip','-d','-j','link','show','tg-relay')
+try:link=json.loads(out)[0];emit('WG_LINK',{'mtu':link['mtu'],'kind':str(link.get('linkinfo',{}).get('info_kind','unknown'))[:40],'operstate':link['operstate'],'flags':[f for f in link['flags'] if f in ('UP','LOWER_UP','POINTOPOINT','NOARP')]})
 except (ValueError,KeyError,IndexError):emit('WG_LINK',{'rc':rc,'present':False})
 rc,out=call('ip','-j','route','get',PEER)
 try:emit('PEER_ROUTE',{'rc':rc,'device':json.loads(out)[0].get('dev','?')})
@@ -72,6 +85,8 @@ for name in ('nf_conntrack_count','nf_conntrack_max'):
     except (OSError,ValueError):emit(name,None)
 rc,out=call('timedatectl','show','-p','NTPSynchronized','-p','NTP');emit('TIME_SYNC',{'rc':rc,'ntp':bool(re.search(r'^NTP=yes$',out,re.M)),'synced':bool(re.search(r'^NTPSynchronized=yes$',out,re.M))})
 journal('WG_MONTH',['-u','wg-quick@tg-relay.service'],SINCE,limit=1000)
+journal('AWG_MONTH',['-u','mneby-awg-tg-relay.service','-u','awg-quick@tg-relay.service'],SINCE,limit=1000)
+journal('AWG_INCIDENT',['-u','mneby-awg-tg-relay.service','-u','awg-quick@tg-relay.service'],INCIDENT_START,INCIDENT_END,limit=1000)
 journal('CLOCK_INCIDENT',['-u','relay89-clock-guard.service','-u','systemd-timesyncd.service','-u','chrony.service'],INCIDENT_START,INCIDENT_END,limit=1000)
 journal('KERNEL_INCIDENT',['-k'],INCIDENT_START,INCIDENT_END,limit=1000)
 journal('MONITOR_INCIDENT',['-t','CRON','-t','proxy-monitor'],INCIDENT_START,INCIDENT_END,limit=1000)
