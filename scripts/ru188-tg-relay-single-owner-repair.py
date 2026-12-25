@@ -45,7 +45,7 @@ def preflight():
     states={OLD:{'active':active(OLD),'enabled':enabled(OLD)},NEW:{'active':active(NEW),'enabled':enabled(NEW)},'link':linkkind()};out('RU_PRE_STATE',states)
     # Repeated repair is verification-only if already in desired state.
     if states[OLD]['enabled']=='masked' and states[OLD]['active']=='inactive' and states[NEW]['active']=='active' and states[NEW]['enabled']=='enabled' and states['link']=='tun':return 'already_healthy',states
-    require(states[OLD]=={'active':'active','enabled':'enabled'},'unexpected_legacy_service_state')
+    require(states[OLD]['active'] in ('active','failed','inactive') and states[OLD]['enabled']=='enabled','unexpected_legacy_service_state')
     require(states[NEW]['active'] in ('failed','inactive') and states[NEW]['enabled']=='disabled','unexpected_awg_service_state')
     require(states['link']=='wireguard','wrong_interface_owner')
     require(route(DE_PEER)['dev']==LINK and route(DE_PUBLIC)['dev']!=LINK,'unexpected_peer_or_public_route')
@@ -90,12 +90,23 @@ def critical():
     _,s=run('systemctl','list-units','--type=service','--state=active','--no-pager','--plain','--no-legend')
     return {line.split()[0] for line in s.splitlines() if line.split() and re.fullmatch(r'(?:nginx|telemt[^ ]*|xray[^ ]*|mnebyvpn[^ ]*|mnebydns[^ ]*|mneby-awg[^ ]*|awg[^ ]*)\.service',line.split()[0]) and line.split()[0] not in (OLD,NEW)}
 
+def down_legacy_orphan():
+    if linkkind()=='wireguard':
+        _,hs=run('wg','show',LINK,'latest-handshakes');require(len(hs.splitlines())==1,'orphan_peer_count_changed')
+        run('/usr/bin/wg-quick','down',LINK,timeout=35)
+        out('RU_LEGACY_ORPHAN_REMOVED',True)
+    require(linkkind()=='absent','legacy_interface_not_removed')
+
 def rollback():
     # Restoration of the original service ownership and enablement only.
     errors=[]
-    for cmd in [('systemctl','stop',NEW),('systemctl','disable',NEW),('systemctl','unmask',OLD),('systemctl','enable',OLD),('systemctl','start',OLD)]:
+    for cmd in [('systemctl','stop',NEW),('systemctl','disable',NEW)]:
         try:run(*cmd,timeout=35)
         except Guard as e:errors.append(str(e))
+    try:
+        down_legacy_orphan()
+        for cmd in [('systemctl','unmask',OLD),('systemctl','enable',OLD),('systemctl','reset-failed',OLD),('systemctl','start',OLD)]:run(*cmd,timeout=35)
+    except Guard as e:errors.append(str(e))
     good=not errors and active(OLD)=='active' and enabled(OLD)=='enabled' and enabled(NEW)=='disabled' and linkkind()=='wireguard'
     out('RU_ROLLBACK',{'restored':good,'errors':errors});return good
 
@@ -113,8 +124,12 @@ def repair():
 def transition(public_before,services_before):
     # First exclude competing starts, then switch the one broken tunnel.
     try:
-        run('systemctl','disable',OLD);run('systemctl','mask',OLD);run('systemctl','stop',OLD,timeout=35)
-        require(linkkind()=='absent','legacy_interface_not_removed')
+        run('systemctl','disable',OLD)
+        # Stop while the loaded service still has its ExecStop; mask immediately afterwards.
+        if active(OLD)=='active':run('systemctl','stop',OLD,timeout=35)
+        run('systemctl','mask',OLD);run('systemctl','reset-failed',OLD,check=False)
+        # Failed prior start may leave the exact reviewed kernel WG interface orphaned.
+        down_legacy_orphan()
         run('systemctl','reset-failed',NEW,check=False);run('systemctl','enable',NEW);run('systemctl','start',NEW,timeout=40)
         verify(public_before)
         # Controlled restart proves the conflicting unit cannot reclaim the link.
@@ -134,13 +149,18 @@ def selftest():
     assert hook_safe('iptables -t nat -D POSTROUTING -o %i -m mark --mark 0x77 -j MASQUERADE || true; ip route flush table 51820 || true')
     assert not hook_safe('ip route flush table main') and not hook_safe('iptables -F') and not hook_safe('curl https://example.com')
     from unittest.mock import patch
-    expected=[('systemctl','disable',OLD),('systemctl','mask',OLD),('systemctl','stop',OLD),('systemctl','reset-failed',NEW),('systemctl','enable',NEW),('systemctl','start',NEW),('systemctl','restart',NEW)]
+    expected=[('systemctl','disable',OLD),('systemctl','stop',OLD),('systemctl','mask',OLD),('systemctl','reset-failed',OLD),('systemctl','reset-failed',NEW),('systemctl','enable',NEW),('systemctl','start',NEW),('systemctl','restart',NEW)]
     import __main__ as me
-    with patch.object(me,'out'),patch.object(me,'run') as r,patch.object(me,'linkkind',return_value='absent'),patch.object(me,'verify') as v,patch.object(me,'critical',return_value={'nginx.service'}),patch.object(me,'rollback') as rb:
+    with patch.object(me,'out'),patch.object(me,'run') as r,patch.object(me,'active',return_value='active'),patch.object(me,'down_legacy_orphan'),patch.object(me,'verify') as v,patch.object(me,'critical',return_value={'nginx.service'}),patch.object(me,'rollback') as rb:
         transition({'dev':'ens3'},{'nginx.service'});assert [c.args for c in r.call_args_list]==expected and v.call_count==2 and not rb.called
-    with patch.object(me,'out'),patch.object(me,'run'),patch.object(me,'linkkind',return_value='absent'),patch.object(me,'verify',side_effect=Guard('peer_ping_failed')),patch.object(me,'rollback',return_value=True) as rb:
+    with patch.object(me,'out'),patch.object(me,'run'),patch.object(me,'active',return_value='failed'),patch.object(me,'down_legacy_orphan'),patch.object(me,'verify',side_effect=Guard('peer_ping_failed')),patch.object(me,'rollback',return_value=True) as rb:
         try:transition({},set());raise AssertionError('missing failure')
         except Guard as e:assert str(e)=='rolled_back' and rb.call_count==1
+    with patch.object(me,'out'),patch.object(me,'linkkind',side_effect=['wireguard','absent']),patch.object(me,'run',return_value=(0,'peer 0')) as r:
+        down_legacy_orphan();assert r.call_args_list[-1].args==('/usr/bin/wg-quick','down',LINK)
+    with patch.object(me,'linkkind',return_value='tun'),patch.object(me,'run') as r:
+        try:down_legacy_orphan();raise AssertionError('unsafe tun removal')
+        except Guard as e:assert str(e)=='legacy_interface_not_removed' and not r.called
     print('OFFLINE_SELFTEST=PASS')
 if __name__=='__main__':
     try:
