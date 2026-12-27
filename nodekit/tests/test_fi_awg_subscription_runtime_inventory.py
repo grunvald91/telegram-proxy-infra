@@ -42,6 +42,7 @@ class SourceInventoryTest(unittest.TestCase):
             for name,attribute,label in (
                 (inv.CURRENT,'CURRENT_SOURCE','APPROVED_20261120'),
                 (inv.ADVISORY,'ADVISORY_SOURCE','APPROVED_20261216_ADVISORY'),
+                (inv.BILLING_REFRESH,'BILLING_REFRESH_SOURCE','APPROVED_20261228_BILLING_REFRESH'),
             ):
                 release=Path(d)/name
                 release.mkdir()

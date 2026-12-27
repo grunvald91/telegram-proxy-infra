@@ -15,6 +15,7 @@ WEB=Path("/opt/mnebyvpn/public/web.env")
 WORKER=Path("/root/mnebyvpn-controller/config/awg-delivery.env")
 CURRENT="eec5b86c62b6c58bdbda8735c7e75fd9f38fd859"
 ADVISORY="22b70a02dd38e1a7cb98ee0dd5b8e22a4354de11"
+BILLING_REFRESH="876cf56414138bbec58274b02bd5dd32adc1ac9c"
 # The advisory release intentionally replaces three worker modules only.
 # Keep these pins in sync with fi_awg_unified_subscription_activate.py and
 # fi_awg_probe_advisory_release.py. This audit is streamed standalone over SSH.
@@ -34,11 +35,15 @@ ADVISORY_SOURCE={**CURRENT_SOURCE,
     "packages/provisioning/src/awg-device-registration-worker.ts": "0be2822b92b6e6b255a7c6f636615128ec121e63",
 }
 
+BILLING_REFRESH_SOURCE={**ADVISORY_SOURCE,
+    "packages/provisioning/src/awg-offline-maintenance.ts": "757b3727149e425b4b317c5a8c61356e01fb3813",
+}
 
 def worker_source(release:Path)->str:
     spec={
         CURRENT:("APPROVED_20261120", CURRENT_SOURCE),
         ADVISORY:("APPROVED_20261216_ADVISORY", ADVISORY_SOURCE),
+        BILLING_REFRESH:("APPROVED_20261228_BILLING_REFRESH", BILLING_REFRESH_SOURCE),
     }.get(release.name)
     if spec is None:
         return "OTHER_REVIEW_REQUIRED"

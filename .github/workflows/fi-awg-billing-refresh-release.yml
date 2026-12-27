@@ -1,0 +1,108 @@
+name: RU188 promote tested automatic FI billing refresh
+"on":
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/fi-awg-billing-refresh-release.yml','nodekit/fi_awg_billing_refresh_release.py','nodekit/tests/test_fi_awg_billing_refresh_release.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fi-awg-billing-refresh-release.yml','nodekit/fi_awg_billing_refresh_release.py','nodekit/tests/test_fi_awg_billing_refresh_release.py']
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-awg-probe-advisory
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Offline verification of exact single-module upgrade
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile nodekit/fi_awg_billing_refresh_release.py nodekit/fi_awg_subscription_runtime_inventory.py
+          PYTHONPATH=nodekit python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py'
+          PYTHONPATH=nodekit python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_subscription_runtime_inventory.py'
+  promote:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 876cf56414138bbec58274b02bd5dd32adc1ac9c
+          path: vpn
+          persist-credentials: false
+      - name: Require merged and green MNEBYVPN source
+        run: |
+          set -Eeuo pipefail
+          repo=https://api.github.com/repos/grunvald91/Mnebyvpn
+          pr=$(curl -fsS --retry 2 "$repo/pulls/308")
+          fix=$(git -C vpn rev-parse HEAD)
+          merged=$(jq -er --arg fix "$fix" 'select(.merged == true and .head.sha == $fix and .base.ref == "main")|.merge_commit_sha' <<<"$pr")
+          [[ "$merged" =~ ^[0-9a-f]{40}$ ]]
+          curl -fsS --retry 2 "$repo/actions/workflows/offline-contracts.yml/runs?head_sha=$merged&per_page=10" |
+            jq -e --arg sha "$merged" 'any(.workflow_runs[]; .head_sha == $sha and .head_branch == "main" and .conclusion == "success")' >/dev/null
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null; }
+      - name: Promote only reviewed FI signed worker without changing subscription links
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$SSHPASS"
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$RUNNER_TEMP/fi-billing-refresh"
+          mkdir -m 0700 "$work" "$work/source"
+          cp nodekit/fi_awg_{billing_refresh_release,unified_subscription_activate,customer_web_release,probe_advisory_release,subscription_runtime_inventory}.py "$work/source/"
+          PYTHONPATH=nodekit python3 - <<'STAGE'
+          from pathlib import Path
+          import os,shutil
+          from fi_awg_billing_refresh_release import FILE,PIN
+          from fi_awg_probe_advisory_release import sha
+          src=Path('vpn')/FILE
+          assert sha(src.read_bytes())==PIN
+          out=Path(os.environ['RUNNER_TEMP'])/'fi-billing-refresh'/'source'/FILE
+          out.parent.mkdir(parents=True,exist_ok=True)
+          shutil.copyfile(src,out)
+          STAGE
+          tar -czf "$work/source.tgz" -C "$work/source" .
+          cat >"$work/ru.cfg" <<CFG
+          Host ru-controller
+            HostName 188.120.254.223
+            User root
+            UserKnownHostsFile $GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts
+            GlobalKnownHostsFile /dev/null
+            HostKeyAlgorithms ssh-ed25519
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode no
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            KbdInteractiveAuthentication no
+            ForwardAgent no
+            ClearAllForwardings yes
+            ControlMaster no
+            ProxyCommand none
+            ConnectTimeout 12
+            LogLevel ERROR
+          CFG
+          ru(){ sshpass -e ssh -T -F "$work/ru.cfg" ru-controller "$@"; }
+          dir=''
+          cleanup(){
+            set +e
+            if [[ "$dir" =~ ^/run/fi-awg-billing-refresh\.[A-Za-z0-9]{8}$ ]]; then ru "rm -rf -- '$dir'" >/dev/null 2>&1; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          dir=$(ru 'umask 077; mktemp -d /run/fi-awg-billing-refresh.XXXXXXXX')
+          [[ "$dir" =~ ^/run/fi-awg-billing-refresh\.[A-Za-z0-9]{8}$ ]]
+          sshpass -e scp -F "$work/ru.cfg" "$work/source.tgz" "ru-controller:$dir/source.tgz"
+          ru "tar --no-same-owner -xzf '$dir/source.tgz' -C '$dir'; chmod -R go-rwx '$dir'; timeout 200s python3 '$dir/fi_awg_billing_refresh_release.py' '$dir'"
