@@ -1,0 +1,73 @@
+name: Scoped MNEBYVPN public crawler log audit (read only)
+on:
+  push:
+    branches: ['ops/mnebyvpn-seo-crawl-20261227']
+    paths: ['.github/workflows/mnebyvpn-seo-crawl-20261227.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 71d26df435f5994b856f232a84b71fdfb79c9476
+          persist-credentials: false
+      - name: Inspect scoped vhost logging and aggregate verified Googlebot visits only
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          test -s ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -qq -y sshpass >/dev/null
+          sshpass -e ssh -T -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o LogLevel=ERROR root@188.120.254.223 'python3 -' <<'PY'
+          import collections, datetime, gzip, ipaddress, json, pathlib, re, urllib.request
+          p=pathlib.Path('/etc/nginx/sites-enabled/mnebyvpn-tls.conf')
+          if not p.is_file():
+              print('CRAWL_LOG_SCOPE=VHOST_CONFIG_NOT_FOUND'); raise SystemExit
+          config=p.read_text()
+          if not re.search(r'(?m)^\s*server_name\s+mnebyvpn\.site(?:\s+www\.mnebyvpn\.site)?\s*;',config):
+              print('CRAWL_LOG_SCOPE=VHOST_NOT_VERIFIED'); raise SystemExit
+          # Never inspect shared access logs or return raw configuration.
+          logs=re.findall(r'(?m)^\s*access_log\s+(/var/log/nginx/[A-Za-z0-9._-]*mnebyvpn[A-Za-z0-9._-]*\.log)\s*(?:combined)?\s*;',config)
+          if len(set(logs))!=1:
+              print('CRAWL_LOG_SCOPE=NO_DEDICATED_COMBINED_LOG'); raise SystemExit
+          # Logs behind a loopback SNI proxy may not preserve the client IP.
+          # Count only a genuine Google common crawler source, never UA alone.
+          try:
+              with urllib.request.urlopen('https://developers.google.com/static/search/apis/ipranges/googlebot.json',timeout=12) as res:
+                  data=json.load(res)
+              networks=[ipaddress.ip_network(v) for row in data['prefixes'] for v in row.values()]
+              if len(networks)<1:raise ValueError()
+          except Exception:
+              print('CRAWL_LOG_SCOPE=GOOGLE_IP_RANGES_UNAVAILABLE'); raise SystemExit
+          allowed={'/','/vpn','/smart-dns','/chatgpt','/claude','/gemini','/google-antigravity','/telegram-proxy','/terms','/agreement','/privacy','/robots.txt','/sitemap.xml'}
+          path=pathlib.Path(logs[0])
+          cutoff=datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=28)
+          counts=collections.Counter(); unver=0; loops=0; files=0
+          for file in sorted(path.parent.glob(path.name+'*')):
+              if not re.fullmatch(re.escape(path.name)+r'(?:\.\d{1,2}(?:\.gz)?)?',file.name) or not file.is_file() or file.is_symlink():continue
+              if file.stat().st_mtime<cutoff.timestamp() or file.stat().st_size>64*1024*1024:continue
+              files+=1
+              opener=gzip.open if file.suffix=='.gz' else open
+              with opener(file,'rt',errors='replace') as f:
+                  for line in f:
+                      m=re.match(r'^([^ ]+) [^ ]+ [^ ]+ \[([^\]]+)\] "(GET|HEAD) ([^ "?]+) HTTP/[^"]+" (\d{3}) [^ ]+ "[^"]*" "([^"]*)"',line)
+                      if not m or m[4] not in allowed or 'Googlebot' not in m[6]:continue
+                      try:
+                          stamp=datetime.datetime.strptime(m[2],'%d/%b/%Y:%H:%M:%S %z')
+                          address=ipaddress.ip_address(m[1])
+                      except ValueError:continue
+                      if stamp<cutoff:continue
+                      if address.is_loopback:loops+=1
+                      if not any(address in n for n in networks):unver+=1;continue
+                      counts[(m[4],m[5])]+=1
+          print('CRAWL_LOG_SCOPE=DEDICATED; files='+str(files)+'; unverified_googlebot_ua='+str(unver)+'; loopback_candidates='+str(loops))
+          for (page,status),count in sorted(counts.items()):
+              print('VERIFIED_GOOGLEBOT_PAGE='+page+'; status='+status+'; count='+str(count))
+          print('VERIFIED_GOOGLEBOT_TOTAL='+str(sum(counts.values())))
+          if loops:print('CRAWL_LOG_LIMIT=CLIENT_IP_NOT_PRESERVED_FOR_SOME_REQUESTS')
+          PY
