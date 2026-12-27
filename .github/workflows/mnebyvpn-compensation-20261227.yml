@@ -1,0 +1,53 @@
+name: MNEBYVPN one-time paid-access outage compensation
+on:
+  push:
+    branches: [ops/paid-compensation-20261227]
+    paths: ['.github/workflows/mnebyvpn-compensation-20261227.yml']
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-compensation-20261227
+  cancel-in-progress: false
+jobs:
+  compensate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply exact one-time audited compensation and check reconciliation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y sshpass; }
+          HOST=$(sed -nE "s/^      HOST: '([0-9.]+)'$/\1/p" .github/workflows/mnebyvpn-current-deployment-audit.yml)
+          [[ "$HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
+          report="$(mktemp)"
+          err="$(mktemp)"
+          trap 'rm -f -- "$report" "$err"' EXIT
+          base=ops/compensation-20261227
+          pg='docker exec -i mnebyvpn-stage-postgres psql -qAtX -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U mnebyvpn_stage -d mnebyvpn_stage'
+          result=0
+          sshpass -e ssh "${opts[@]}" "root@$HOST" "$pg" <"$base/apply.sql" >"$report" 2>"$err" || result=$?
+          printf 'apply_exit=%s\n' "$result" >>"$report"
+          if (( result != 0 )); then
+            printf 'apply_sqlstate=%s\n' "$(sed -nE 's/^ERROR:[[:space:]]+([A-Z0-9]{5})[[:space:]]*$/\1/p' "$err" | tail -1)" >>"$report"
+          fi
+          for delay in 2 15 30; do
+            sleep "$delay"
+            printf 'readback_delay=%s\n' "$delay" >>"$report"
+            verify=0
+            sshpass -e ssh "${opts[@]}" "root@$HOST" "$pg" <"$base/readback.sql" >>"$report" 2>"$err" || verify=$?
+            printf 'readback_exit=%s\n' "$verify" >>"$report"
+          done
+          echo "COMPENSATION_REPORT_BEGIN"
+          openssl cms -encrypt -binary -aes-256-cbc -in "$report" -outform DER "$base/recipient.pem" | base64 -w0
+          echo
+          echo "COMPENSATION_REPORT_END"
+          test "$result" = 0 && test "$verify" = 0
