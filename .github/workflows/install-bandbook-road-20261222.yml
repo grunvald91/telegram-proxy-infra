@@ -25,8 +25,8 @@ jobs:
             curl --fail --silent --show-error --max-time 20 "https://routes-grunwald.maltedpatio16.chatgpt.site/$file" --output "$file"
           done
           sha256sum -c <<'HASH'
-          95e997aec9278beae05d1cd810000f43ffbfe95aa6b1be8e3ad2a317d8383fb8  style.css
-          e1689cfad1a4662442fc919e282fbaf35ab5b5fe6ac838563576cf1d8119c270  app.js
+          f097ba6f16b8e659d5fe41dea671a1026fd1ccea28857075f62aa4483788f82a  style.css
+          32f6ad37f7dd19e7582faa6e00526cee4a726e6885bdea3d19fa9c2300843e37  app.js
           HASH
           python3 - <<'PY'
           from pathlib import Path
