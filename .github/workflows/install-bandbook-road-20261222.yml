@@ -25,12 +25,12 @@ jobs:
             curl --fail --silent --show-error --max-time 20 "https://routes-grunwald.maltedpatio16.chatgpt.site/$file" --output "$file"
           done
           sha256sum -c <<'HASH'
-          3976bf72079321fb7dfd3e008486f888396eed330878495952ca3a7e77030a0f  style.css
-          5adf6769563e784b2bce57d143ea831bdb3d56498f45b1c358de7063c0319e09  app.js
+          95e997aec9278beae05d1cd810000f43ffbfe95aa6b1be8e3ad2a317d8383fb8  style.css
+          e1689cfad1a4662442fc919e282fbaf35ab5b5fe6ac838563576cf1d8119c270  app.js
           HASH
           python3 - <<'PY'
           from pathlib import Path
-          html = '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#183c30"><title>Мои маршруты</title><link rel="stylesheet" href="style.css"></head><body><header><div class="wrap"><p class="brand">МОИ МАРШРУТЫ</p><h1 id="day"></h1><p id="subtitle"></p></div></header><main class="wrap"><nav id="dates" aria-label="Дни маршрута"></nav><div id="view"></div><footer>Отметки сохраняются на этом устройстве.</footer></main></body></html>'
+          html = '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#183c30"><title>Мои маршруты</title><link rel="stylesheet" href="style.css"></head><body><header><div class="wrap"><p class="brand">МОИ МАРШРУТЫ</p><h1 id="day"></h1><p id="subtitle"></p></div></header><main class="wrap"><nav id="dates" aria-label="Дни маршрута"></nav><div id="view"></div><footer>Отметки сохраняются на этом устройстве.</footer></main></body></html>'
           css = Path('style.css').read_text()
           js = Path('app.js').read_text()
           assert '</script' not in js.lower()
