@@ -1,3 +1,4 @@
+# 2026-12-29: reviewed owner trade notice release PR #309, source 8547c6eacd5d161e0830f9346da0c2af7f889311, exact main CI 52463190338 SUCCESS. Standard backup, migration, canary and rollback unchanged; check only the new primary owner notice poll, no test payments or customer access changes.
 # 2026-11-26: request existing CI-gated bot rollout for regional DNS profiles, source main 535bd4e143e164f259470c459cf4f02af20626f7, successful exact CI 45776509923; regional DNS feature flag remains OFF.
 # 2026-11-25 reviewed recovery invitation owner menu: Mnebyvpn main e2b934784401c763b4092009583415a69fe8b065, exact main CI 45697683013 success, existing mail gateway release 45697663112 success. Existing serialized guarded bot canary and rollback only; no credential, payment, subscription or network changes.
 # 2026-11-21 bot review fix: exact one-time source 71b58bb65e1604e41452c5d8f9a1b4b04251abea, successful push CI 44910976849, repair stale anonymous GitHub CI response without allowing any unknown revision.
@@ -208,6 +209,27 @@ jobs:
           else
             echo "::error::Unexpected Telegram ingress auth status $code"; exit 2
           fi
+      - name: Confirm owner trade notification poll on the deployed primary bot
+        if: steps.gate.outputs.deploy == 'yes' && steps.gate.outputs.sha == '8547c6eacd5d161e0830f9346da0c2af7f889311'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SSHPASS="$SSH_PASSWORD"
+          opts=(-o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
+          sshpass -e ssh "${opts[@]}" "root@$HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(docker inspect -f '{{.Config.Image}}' mnebyvpn-bot-info)" = 'mnebyvpn-stage-web:8547c6eacd5d161e0830f9346da0c2af7f889311'
+          for attempt in 1 2 3 4 5; do
+            if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8793/healthz |
+              python3 -c 'import json,sys; p=json.load(sys.stdin); sys.exit(0 if p.get("ownerTradeNoticesEnabled") is True and p.get("ownerTradeLastPollOk") is True else 1)'; then
+              echo 'OWNER_TRADE_NOTICE_PRIMARY_POLL=VERIFIED'
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'OWNER_TRADE_NOTICE_PRIMARY_POLL=NOT_VERIFIED'
+          exit 2
+          REMOTE
       - name: Clean up only release-specific temporary uploads
         if: always() && steps.remote.outputs.deploy == 'yes'
         shell: bash
