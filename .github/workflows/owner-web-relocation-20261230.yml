@@ -64,3 +64,44 @@ jobs:
             if [[ -z "$SSHPASS" ]]; then echo "PROBE_$h=missing_credential"; continue; fi
             if sshpass -e ssh -T "${opts[@]}" "root@$ip" python3 - < "$RUNNER_TEMP/probe.py"; then echo "PROBE_$h=ok"; else echo "PROBE_$h=failed"; fi
           done
+          echo 'SOURCE_RUNTIME_SCOPE'
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh -T "${opts[@]}" root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess,re,urllib.parse,os
+          c=json.loads(subprocess.check_output(['docker','inspect','mnebyvpn-public-web']))[0]
+          image=json.loads(subprocess.check_output(['docker','image','inspect',c['Image']]))[0]
+          print('IMAGE_BYTES='+str(image['Size']))
+          print('APP_CMD='+str(c['Config']['Cmd']))
+          print('APP_WORKDIR='+str(c['Config']['WorkingDir']))
+          print('APP_ARCH='+image['Architecture'])
+          for v in c['Config']['Env']:
+              k,_,val=v.partition('=')
+              if not re.match(r'^[A-Z_][A-Z0-9_]*$',k):continue
+              print('ENV_NAME='+k)
+              # Only host and port of URL fields, never credentials, path or query.
+              if re.match(r'^https?://|^postgres(?:ql)?://',val):
+                  try:
+                      u=urllib.parse.urlsplit(val)
+                      if u.hostname and re.fullmatch(r'[A-Za-z0-9.:-]+',u.hostname):
+                          print('URL_ENDPOINT='+k+' '+u.scheme+' '+u.hostname+' '+str(u.port or 'default'))
+                  except ValueError:pass
+          for m in c.get('Mounts',[]):
+              print('MOUNT_DEST='+m['Destination'])
+          print('PG_LOOPBACK='+str('127.0.0.1:55433' in subprocess.check_output(['ss','-H','-lnt'],text=True)))
+          print('SOURCE_ARCH='+os.uname().machine)
+          PY
+          echo 'GERMANY_NGINX_SCOPE'
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,re,subprocess,os
+          print('TARGET_ARCH='+os.uname().machine)
+          for p in pathlib.Path('/etc/nginx').rglob('*.conf'):
+              if p.is_symlink():continue
+              try:s=p.read_text()
+              except:continue
+              for l in s.splitlines():
+                  if re.search(r'\b(?:mnebyvpn\.site|www\.mnebyvpn\.site)\b',l) and not re.search(r'\b(password|secret|token|key)\b',l,re.I):
+                      print('VHOST_MATCH='+str(p)+' '+l.strip()[:160])
+              if re.search(r'map\s+\$ssl_preread_server_name\s+\$\w+\s*\{',s):
+                  print('SNI_MAP_FILE='+str(p))
+          print('OS_RELEASE='+pathlib.Path('/etc/os-release').read_text().splitlines()[0])
+          print('DOCKER_CANDIDATE='+subprocess.run(['apt-cache','policy','docker.io'],capture_output=True,text=True).stdout.split('Candidate:')[-1].splitlines()[0].strip())
+          PY
