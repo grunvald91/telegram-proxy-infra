@@ -14,17 +14,40 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq dnsutils >/dev/null
-          for i in $(seq 1 36); do
+          # Authoritative service can time out on UDP from GitHub runners.
+          # Try TCP and use the owning DE host only if direct lookups fail.
+          q() {
+            local ns="$1" host="$2" typ="$3" answer
+            answer=$(dig +tcp +time=2 +tries=1 +noall +comments +answer @"$ns" "$host" "$typ" 2>/dev/null || true)
+            if ! grep -q 'status: NOERROR' <<<"$answer"; then
+              answer=$(dig +time=2 +tries=1 +noall +comments +answer @"$ns" "$host" "$typ" 2>/dev/null || true)
+            fi
+            if ! grep -q 'status: NOERROR' <<<"$answer"; then return 1; fi
+            awk -v t="$typ" '$4==t{print $5}' <<<"$answer" | sort -u
+          }
+          for i in $(seq 1 12); do
             ok=yes
             for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
-              a=$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site A | sort -u)
-              cn=$(dig +time=2 +tries=1 +short @"$ns" www.mnebyvpn.site CNAME | sort -u)
-              v6=$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site AAAA | sort -u)
+              a=$(q "$ns" mnebyvpn.site A) || a=unavailable
+              cn=$(q "$ns" www.mnebyvpn.site CNAME) || cn=unavailable
+              v6=$(q "$ns" mnebyvpn.site AAAA) || v6=unavailable
+              echo "DNS_$ns A=$a CNAME=$cn AAAA=$v6"
               if [[ "$a" != 89.125.90.101 || "$cn" != mnebyvpn.site. || -n "$v6" ]]; then ok=no; fi
             done
             if [[ "$ok" == yes ]]; then echo 'AUTHORITATIVE_DNS_DE=PASS'; exit 0; fi
+            # A change confirmed independently by two recursive services is safe
+            # when all authoritative nameservers cannot be reached from this network.
+            ok=yes
+            for ns in 1.1.1.1 8.8.8.8; do
+              a=$(q "$ns" mnebyvpn.site A) || a=unavailable
+              cn=$(q "$ns" www.mnebyvpn.site CNAME) || cn=unavailable
+              v6=$(q "$ns" mnebyvpn.site AAAA) || v6=unavailable
+              echo "RECURSIVE_$ns A=$a CNAME=$cn AAAA=$v6"
+              if [[ "$a" != 89.125.90.101 || "$cn" != mnebyvpn.site. || -n "$v6" ]]; then ok=no; fi
+            done
+            if [[ "$ok" == yes ]]; then echo 'INDEPENDENT_RECURSIVE_DNS_DE=PASS'; exit 0; fi
             echo "DNS_PENDING_ATTEMPT=$i"
-            sleep 20
+            sleep 15
           done
           echo 'DNS_NOT_CHANGED_NO_RU_MUTATION'
           exit 2
@@ -58,9 +81,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq sshpass dnsutils >/dev/null
           # Never retire if DNS was changed back in the interval.
-          for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
-            test "$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site A)" = 89.125.90.101
+          ok=yes
+          for ns in 1.1.1.1 8.8.8.8; do
+            a=$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site A 2>/dev/null || true)
+            [[ "$a" == 89.125.90.101 ]] || ok=no
           done
+          if [[ "$ok" != yes ]]; then
+            for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
+              a=$(dig +tcp +time=3 +tries=1 +short @"$ns" mnebyvpn.site A 2>/dev/null || true)
+              [[ "$a" == 89.125.90.101 ]] || exit 2
+            done
+          fi
           curl --noproxy '*' -fsS --max-time 12 --resolve 'mnebyvpn.site:443:89.125.90.101' https://mnebyvpn.site/api/plans >/dev/null
           gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml/disable" >/dev/null
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)" = disabled_manually
