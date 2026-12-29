@@ -1,0 +1,41 @@
+name: Resume isolated Germany website stage after service identity correction
+on:
+  push:
+    branches: [ops/mnebyvpn-web-relocation-20261230]
+    paths: ['.github/workflows/owner-web-relocation-de-resume-20261230.yml']
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-web-relocation-de
+  cancel-in-progress: false
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Resume exact staged web only and validate public TLS
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile scripts/owner-web-relocation-de-stage-20261230.py
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=10 -o LogLevel=ERROR)
+          sshpass -e scp "${opts[@]}" scripts/owner-web-relocation-de-stage-20261230.py root@89.125.90.101:/opt/mnebyvpn-web-relocated/private/stage.py
+          route=$(sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 "sed -n 's/^ExecStart=.*mnebyweb-relay@\([0-9.]*\)$/\1/p' /etc/systemd/system/mnebyvpn-web-relocated-tunnel.service")
+          [[ "$route" == 10.66.77.2 || "$route" == 188.120.254.223 ]]
+          sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 "python3 /opt/mnebyvpn-web-relocated/private/stage.py '$route' 8547c6eacd5d161e0830f9346da0c2af7f889311"
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 --resolve "$host:443:89.125.90.101" "https://$host/")
+            if [[ "$host" == www.* ]]; then test "$code" = 301; else test "$code" = 200; fi
+            echo "EXTERNAL_SNI_${host}=$code"
+          done
+          for path in /api/plans /api/auth/options /neo.css /robots.txt /sitemap.xml; do
+            code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 --resolve "mnebyvpn.site:443:89.125.90.101" "https://mnebyvpn.site$path")
+            test "$code" = 200
+            echo "EXTERNAL_PATH_$path=$code"
+          done
+          echo 'EXTERNAL_DE_WEB_STAGE=PASS'
