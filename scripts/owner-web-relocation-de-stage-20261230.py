@@ -35,7 +35,23 @@ vhost=pathlib.Path('/etc/nginx/sites-available/mnebyvpn-relocated.conf')
 enabled=pathlib.Path('/etc/nginx/sites-enabled/mnebyvpn-relocated.conf')
 httpconf=pathlib.Path('/etc/nginx/conf.d/98-mnebyvpn-relocated-acme.conf')
 backup=private/'nginx.conf.before'
-assert not any(p.exists() for p in (tunnel,unit,vhost,enabled,httpconf,backup))
+assert not any(p.exists() for p in (vhost,enabled,httpconf,backup))
+if tunnel.exists() or unit.exists():
+    assert tunnel.is_file() and unit.is_file()
+    assert 'Description=MNEBYVPN web dedicated private forwarding' in tunnel.read_text()
+    assert 'Description=MNEBYVPN public web on DE' in unit.read_text()
+    assert all(run('systemctl','is-active',p.name,check=False).returncode!=0 for p in (tunnel,unit))
+    tunnel.unlink();unit.unlink()
+# Resolve a dedicated non-root host identity before chroot.
+import pwd,grp
+try:grp.getgrnam('mnebyweb-app')
+except KeyError:run('groupadd','--system','mnebyweb-app')
+try:u=pwd.getpwnam('mnebyweb-app')
+except KeyError:
+    run('useradd','--system','--no-create-home','--gid','mnebyweb-app','--shell','/usr/sbin/nologin','mnebyweb-app')
+    u=pwd.getpwnam('mnebyweb-app')
+assert u.pw_uid!=0
+
 assert (root/'usr/local/bin/node').exists()
 assert (root/'srv/mnebyvpn/apps/web/src/server.ts').is_file()
 # Numeric UID 1000 from existing reviewed container, host does not need a new user.
@@ -44,20 +60,23 @@ for n in ('etc/resolv.conf','etc/hosts'):
     p=root/n
     if p.is_symlink():p.unlink()
     p.touch()
-raw=json.loads((private/'env.json').read_text())
-env={}
-for e in raw:
-    k,sep,v=e.partition('=')
-    assert sep and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',k)
-    assert '\x00' not in v and '\n' not in v and '\r' not in v
-    env[k]=v
-assert env.get('WEB_BASE_URL')=='https://mnebyvpn.site'
-assert env.get('MNEBYVPN_ENV')=='production'
-assert env.get('WEB_PORT')=='8792'
-def quoted(v):return '"'+v.replace('\\','\\\\').replace('"','\\"')+'"'
-# Root-only environment stored exactly; do not print secret values.
-write(private/'web.env',''.join(k+'='+quoted(v)+'\n' for k,v in env.items()),0o600)
-(private/'env.json').unlink()
+if (private/'env.json').exists():
+    raw=json.loads((private/'env.json').read_text())
+    env={}
+    for e in raw:
+        k,sep,v=e.partition('=')
+        assert sep and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',k)
+        assert '\x00' not in v and '\n' not in v and '\r' not in v
+        env[k]=v
+    assert env.get('WEB_BASE_URL')=='https://mnebyvpn.site'
+    assert env.get('MNEBYVPN_ENV')=='production'
+    assert env.get('WEB_PORT')=='8792'
+    def quoted(v):return '"'+v.replace('\\','\\\\').replace('"','\\"')+'"'
+    # Root-only environment stored exactly; do not print secret values.
+    write(private/'web.env',''.join(k+'='+quoted(v)+'\n' for k,v in env.items()),0o600)
+    (private/'env.json').unlink()
+else:
+    assert (private/'web.env').is_file() and (private/'web.env').stat().st_mode & 0o777 == 0o600
 tunnel_text=f"""[Unit]
 Description=MNEBYVPN web dedicated private forwarding
 After=network-online.target
@@ -84,8 +103,8 @@ Type=simple
 RootDirectory={root}
 WorkingDirectory=/srv/mnebyvpn
 EnvironmentFile={private}/web.env
-User=1000
-Group=1000
+User=mnebyweb-app
+Group=mnebyweb-app
 ExecStart=/usr/local/bin/node --experimental-strip-types apps/web/src/server.ts
 MountAPIVFS=yes
 BindReadOnlyPaths=/etc/resolv.conf:/etc/resolv.conf /etc/hosts:/etc/hosts
