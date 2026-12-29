@@ -55,6 +55,7 @@ def restore():
     if restore_renew and (backup/'mnebyvpn.site.renewal.conf').exists():
         shutil.move(backup/'mnebyvpn.site.renewal.conf',renew)
     run('nginx','-t',check=False);run('systemctl','reload','nginx',check=False)
+stage='before_map'
 try:
     modified=re.sub(pattern,'\n',old)
     assert 'ssl_preread_server_name' in modified
@@ -65,14 +66,27 @@ try:
         s.unlink()
     if renew.exists():
         shutil.move(renew,backup/'mnebyvpn.site.renewal.conf');restore_renew=True
-    run('nginx','-t');run('systemctl','reload','nginx')
+    stage='nginx_config_test'
+    check=run('nginx','-t',check=False)
+    if check.returncode:
+        # Only the error class, never full config or credentials.
+        print('NGINX_TEST_FAILURE='+('missing_file' if 'No such file' in check.stderr else 'syntax_or_binding'))
+        raise RuntimeError('nginx config verification')
+    stage='nginx_reload'
+    run('systemctl','reload','nginx')
+    stage='active_config'
     active=run('nginx','-T').stdout
     assert not re.search(r'(?m)^\s*server_name\s+(?:www\.)?mnebyvpn\.site(?:\s|;)',active)
     assert not re.search(r'(?m)^\s*(?:www\.)?mnebyvpn\.site\s+127\.0\.0\.1:18449\s*;',active)
-    for host in ('mnebyvpn.site','www.mnebyvpn.site'):
-        assert code(f'https://{host}/',f'{host}:443:127.0.0.1') not in ('200','301','302')
-except BaseException:
+    stage='wait_old_tls_listener_closed'
+    for _ in range(20):
+        listeners=run('ss','-H','-lnt').stdout
+        if not re.search(r':18449\s',listeners):break
+        time.sleep(1)
+    assert not re.search(r':18449\s',listeners)
+except BaseException as e:
     restore()
+    print('RU_SITE_NGINX_RETIRE_FAILED_STAGE='+stage+' '+type(e).__name__)
     print('RU_SITE_NGINX_RETIRE_FAILED_RESTORED')
     raise SystemExit(2)
 # Existing data, bot, and workers untouched.
