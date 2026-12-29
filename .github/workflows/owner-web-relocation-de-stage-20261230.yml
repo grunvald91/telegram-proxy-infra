@@ -1,0 +1,28 @@
+name: Stage MNEBYVPN public web on existing DE89 host
+on:
+  push:
+    branches: [ops/mnebyvpn-web-relocation-20261230]
+    paths: ['.github/workflows/owner-web-relocation-de-stage-20261230.yml']
+permissions: {contents: read}
+concurrency:
+  group: mnebyvpn-web-relocation-de
+  cancel-in-progress: false
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Validate isolated stage scripts
+        run: |
+          set -Eeuo pipefail
+          bash -n scripts/owner-web-relocation-de-stage-20261230.sh
+          python3 -m py_compile scripts/owner-web-relocation-de-stage-20261230.py
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass >/dev/null
+      - name: Stage verified web runtime and test external TLS without changing DNS
+        run: bash scripts/owner-web-relocation-de-stage-20261230.sh
