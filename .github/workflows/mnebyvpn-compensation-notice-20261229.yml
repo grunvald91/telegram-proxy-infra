@@ -1,0 +1,31 @@
+name: MNEBYVPN send only verified 27 Dec bonus notices
+on:
+  push:
+    branches: [ops/paid-compensation-notice-20261229]
+    paths: ['.github/workflows/mnebyvpn-compensation-notice-20261229.yml']
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-compensation-notice-20261229
+  cancel-in-progress: false
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate script and send to exact audited recipients
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$SSHPASS"
+          python3 -m py_compile ops/compensation-notice-20261229/send.py
+          command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y sshpass; }
+          HOST=$(sed -nE "s/^      HOST: '([0-9.]+)'$/\1/p" .github/workflows/mnebyvpn-current-deployment-audit.yml)
+          [[ "$HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sshpass -e ssh -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "root@$HOST" 'python3 -' <ops/compensation-notice-20261229/send.py
