@@ -1,0 +1,40 @@
+name: Diagnose staged DE web startup (read-only)
+on:
+  push:
+    branches: [ops/mnebyvpn-web-relocation-20261230]
+    paths: ['.github/workflows/owner-web-relocation-de-diagnose-20261230.yml']
+permissions: {contents: read}
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read sanitized isolated service diagnostics
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=10 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,re,json
+          base=pathlib.Path('/opt/mnebyvpn-web-relocated')
+          for u in ['mnebyvpn-web-relocated.service','mnebyvpn-web-relocated-tunnel.service']:
+              p=subprocess.run(['systemctl','show',u,'-p','Result','-p','ExecMainCode','-p','ExecMainStatus','-p','ActiveState','-p','SubState','-p','NRestarts'],capture_output=True,text=True)
+              print(u+' '+p.stdout.strip().replace('\n',' '))
+              p=subprocess.run(['journalctl','-u',u,'-n','80','--no-pager','-o','cat'],capture_output=True,text=True)
+              for line in p.stdout.splitlines():
+                  if re.search(r'Failed at step (NAMESPACE|USER|CHROOT|EXEC|CHDIR|GROUP|CAPABILITIES|SECCOMP)|status=\d+/[A-Z_]+|Failed to set up mount namespacing|Failed to create mount point|Cannot assign requested address',line):
+                      print('SYSTEMD_DIAG='+line[:230])
+                  elif re.search(r'(Error|Exception|ERR_[A-Z_]+|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ENOTFOUND|MODULE_NOT_FOUND)',line):
+                      classes=re.findall(r'ERR_[A-Z0-9_]+|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ENOTFOUND|MODULE_NOT_FOUND|TypeError|ReferenceError|SyntaxError|Error:',line)
+                      print('APP_ERROR_CLASS='+','.join(classes))
+                      for known in ['must be','required','missing','undefined','production','permission denied','Cannot find package','Cannot find module','getaddrinfo','read-only file system','certificate','invalid','expected','not allowed']:
+                          if known.lower() in line.lower():print('APP_ERROR_CATEGORY='+known)
+          print('NODE_EXISTS='+str((base/'rootfs/usr/local/bin/node').exists()))
+          print('WEB_ENV_EXISTS='+str((base/'private/web.env').exists()))
+          print('NGINX_OK='+str(subprocess.run(['nginx','-t'],capture_output=True).returncode==0))
+          PY
