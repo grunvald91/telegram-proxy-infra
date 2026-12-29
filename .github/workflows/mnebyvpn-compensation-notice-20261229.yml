@@ -1,4 +1,4 @@
-name: MNEBYVPN send only verified 27 Dec bonus notices
+name: MNEBYVPN read-only contact availability for 27 Dec compensation
 on:
   push:
     branches: [ops/paid-compensation-notice-20261229]
@@ -18,14 +18,35 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Validate script and send to exact audited recipients
+      - name: Count verified account contacts and manual sale labels (no send)
         shell: bash
         run: |
           set -Eeuo pipefail
           umask 077
           test -n "$SSHPASS"
-          python3 -m py_compile ops/compensation-notice-20261229/send.py
           command -v sshpass >/dev/null || { sudo apt-get update -qq && sudo apt-get install -qq -y sshpass; }
           HOST=$(sed -nE "s/^      HOST: '([0-9.]+)'$/\1/p" .github/workflows/mnebyvpn-current-deployment-audit.yml)
           [[ "$HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          sshpass -e ssh -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "root@$HOST" 'python3 -' <ops/compensation-notice-20261229/send.py
+          sshpass -e ssh -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "root@$HOST" 'docker exec -i mnebyvpn-stage-postgres psql -qAtX -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage' <<'SQL'
+          BEGIN READ ONLY;
+          SET LOCAL statement_timeout='10s';
+          WITH recipients AS (
+             SELECT DISTINCT public.mnebyvpn_account_canonical_id(e.account_id) AS account
+             FROM public.service_compensation_grants g JOIN public.entitlements e ON e.id=g.entitlement_id
+             WHERE g.operation_key='vpn_outage_20261227_10d'
+          ), contacts AS (
+            SELECT r.account,public.mnebyvpn_account_telegram_id(r.account) IS NOT NULL AS telegram,
+              EXISTS (SELECT 1 FROM public.mnebyvpn_account_member_ids(r.account) m(id)
+                JOIN public.accounts a ON a.id=m.id WHERE a.email_address IS NOT NULL) AS email,
+              EXISTS (SELECT 1 FROM public.mnebyvpn_account_member_ids(r.account) m(id)
+                JOIN public.orders o ON o.account_id=m.id
+                JOIN public.manual_sales s ON s.order_id=o.id) AS manual_label
+            FROM recipients r
+          )
+          SELECT json_build_object('accounts',count(*),'email',count(*) FILTER(WHERE email),
+            'telegram',count(*) FILTER(WHERE telegram),
+            'no_email_or_tg_with_manual_label',count(*) FILTER(WHERE NOT email AND NOT telegram AND manual_label),
+            'no_email_or_tg_or_label',count(*) FILTER(WHERE NOT email AND NOT telegram AND NOT manual_label))
+          FROM contacts;
+          COMMIT;
+          SQL
