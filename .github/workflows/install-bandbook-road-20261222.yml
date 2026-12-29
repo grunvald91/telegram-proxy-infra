@@ -26,7 +26,7 @@ jobs:
           done
           sha256sum -c <<'HASH'
           f097ba6f16b8e659d5fe41dea671a1026fd1ccea28857075f62aa4483788f82a  style.css
-          32f6ad37f7dd19e7582faa6e00526cee4a726e6885bdea3d19fa9c2300843e37  app.js
+          f5ee212186b589f1061809548ded7278e25db24fdb167b6c9372204010243599  app.js
           HASH
           python3 - <<'PY'
           from pathlib import Path
