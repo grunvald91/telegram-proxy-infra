@@ -1,0 +1,103 @@
+name: Finalize website transfer after authoritative DNS switches to Germany
+on:
+  push:
+    branches: [ops/mnebyvpn-web-relocation-20261230]
+    paths: ['.github/workflows/owner-web-relocation-ru-retire-20261230.yml']
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Require all authoritative DNS servers to show the new root and preserve www CNAME
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dnsutils >/dev/null
+          for i in $(seq 1 36); do
+            ok=yes
+            for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
+              a=$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site A | sort -u)
+              cn=$(dig +time=2 +tries=1 +short @"$ns" www.mnebyvpn.site CNAME | sort -u)
+              v6=$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site AAAA | sort -u)
+              if [[ "$a" != 89.125.90.101 || "$cn" != mnebyvpn.site. || -n "$v6" ]]; then ok=no; fi
+            done
+            if [[ "$ok" == yes ]]; then echo 'AUTHORITATIVE_DNS_DE=PASS'; exit 0; fi
+            echo "DNS_PENDING_ATTEMPT=$i"
+            sleep 20
+          done
+          echo 'DNS_NOT_CHANGED_NO_RU_MUTATION'
+          exit 2
+      - name: Verify DE public TLS and application immediately before cutover
+        run: |
+          set -Eeuo pipefail
+          for path in / /api/plans /api/auth/options /neo.css /robots.txt /sitemap.xml; do
+            code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 --resolve "mnebyvpn.site:443:89.125.90.101" "https://mnebyvpn.site$path")
+            test "$code" = 200
+          done
+          echo 'DE_EXTERNAL_CUTOVER_HEALTH=PASS'
+  retire:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    concurrency:
+      group: mnebyvpn-auto-public-deploy
+      cancel-in-progress: false
+    permissions: {contents: read, actions: write}
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Confirm staged release and disable only old RU website auto-deploy
+        run: |
+          set -Eeuo pipefail
+          python3 -m py_compile scripts/owner-web-relocation-ru-retire-20261230.py
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass dnsutils >/dev/null
+          # Never retire if DNS was changed back in the interval.
+          for ns in ns1.jino.ru ns2.jino.ru ns3.jino.ru ns4.jino.ru; do
+            test "$(dig +time=2 +tries=1 +short @"$ns" mnebyvpn.site A)" = 89.125.90.101
+          done
+          curl --noproxy '*' -fsS --max-time 12 --resolve 'mnebyvpn.site:443:89.125.90.101' https://mnebyvpn.site/api/plans >/dev/null
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml/disable" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)" = disabled_manually
+          echo 'OLD_RU_AUTO_PUBLIC_DEPLOY_DISABLED=PASS'
+      - name: Retire RU public website only
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          known="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+          export known DE_PASSWORD
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o LogLevel=ERROR)
+          cat > "$RUNNER_TEMP/retire-jump.sh" <<'JUMP'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export SSHPASS="$DE_PASSWORD"
+          exec sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=12 -o LogLevel=ERROR -W "$1:22" root@89.125.90.101
+          JUMP
+          chmod 700 "$RUNNER_TEMP/retire-jump.sh"
+          export SSHPASS="$RU_PASSWORD"
+          routeopts=()
+          if ! sshpass -e ssh -T "${opts[@]}" root@188.120.254.223 true; then
+            routeopts=(-o "ProxyCommand=$RUNNER_TEMP/retire-jump.sh 10.66.77.2")
+            if ! sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 true; then
+              routeopts=(-o "ProxyCommand=$RUNNER_TEMP/retire-jump.sh 188.120.254.223")
+              sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 true
+            fi
+          fi
+          sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 'python3 -' < scripts/owner-web-relocation-ru-retire-20261230.py
+      - name: Verify new site and old IP after removal
+        run: |
+          set -Eeuo pipefail
+          for h in mnebyvpn.site www.mnebyvpn.site; do
+            code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 --resolve "$h:443:89.125.90.101" "https://$h/")
+            if [[ "$h" == www.* ]]; then test "$code" = 301; else test "$code" = 200; fi
+            echo "NEW_DE_$h=$code"
+            old=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 --resolve "$h:443:188.120.254.223" "https://$h/" || true)
+            [[ "$old" != 200 && "$old" != 301 && "$old" != 302 ]]
+            echo "OLD_RU_$h=$old"
+          done
+          echo 'SITE_RELOCATION_VERIFIED=PASS'
