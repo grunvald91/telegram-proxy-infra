@@ -67,7 +67,8 @@ jobs:
               print(provider+'_DNS_DE=PASS')
           PY
           curl --noproxy '*' -fsS --max-time 12 --resolve 'mnebyvpn.site:443:89.125.90.101' https://mnebyvpn.site/api/plans >/dev/null
-          gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml/disable" >/dev/null
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)
+          if [[ "$state" == active ]]; then gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml/disable" >/dev/null; fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)" = disabled_manually
           echo 'OLD_RU_AUTO_PUBLIC_DEPLOY_DISABLED=PASS'
       - name: Retire RU public website only
