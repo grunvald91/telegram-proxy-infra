@@ -13,8 +13,7 @@ for path in ('/run/lock/mnebyvpn-public-prepare.lock','/run/lock/mnebyvpn-public
     f=open(path,'a');fcntl.flock(f,fcntl.LOCK_EX);locks.append(f)
 base=pathlib.Path('/opt/mnebyvpn/public')
 marker=base/'web-relocated-to-de'
-assert code('https://mnebyvpn.site/','mnebyvpn.site:443:89.125.90.101')=='200'
-assert code('https://mnebyvpn.site/api/plans','mnebyvpn.site:443:89.125.90.101')=='200'
+# External Germany health is checked by the workflow independently before SSH.
 assert code('http://127.0.0.1:8793/readyz')=='200'
 db=run('docker','inspect','-f','{{.State.Status}}','mnebyvpn-stage-postgres').stdout.strip()
 assert db=='running'
