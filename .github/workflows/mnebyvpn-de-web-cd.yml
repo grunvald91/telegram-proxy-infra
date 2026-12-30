@@ -163,15 +163,28 @@ jobs:
           if [[ "$active" == "$SOURCE_SHA" ]]; then echo 'DE already current'; exit 0; fi
           base="/tmp/mnebyvpn-de-cd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           sshpass -e ssh "${opts[@]}" root@"$DE" "install -d -m 700 $base"
-          trap 'sshpass -e ssh "${opts[@]}" root@"$DE" "rm -f $base/rootfs.tar.gz $base/promote.sh; rmdir $base" || true' EXIT
+          final=no
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [[ "$final" != yes ]]; then
+              echo 'DE external verification or finalize failed; attempting guarded rollback'
+              sshpass -e ssh "${opts[@]}" root@"$DE" "if test -f /opt/mnebyvpn-web-relocated/pending_de_release; then bash $base/promote.sh $SOURCE_SHA $active rollback; fi" || echo '::error::Rollback not confirmed; inspect pending_de_release immediately'
+            fi
+            sshpass -e ssh "${opts[@]}" root@"$DE" "if test ! -f /opt/mnebyvpn-web-relocated/pending_de_release; then rm -f $base/rootfs.tar.gz $base/promote.sh; rmdir $base; fi" || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 143' TERM HUP INT
           sshpass -e scp "${opts[@]}" release/de-web-rootfs.tar.gz root@"$DE":"$base/rootfs.tar.gz"
           sshpass -e scp "${opts[@]}" scripts/mnebyvpn-de-web-promote.sh root@"$DE":"$base/promote.sh"
-          sshpass -e ssh "${opts[@]}" root@"$DE" "bash $base/promote.sh $SOURCE_SHA $active $base/rootfs.tar.gz $ARCHIVE_SHA"
-      - name: Verify public SNI, DNS, and read-only routes externally
-        run: |
-          set -Eeuo pipefail
+          sshpass -e ssh "${opts[@]}" root@"$DE" "bash $base/promote.sh $SOURCE_SHA $active prepare $base/rootfs.tar.gz $ARCHIVE_SHA"
+          # External runner probes must succeed before the server commits active_sha.
           for path in / /api/plans /api/auth/options /neo.css /robots.txt /sitemap.xml; do
             [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 --resolve mnebyvpn.site:443:$DE "https://mnebyvpn.site$path")" == 200 ]]
             [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 "https://mnebyvpn.site$path")" == 200 ]]
           done
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 --resolve www.mnebyvpn.site:443:$DE https://www.mnebyvpn.site/)" == 301 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 https://www.mnebyvpn.site/)" == 301 ]]
+          sshpass -e ssh "${opts[@]}" root@"$DE" "bash $base/promote.sh $SOURCE_SHA $active finalize"
+          final=yes
