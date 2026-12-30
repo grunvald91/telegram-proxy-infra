@@ -1,0 +1,180 @@
+name: Complete Germany website TLS renewal after DNS cutover
+on:
+  push:
+    branches: [ops/mnebyvpn-web-relocation-20261230]
+    paths: ['.github/workflows/owner-web-relocation-de-cert-20261230.yml']
+permissions: {contents: read, actions: read}
+concurrency:
+  group: mnebyvpn-web-relocation-de
+  cancel-in-progress: false
+jobs:
+  verify-and-renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Confirm DNS independently, current website and retired RU workflow
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json,urllib.request
+          for url in ('https://dns.google/resolve','https://cloudflare-dns.com/dns-query'):
+              for host in ('mnebyvpn.site','www.mnebyvpn.site'):
+                  for ty in ('A','AAAA'):
+                      req=urllib.request.Request(url+'?name='+host+'&type='+ty,headers={'Accept':'application/dns-json'})
+                      with urllib.request.urlopen(req,timeout=10) as r:d=json.load(r)
+                      assert d['Status']==0
+                      records=[x['data'] for x in d.get('Answer',[]) if x['type'] in (1,28)]
+                      assert records==(['89.125.90.101'] if ty=='A' else []),(host,ty)
+          print('INDEPENDENT_ROOT_WWW_DNS=PASS')
+          PY
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml --jq .state)" = disabled_manually
+          echo 'RU_WEB_AUTODEPLOY_DISABLED=PASS'
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            expected=200; [[ "$host" != www.* ]] || expected=301
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 "https://$host/")" = "$expected"
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 --resolve "$host:443:89.125.90.101" "https://$host/")" = "$expected"
+            test "$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 7 --resolve "$host:443:188.120.254.223" "https://$host/" || true)" = 000
+          done
+          echo 'PUBLIC_DE_AND_RU_REJECTION=PASS'
+      - name: Check origins and prove both HTTP challenge paths
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass >/dev/null
+          known="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+          export known DE_PASSWORD
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o LogLevel=ERROR)
+          de(){ SSHPASS="$DE_PASSWORD" sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 "$@"; }
+          cat > "$RUNNER_TEMP/cert-jump.sh" <<'JUMP'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export SSHPASS="$DE_PASSWORD"
+          exec sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=12 -o LogLevel=ERROR -W "$1:22" root@89.125.90.101
+          JUMP
+          chmod 700 "$RUNNER_TEMP/cert-jump.sh"
+          export SSHPASS="$RU_PASSWORD"
+          routeopts=()
+          if ! sshpass -e ssh -T "${opts[@]}" root@188.120.254.223 true; then
+            routeopts=(-o "ProxyCommand=$RUNNER_TEMP/cert-jump.sh 10.66.77.2")
+            if ! sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 true; then
+              routeopts=(-o "ProxyCommand=$RUNNER_TEMP/cert-jump.sh 188.120.254.223")
+              sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 true
+            fi
+          fi
+          sshpass -e ssh -T "${opts[@]}" "${routeopts[@]}" root@188.120.254.223 'set -eu; test -f /opt/mnebyvpn/public/web-relocated-to-de; test "$(docker inspect -f "{{.State.Running}}" mnebyvpn-public-web)" = false; test "$(docker inspect -f "{{.State.Status}}" mnebyvpn-stage-postgres)" = running; test "$(curl --noproxy "*" -s -o /dev/null -w "%{http_code}" --max-time 6 http://127.0.0.1:8793/readyz)" = 200'
+          echo 'RU_WEB_STOPPED_BOT_DB_HEALTHY=PASS'
+          de 'set -eu; systemctl is-active --quiet mnebyvpn-web-relocated.service mnebyvpn-web-relocated-tunnel.service; test "$(curl --noproxy "*" -fsS -o /dev/null -w "%{http_code}" --max-time 6 http://127.0.0.1:8792/healthz)" = 200; command -v certbot >/dev/null; openssl x509 -in /opt/mnebyvpn-web-relocated/tls/fullchain.pem -noout -dates; test -f /etc/nginx/conf.d/98-mnebyvpn-relocated-acme.conf'
+          token="mnebyvpn-check-$(openssl rand -hex 18)"
+          de "set -eu; install -d -m 755 /opt/mnebyvpn-web-relocated/acme/.well-known/acme-challenge; printf '%s' '$token' > /opt/mnebyvpn-web-relocated/acme/.well-known/acme-challenge/$token; chmod 644 /opt/mnebyvpn-web-relocated/acme/.well-known/acme-challenge/$token"
+          trap 'de "rm -f /opt/mnebyvpn-web-relocated/acme/.well-known/acme-challenge/$token"' EXIT
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            test "$(curl --noproxy '*' -fsS --max-time 12 --resolve "$host:80:89.125.90.101" "http://$host/.well-known/acme-challenge/$token")" = "$token"
+            test "$(curl --noproxy '*' -fsS --max-time 12 "http://$host/.well-known/acme-challenge/$token")" = "$token"
+          done
+          echo 'PUBLIC_HTTP_ACME_BOTH=PASS'
+      - name: Issue DE-only certificate and activate with rollback
+        run: |
+          set -Eeuo pipefail
+          export SSHPASS="$DE_PASSWORD"
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o LogLevel=ERROR)
+          sshpass -e ssh -T "${opts[@]}" root@89.125.90.101 'bash -s' <<'DE'
+          set -Eeuo pipefail
+          umask 077
+          exec 9>/run/lock/mnebyvpn-web-relocated-cert.lock
+          flock -x 9
+          base=/opt/mnebyvpn-web-relocated
+          cert=/etc/letsencrypt/live/mnebyvpn-de
+          vhost=/etc/nginx/sites-available/mnebyvpn-relocated.conf
+          hook=$base/private/reload-mnebyvpn-nginx
+          test -f "$vhost"
+          grep -Eq 'server_name[[:space:]]+mnebyvpn\.site[[:space:]]+www\.mnebyvpn\.site[[:space:]]*;' "$vhost"
+          grep -q 'proxy_pass http://127.0.0.1:8792' "$vhost"
+          cat > "$hook" <<'HOOK'
+          #!/bin/sh
+          set -eu
+          [ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/mnebyvpn-de ] || exit 0
+          grep -q '/etc/letsencrypt/live/mnebyvpn-de/fullchain.pem' /etc/nginx/sites-available/mnebyvpn-relocated.conf || exit 0
+          nginx -t
+          systemctl reload nginx
+          HOOK
+          chmod 700 "$hook"
+          certbot certonly --webroot -w "$base/acme" --cert-name mnebyvpn-de -d mnebyvpn.site -d www.mnebyvpn.site --non-interactive --agree-tos --email Grunvaldlab@gmail.com --keep-until-expiring --deploy-hook "$hook"
+          openssl x509 -in "$cert/fullchain.pem" -checkend 604800 -noout
+          openssl x509 -in "$cert/fullchain.pem" -noout -checkhost mnebyvpn.site
+          openssl x509 -in "$cert/fullchain.pem" -noout -checkhost www.mnebyvpn.site
+          test -s "$cert/privkey.pem"
+          grep -F "$base/acme" /etc/letsencrypt/renewal/mnebyvpn-de.conf >/dev/null
+          grep -F "$hook" /etc/letsencrypt/renewal/mnebyvpn-de.conf >/dev/null
+          echo 'DE_CERT_ISSUED_RENEWAL_HOOK=PASS'
+          backup=$(mktemp "$base/private/tls-vhost-backup.XXXXXXXX")
+          cp -p "$vhost" "$backup"
+          tmp=$(mktemp "$(dirname "$vhost")/.mnebyvpn-relocated.XXXXXXXX")
+          rollback(){ cp -p "$backup" "$tmp"; mv -f "$tmp" "$vhost"; nginx -t; systemctl reload nginx; echo 'DE_CERT_VHOST_ROLLBACK=PASS'; }
+          trap 'rollback' ERR
+          sed -e "s|$base/tls/fullchain.pem|$cert/fullchain.pem|g" -e "s|$base/tls/privkey.pem|$cert/privkey.pem|g" "$vhost" > "$tmp"
+          grep -F "$cert/fullchain.pem" "$tmp" >/dev/null
+          grep -F "$cert/privkey.pem" "$tmp" >/dev/null
+          ! grep -F "$base/tls/" "$tmp" >/dev/null
+          chmod --reference="$vhost" "$tmp"
+          chown --reference="$vhost" "$tmp"
+          mv -f "$tmp" "$vhost"
+          nginx -t
+          systemctl reload nginx
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            expected=200; [[ "$host" != www.* ]] || expected=301
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 --resolve "$host:443:127.0.0.1" "https://$host/")" = "$expected"
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 --resolve "$host:443:89.125.90.101" "https://$host/")" = "$expected"
+          done
+          for p in /api/plans /api/auth/options /robots.txt /sitemap.xml; do
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 --resolve mnebyvpn.site:443:89.125.90.101 "https://mnebyvpn.site$p")" = 200
+          done
+          trap - ERR
+          echo 'DE_TLS_ACTIVATED=PASS'
+          if systemctl is-active --quiet certbot.timer; then
+            echo 'DE_CERTBOT_TIMER=ACTIVE'
+          else
+            # This timer renews only the certificate just created and no other lineage.
+            cat >/etc/systemd/system/mnebyvpn-de-cert-renew.service <<'SERVICE'
+          [Unit]
+          Description=Renew only the MNEBYVPN public DE TLS certificate
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/certbot renew --cert-name mnebyvpn-de --quiet
+          SERVICE
+            test -x /usr/bin/certbot
+            cat >/etc/systemd/system/mnebyvpn-de-cert-renew.timer <<'TIMER'
+          [Unit]
+          Description=Daily check of MNEBYVPN DE TLS certificate
+          [Timer]
+          OnCalendar=*-*-* 04:32:00
+          RandomizedDelaySec=1h
+          Persistent=true
+          [Install]
+          WantedBy=timers.target
+          TIMER
+            systemctl daemon-reload
+            systemctl enable --now mnebyvpn-de-cert-renew.timer
+            systemctl is-active --quiet mnebyvpn-de-cert-renew.timer
+            echo 'DE_CERTBOT_TIMER=DEDICATED_ACTIVE'
+          fi
+          openssl x509 -in "$cert/fullchain.pem" -noout -dates -fingerprint -sha256
+          DE
+      - name: Confirm public TLS and certificate fingerprint
+        run: |
+          set -Eeuo pipefail
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            expected=200; [[ "$host" != www.* ]] || expected=301
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 "https://$host/")" = "$expected"
+            openssl s_client -connect 89.125.90.101:443 -servername "$host" -verify_hostname "$host" -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -dates -fingerprint -sha256
+          done
+          for p in /api/plans /api/auth/options /neo.css /robots.txt /sitemap.xml; do
+            test "$(curl --noproxy '*' -fsS -o /dev/null -w '%{http_code}' --max-time 12 "https://mnebyvpn.site$p")" = 200
+          done
+          echo 'DE_PUBLIC_TLS_RENEWAL_VERIFIED=PASS'
