@@ -34,6 +34,7 @@ PREVIOUS="$BASE/previous-$OLD"
 [[ ! -e "$CANDIDATE" && ! -e "$PREVIOUS" ]]
 mkdir -m 755 "$CANDIDATE"
 finished=no
+cutover_started=no
 probe() {
   local host="$1" path="$2" code="$3"
   [[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$host:443:127.0.0.1" "https://$host$path") == "$code" ]]
@@ -61,6 +62,7 @@ cleanup() {
       for i in $(seq 1 25); do public_probes && { echo 'DE_ROLLBACK=PASS'; exit 2; }; sleep 1; done
       echo 'CRITICAL: rollback health failed'; exit 3
     fi
+    if [[ $cutover_started == yes ]]; then systemctl start "$UNIT" || { echo 'CRITICAL: restart of original release failed'; exit 3; }; fi
     if [[ -d "$CANDIDATE" ]]; then rm -rf -- "$CANDIDATE"; fi
   fi
   exit "$rc"
@@ -109,6 +111,7 @@ catalog_flags() {
 }
 public_probes
 old_flags="$(catalog_flags)"
+cutover_started=yes
 systemctl stop "$UNIT"
 mv "$ROOT" "$PREVIOUS"
 mv "$CANDIDATE" "$ROOT"
