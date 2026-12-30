@@ -43,7 +43,13 @@ class PromotionTest(unittest.TestCase):
    digest=hashlib.sha256(archive.read_bytes()).hexdigest()
    trace=p/'trace'
    env=dict(os.environ,PATH=str(fake)+':'+os.environ['PATH'],TEST_BASE=str(b),TEST_TRACE=str(trace),TEST_MODE=mode)
-   r=subprocess.run(['bash',str(cmd),NEW,OLD,str(archive),digest],env=env,capture_output=True,text=True,timeout=10)
+   r=subprocess.run(['bash',str(cmd),NEW,OLD,'prepare',str(archive),digest],env=env,capture_output=True,text=True,timeout=10)
+   if r.returncode==0:
+    self.assertEqual((b/'active_sha').read_text().strip(),OLD)
+    self.assertEqual((b/'pending_de_release').read_text().strip(),OLD+' '+NEW)
+    action='rollback' if mode=='externalfail' else 'finalize'
+    r=subprocess.run(['bash',str(cmd),NEW,OLD,action],env=env,capture_output=True,text=True,timeout=10)
+    self.assertFalse((b/'pending_de_release').exists(),r.stdout+r.stderr)
    return r, (b/'active_sha').read_text().strip(), (root/'old').exists(), trace.read_text() if trace.exists() else ''
  def test_success(self):
   r,sha,old,trace=self.run_case('ok'); self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(sha,NEW); self.assertFalse(old); self.assertIn('DE_PUBLIC_PROMOTION=PASS',r.stdout)
@@ -53,6 +59,8 @@ class PromotionTest(unittest.TestCase):
   r,sha,old,trace=self.run_case('cutoverfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_ROLLBACK=PASS',r.stdout)
  def test_feature_flag_change_rolls_back(self):
   r,sha,old,trace=self.run_case('flagsfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_ROLLBACK=PASS',r.stdout)
+ def test_external_failure_rolls_back(self):
+  r,sha,old,trace=self.run_case('externalfail'); self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_EXTERNAL_ROLLBACK=PASS',r.stdout)
  def test_stale_active_sha_refuses(self):
   r,sha,old,trace=self.run_case('ok','3'*40); self.assertNotEqual(r.returncode,0); self.assertTrue(old); self.assertEqual(trace,'')
 if __name__=='__main__': unittest.main()
