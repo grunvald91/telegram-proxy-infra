@@ -33,7 +33,6 @@ CANDIDATE="$BASE/candidate-$SHA"
 PREVIOUS="$BASE/previous-$OLD"
 [[ ! -e "$CANDIDATE" && ! -e "$PREVIOUS" ]]
 mkdir -m 755 "$CANDIDATE"
-switched=no
 finished=no
 probe() {
   local host="$1" path="$2" code="$3"
@@ -67,6 +66,7 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM HUP INT
 # Tar originates from exact green GitHub checkout, immutable docker export.
 tar -xzf "$ARCHIVE" --numeric-owner -C "$CANDIDATE"
 test -x "$CANDIDATE/usr/local/bin/node"
@@ -103,7 +103,12 @@ systemctl stop "$CANARY"
 echo 'DE_ISOLATED_CANARY=PASS'
 # Before cutover, confirm previous release reachable. Do not start a
 # parallel process with real environment or run migrations here.
+catalog_flags() {
+  curl -fsS --max-time 10 http://127.0.0.1:8792/api/plans |
+    python3 -c 'import json,sys; p=json.load(sys.stdin); keys=("checkoutEnabled","loginEnabled","emailLoginEnabled"); assert all(isinstance(p[x],bool) for x in keys); print(json.dumps([p[x] for x in keys]))'
+}
 public_probes
+old_flags="$(catalog_flags)"
 systemctl stop "$UNIT"
 mv "$ROOT" "$PREVIOUS"
 mv "$CANDIDATE" "$ROOT"
@@ -112,7 +117,7 @@ ok=no
 for i in $(seq 1 25); do if public_probes; then ok=yes; break; fi; sleep 1; done
 [[ $ok == yes ]]
 # Validate catalog JSON rather than only HTTP and preserve the prior flags.
-curl -fsS --max-time 10 http://127.0.0.1:8792/api/plans | python3 -c 'import json,sys; p=json.load(sys.stdin); assert isinstance(p,dict) and all(isinstance(p[x],bool) for x in ("checkoutEnabled","loginEnabled","emailLoginEnabled"))'
+[[ $(catalog_flags) == "$old_flags" ]]
 # Only after all checks mark release live; retain previous directory for recovery.
 printf '%s\n' "$SHA" > "$BASE/.active_sha.new"
 chmod 644 "$BASE/.active_sha.new"
