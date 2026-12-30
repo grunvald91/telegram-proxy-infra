@@ -143,6 +143,11 @@ jobs:
           [[ "$(gh api repos/grunvald91/Mnebyvpn/branches/main --jq .commit.sha)" == "$SOURCE_SHA" ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)" == disabled_manually ]]
           [[ "$(sha256sum release/de-web-rootfs.tar.gz | cut -d' ' -f1)" == "$ARCHIVE_SHA" ]]
+          # Old IP must not serve or forward either website hostname.
+          for host in mnebyvpn.site www.mnebyvpn.site; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$host:443:$RU" "https://$host/" 2>/dev/null || true)"
+            [[ "$code" == 000 ]]
+          done
           sudo apt-get update -qq && sudo apt-get install -qq sshpass
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=15 -o LogLevel=ERROR)
           # Strictly read-only, scope only migration filenames; no staging web,
