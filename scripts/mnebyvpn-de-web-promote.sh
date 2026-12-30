@@ -8,9 +8,9 @@ CANARY=mnebyvpn-web-offline-canary.service
 ROOT="$BASE/rootfs"
 SHA="${1:?target SHA}"
 OLD="${2:?expected currently active SHA}"
-ARCHIVE="${3:?rootfs archive}"
-DIGEST="${4:?archive sha256}"
-[[ $SHA =~ ^[0-9a-f]{40}$ && $OLD =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^[0-9a-f]{64}$ ]]
+MODE="${3:?prepare, finalize or rollback}"
+[[ $SHA =~ ^[0-9a-f]{40}$ && $OLD =~ ^[0-9a-f]{40}$ ]]
+[[ "$MODE" == prepare || "$MODE" == finalize || "$MODE" == rollback ]]
 [[ $(id -u) == 0 ]]
 [[ -d $ROOT && ! -L $ROOT ]]
 [[ $(cat "$BASE/active_sha") == "$OLD" ]]
@@ -20,6 +20,40 @@ test -s "$BASE/private/web.env"
 exec 9>/run/lock/mnebyvpn-de-web-deploy.lock
 flock -n 9
 [[ $(cat "$BASE/active_sha") == "$OLD" ]]
+PENDING="$BASE/pending_de_release"
+PREVIOUS="$BASE/previous-$OLD"
+if [[ "$MODE" != prepare ]]; then
+  [[ -f "$PENDING" && $(cat "$PENDING") == "$OLD $SHA" ]]
+  [[ -d "$PREVIOUS" && ! -L "$PREVIOUS" && -d "$ROOT" && ! -L "$ROOT" ]]
+  if [[ "$MODE" == finalize ]]; then
+    systemctl is-active --quiet "$UNIT"
+    printf '%s\n' "$SHA" > "$BASE/.active_sha.new"
+    chmod 644 "$BASE/.active_sha.new"
+    mv -f "$BASE/.active_sha.new" "$BASE/active_sha"
+    rm -f "$PENDING"
+    echo 'DE_PUBLIC_PROMOTION=PASS'
+    exit 0
+  fi
+  FAILED="$BASE/failed-$SHA"
+  [[ ! -e "$FAILED" ]]
+  systemctl stop "$UNIT"
+  mv "$ROOT" "$FAILED"
+  mv "$PREVIOUS" "$ROOT"
+  if ! systemctl start "$UNIT"; then echo 'CRITICAL: external rollback start failed'; exit 3; fi
+  for i in $(seq 1 25); do
+    if [[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve mnebyvpn.site:443:127.0.0.1 https://mnebyvpn.site/) == 200 ]]; then
+      rm -f "$PENDING"
+      echo 'DE_EXTERNAL_ROLLBACK=PASS'
+      exit 0
+    fi
+    sleep 1
+  done
+  echo 'CRITICAL: external rollback health failed'; exit 3
+fi
+[[ ! -e "$PENDING" ]]
+ARCHIVE="${4:?rootfs archive}"
+DIGEST="${5:?archive sha256}"
+[[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
 systemctl is-active --quiet "$UNIT"
 systemctl is-active --quiet mnebyvpn-web-relocated-tunnel.service
 [[ $(systemctl show "$UNIT" -p RootDirectory --value) == "$ROOT" ]]
@@ -30,7 +64,6 @@ systemctl is-active --quiet mnebyvpn-web-relocated-tunnel.service
 [[ $(df -Pk "$BASE" | awk 'END{print $4}') -gt 1048576 ]]
 [[ $(awk '/MemAvailable:/{print $2}' /proc/meminfo) -gt 400000 ]]
 CANDIDATE="$BASE/candidate-$SHA"
-PREVIOUS="$BASE/previous-$OLD"
 [[ ! -e "$CANDIDATE" && ! -e "$PREVIOUS" ]]
 mkdir -m 755 "$CANDIDATE"
 finished=no
@@ -122,8 +155,7 @@ for i in $(seq 1 25); do if public_probes; then ok=yes; break; fi; sleep 1; done
 # Validate catalog JSON rather than only HTTP and preserve the prior flags.
 [[ $(catalog_flags) == "$old_flags" ]]
 # Only after all checks mark release live; retain previous directory for recovery.
-printf '%s\n' "$SHA" > "$BASE/.active_sha.new"
-chmod 644 "$BASE/.active_sha.new"
-mv -f "$BASE/.active_sha.new" "$BASE/active_sha"
+printf '%s %s\n' "$OLD" "$SHA" > "$BASE/.pending_de_release.new"
+mv -f "$BASE/.pending_de_release.new" "$PENDING"
 finished=yes
-echo 'DE_PUBLIC_PROMOTION=PASS'
+echo 'DE_PUBLIC_PENDING_EXTERNAL=PASS'
