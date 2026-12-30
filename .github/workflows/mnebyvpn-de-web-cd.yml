@@ -1,0 +1,175 @@
+name: MNEBYVPN public web DE guarded CD
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mnebyvpn-de-web-cd.yml'
+      - 'scripts/mnebyvpn-de-web-promote.sh'
+  workflow_dispatch:
+    inputs:
+      approve_de_release:
+        description: Explicitly approve DE-only deployment after review
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-de-web-cd
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    outputs:
+      source: ${{ steps.gate.outputs.source }}
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: infra
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: main
+          path: vpn
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact green source main CI
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          sha="$(git -C vpn rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api 'repos/grunvald91/Mnebyvpn/actions/workflows/offline-contracts.yml/runs?branch=main&status=success&per_page=20' > "$RUNNER_TEMP/ci.json"
+          python3 - "$sha" "$RUNNER_TEMP/ci.json" <<'PY'
+          import json,sys
+          sha,path=sys.argv[1:]
+          runs=json.load(open(path))['workflow_runs']
+          assert any(r['head_sha']==sha and r['event']=='push' and r['head_branch']=='main' and r['conclusion']=='success' and r['name']=='Offline code and database contracts' for r in runs), 'Exact source main CI not verified'
+          PY
+          echo "source=$sha" >> "$GITHUB_OUTPUT"
+      - name: Validate deployment script and source migration manifest
+        run: |
+          set -Eeuo pipefail
+          bash -n infra/scripts/mnebyvpn-de-web-promote.sh
+          find vpn/db/migrations -maxdepth 1 -type f -name '*.sql' -printf '%f\n' | sort > "$RUNNER_TEMP/migrations.txt"
+          test -s "$RUNNER_TEMP/migrations.txt"
+          ! grep -vE '^[0-9]{4}_[A-Za-z0-9_]+[.]sql$' "$RUNNER_TEMP/migrations.txt"
+      - name: Build current canonical web runtime, no real data or credentials
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/Dockerfile" <<'DOCKER'
+          FROM node:22.16.0-alpine
+          WORKDIR /srv/mnebyvpn
+          COPY package.json ./
+          RUN npm install --omit=dev --ignore-scripts --no-audit --no-fund
+          COPY apps ./apps
+          COPY packages ./packages
+          USER node
+          CMD ["node","--experimental-strip-types","apps/web/src/server.ts"]
+          DOCKER
+          docker build --quiet --tag de-web-candidate -f "$RUNNER_TEMP/Dockerfile" vpn
+      - name: Offline container canary must have no network or private keys
+        run: |
+          set -Eeuo pipefail
+          docker run -d --name de-web-offline --network none \
+            -e NODE_ENV=production -e MNEBYVPN_ENV=offline-test \
+            -e WEB_BASE_URL=http://127.0.0.1:18792 -e WEB_PORT=18792 \
+            -e DATABASE_URL=postgresql://offline:offline@127.0.0.1:55433/offline \
+            -e WEB_SESSION_SECRET=offline-only-not-a-real-secret-000000000000 de-web-candidate
+          trap 'docker rm -f de-web-offline >/dev/null 2>&1 || true' EXIT
+          ok=no
+          for i in $(seq 1 25); do
+            if docker exec de-web-offline node -e "fetch('http://127.0.0.1:18792/healthz').then(r=>{if(r.status!==200)process.exit(1)}).catch(()=>process.exit(1))"; then ok=yes; break; fi
+            sleep 1
+          done
+          [[ $ok == yes ]]
+          docker exec de-web-offline node --input-type=module -e '
+            for(const [path,status] of [["/",200],["/neo.css",200],["/robots.txt",200],["/sitemap.xml",200],["/api/auth/options",200],["/readyz",503]]) {
+              const r=await fetch("http://127.0.0.1:18792"+path);
+              if(r.status!==status)throw Error(path+" returned "+r.status);
+            }'
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' de-web-offline)" = none
+      - name: Export immutable container filesystem
+        id: export
+        run: |
+          set -Eeuo pipefail
+          id="$(docker create de-web-candidate)"
+          trap 'docker rm "$id" >/dev/null' EXIT
+          docker export "$id" | gzip > "$RUNNER_TEMP/de-web-rootfs.tar.gz"
+          sha256sum "$RUNNER_TEMP/de-web-rootfs.tar.gz" | cut -d' ' -f1 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: de-web-rootfs
+          path: |
+            ${{ runner.temp }}/de-web-rootfs.tar.gz
+            ${{ runner.temp }}/migrations.txt
+          retention-days: 1
+  promote:
+    # No scheduled execution and no deployment from PRs or arbitrary branches.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.approve_de_release == true
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DE: 89.125.90.101
+      RU: 188.120.254.223
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      SOURCE_SHA: ${{ needs.build.outputs.source }}
+      ARCHIVE_SHA: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: de-web-rootfs
+          path: release
+      - name: Check legacy workflow disabled, current source unchanged, and canonical DB schema already applied
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$(gh api repos/grunvald91/Mnebyvpn/branches/main --jq .commit.sha)" == "$SOURCE_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mnebyvpn-main-auto-public.yml" --jq .state)" == disabled_manually ]]
+          [[ "$(sha256sum release/de-web-rootfs.tar.gz | cut -d' ' -f1)" == "$ARCHIVE_SHA" ]]
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=15 -o LogLevel=ERROR)
+          # Strictly read-only, scope only migration filenames; no staging web,
+          # credentials, customer records, or migration execution on RU.
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@"$RU" 'test -f /opt/mnebyvpn/public/web-relocated-to-de; test "$(docker inspect -f "{{.State.Running}}" mnebyvpn-public-web)" = false; docker exec mnebyvpn-stage-postgres psql -X -At -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage -c "SELECT file_name FROM deployment_schema_migrations ORDER BY file_name"' > "$RUNNER_TEMP/ledger.txt"
+          sort -u "$RUNNER_TEMP/ledger.txt" > "$RUNNER_TEMP/ledger.sorted"
+          if [[ -n "$(comm -23 release/migrations.txt "$RUNNER_TEMP/ledger.sorted")" ]]; then
+            echo '::error::Unapplied migrations: stop; run separately reviewed PGDMP-backed migration-only workflow first'
+            exit 2
+          fi
+      - name: Deploy exclusively to pinned DE89 with canary and rollback
+        run: |
+          set -Eeuo pipefail
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=15 -o LogLevel=ERROR)
+          export SSHPASS="$DE_PASSWORD"
+          active="$(sshpass -e ssh "${opts[@]}" root@"$DE" 'cat /opt/mnebyvpn-web-relocated/active_sha')"
+          [[ "$active" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$active" == "$SOURCE_SHA" ]]; then echo 'DE already current'; exit 0; fi
+          base="/tmp/mnebyvpn-de-cd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          sshpass -e ssh "${opts[@]}" root@"$DE" "install -d -m 700 $base"
+          trap 'sshpass -e ssh "${opts[@]}" root@"$DE" "rm -f $base/rootfs.tar.gz $base/promote.sh; rmdir $base" || true' EXIT
+          sshpass -e scp "${opts[@]}" release/de-web-rootfs.tar.gz root@"$DE":"$base/rootfs.tar.gz"
+          sshpass -e scp "${opts[@]}" scripts/mnebyvpn-de-web-promote.sh root@"$DE":"$base/promote.sh"
+          sshpass -e ssh "${opts[@]}" root@"$DE" "bash $base/promote.sh $SOURCE_SHA $active $base/rootfs.tar.gz $ARCHIVE_SHA"
+      - name: Verify public SNI, DNS, and read-only routes externally
+        run: |
+          set -Eeuo pipefail
+          for path in / /api/plans /api/auth/options /neo.css /robots.txt /sitemap.xml; do
+            [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 --resolve mnebyvpn.site:443:$DE "https://mnebyvpn.site$path")" == 200 ]]
+            [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 "https://mnebyvpn.site$path")" == 200 ]]
+          done
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 --resolve www.mnebyvpn.site:443:$DE https://www.mnebyvpn.site/)" == 301 ]]
