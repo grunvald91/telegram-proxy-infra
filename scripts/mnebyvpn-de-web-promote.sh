@@ -21,6 +21,7 @@ exec 9>/run/lock/mnebyvpn-de-web-deploy.lock
 flock -n 9
 [[ $(cat "$BASE/active_sha") == "$OLD" ]]
 PENDING="$BASE/pending_de_release"
+WATCHDOG="mnebyvpn-de-pending-rollback-$SHA.timer"
 PREVIOUS="$BASE/previous-$OLD"
 if [[ "$MODE" != prepare ]]; then
   [[ -f "$PENDING" && $(cat "$PENDING") == "$OLD $SHA" ]]
@@ -31,6 +32,7 @@ if [[ "$MODE" != prepare ]]; then
     chmod 644 "$BASE/.active_sha.new"
     mv -f "$BASE/.active_sha.new" "$BASE/active_sha"
     rm -f "$PENDING"
+    systemctl stop "$WATCHDOG" || true
     echo 'DE_PUBLIC_PROMOTION=PASS'
     exit 0
   fi
@@ -43,6 +45,7 @@ if [[ "$MODE" != prepare ]]; then
   for i in $(seq 1 25); do
     if [[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve mnebyvpn.site:443:127.0.0.1 https://mnebyvpn.site/) == 200 ]]; then
       rm -f "$PENDING"
+      systemctl stop "$WATCHDOG" || true
       echo 'DE_EXTERNAL_ROLLBACK=PASS'
       exit 0
     fi
@@ -92,7 +95,7 @@ cleanup() {
       if [[ -d "$ROOT" ]]; then mv "$ROOT" "$BASE/failed-$SHA"; fi
       mv "$PREVIOUS" "$ROOT"
       if ! systemctl start "$UNIT"; then echo 'CRITICAL: rollback start failed'; exit 3; fi
-      for i in $(seq 1 25); do public_probes && { echo 'DE_ROLLBACK=PASS'; exit 2; }; sleep 1; done
+      for i in $(seq 1 25); do public_probes && { rm -f "$PENDING"; systemctl stop "$WATCHDOG" || true; echo 'DE_ROLLBACK=PASS'; exit 2; }; sleep 1; done
       echo 'CRITICAL: rollback health failed'; exit 3
     fi
     if [[ $cutover_started == yes ]]; then systemctl start "$UNIT" || { echo 'CRITICAL: restart of original release failed'; exit 3; }; fi
@@ -157,5 +160,9 @@ for i in $(seq 1 25); do if public_probes; then ok=yes; break; fi; sleep 1; done
 # Only after all checks mark release live; retain previous directory for recovery.
 printf '%s %s\n' "$OLD" "$SHA" > "$BASE/.pending_de_release.new"
 mv -f "$BASE/.pending_de_release.new" "$PENDING"
+# If runner dies, an on-host timer independently restores the old release.
+# The upload directory is kept while pending. No new deploy can enter.
+SELF="$(realpath "$0")"
+systemd-run --quiet --unit="${WATCHDOG%.timer}" --on-active=5min --timer-property=AccuracySec=5s /bin/bash "$SELF" "$SHA" "$OLD" rollback
 finished=yes
 echo 'DE_PUBLIC_PENDING_EXTERNAL=PASS'
