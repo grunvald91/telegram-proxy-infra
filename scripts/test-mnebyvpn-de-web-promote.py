@@ -19,7 +19,7 @@ class PromotionTest(unittest.TestCase):
       show) case "$*" in *RootDirectory*) echo "$TEST_BASE/rootfs";; *User*) echo mnebyweb-app;; *MainPID*) echo 777;; esac ;;
       start|stop) echo "$*" >> "$TEST_TRACE";;
       *) exit 99;; esac''',
-    'systemd-run':'echo canary >> "$TEST_TRACE"',
+    'systemd-run':'''echo "$*" >> "$TEST_TRACE"; if [[ "$TEST_MODE" == watchdogfail && "$*" == *--on-active* ]]; then exit 1; fi''',
     'readlink':'if [[ "$1" == *777* ]]; then echo "net:[2]"; else echo "net:[1]"; fi',
     'nsenter':'''case "$*" in */readyz) echo 503;; *) [[ "$TEST_MODE" == canaryfail ]] && echo 500 || echo 200;; esac''',
     'curl':'''if [[ "$*" == *" -w "* ]]; then
@@ -52,13 +52,15 @@ class PromotionTest(unittest.TestCase):
     self.assertFalse((b/'pending_de_release').exists(),r.stdout+r.stderr)
    return r, (b/'active_sha').read_text().strip(), (root/'old').exists(), trace.read_text() if trace.exists() else ''
  def test_success(self):
-  r,sha,old,trace=self.run_case('ok'); self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(sha,NEW); self.assertFalse(old); self.assertIn('DE_PUBLIC_PROMOTION=PASS',r.stdout)
+  r,sha,old,trace=self.run_case('ok'); self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(sha,NEW); self.assertFalse(old); self.assertIn('DE_PUBLIC_PROMOTION=PASS',r.stdout); self.assertIn('--on-active=5min',trace)
  def test_canary_no_cutover(self):
   r,sha,old,trace=self.run_case('canaryfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertNotIn('stop mnebyvpn-web-relocated.service',trace)
  def test_cutover_failure_rolls_back(self):
   r,sha,old,trace=self.run_case('cutoverfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_ROLLBACK=PASS',r.stdout)
  def test_feature_flag_change_rolls_back(self):
   r,sha,old,trace=self.run_case('flagsfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_ROLLBACK=PASS',r.stdout)
+ def test_watchdog_failure_rolls_back(self):
+  r,sha,old,trace=self.run_case('watchdogfail'); self.assertNotEqual(r.returncode,0); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_ROLLBACK=PASS',r.stdout)
  def test_external_failure_rolls_back(self):
   r,sha,old,trace=self.run_case('externalfail'); self.assertEqual(r.returncode,0,r.stdout+r.stderr); self.assertEqual(sha,OLD); self.assertTrue(old); self.assertIn('DE_EXTERNAL_ROLLBACK=PASS',r.stdout)
  def test_stale_active_sha_refuses(self):
