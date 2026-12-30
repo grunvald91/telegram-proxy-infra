@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/mnebyvpn-de-web-cd.yml'
       - 'scripts/mnebyvpn-de-web-promote.sh'
+      - 'scripts/test-mnebyvpn-de-web-promote.py'
   workflow_dispatch:
     inputs:
       approve_de_release:
@@ -55,6 +56,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           bash -n infra/scripts/mnebyvpn-de-web-promote.sh
+          python3 infra/scripts/test-mnebyvpn-de-web-promote.py
           find vpn/db/migrations -maxdepth 1 -type f -name '*.sql' -printf '%f\n' | sort > "$RUNNER_TEMP/migrations.txt"
           test -s "$RUNNER_TEMP/migrations.txt"
           ! grep -vE '^[0-9]{4}_[A-Za-z0-9_]+[.]sql$' "$RUNNER_TEMP/migrations.txt"
