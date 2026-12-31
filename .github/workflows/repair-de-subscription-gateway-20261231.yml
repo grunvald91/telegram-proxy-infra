@@ -30,7 +30,7 @@ jobs:
           import pathlib, subprocess, re, tempfile, shutil, os, fcntl, time
           cfg=pathlib.Path('/etc/nginx/sites-available/mnebyvpn-telegram-8443.conf')
           tag='# MNEBYVPN_USER_SUBSCRIPTION_GET_GATEWAY'
-          old='http://10.66.77.2:8794'
+          old='http://ru188_web_8794'
           new='http://127.0.0.1:8792'
           bogus='A'*43
           routes=['/sub/'+bogus,'/install/'+bogus+'?client=incy','/vpn-install.js']
