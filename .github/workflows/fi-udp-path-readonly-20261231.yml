@@ -1,0 +1,108 @@
+name: FI217 bounded read-only UDP path diagnosis 20261231
+on:
+  push:
+    branches: [ops/fi-path-diagnosis-20261231]
+    paths: [.github/workflows/fi-udp-path-readonly-20261231.yml]
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-fleet-fi
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    environment: node-fi
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read-only service, firewall and synthetic UDP path proof
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$FI_USER" == root && -n "$RU_PASSWORD" && -n "$FI_PASSWORD" ]] || exit 2
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          work="$RUNNER_TEMP/fi-path-audit"
+          mkdir -m 0700 "$work"
+          opts=(-o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o PubkeyAuthentication=no -o PreferredAuthentications=password -o ConnectTimeout=12 -o LogLevel=ERROR)
+          ru(){ SSHPASS="$RU_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" root@188.120.254.223 "$@"; }
+          ru 'test -f /root/mnebyvpn-controller/fi-known_hosts; test ! -L /root/mnebyvpn-controller/fi-known_hosts; test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = 0:600; cat /root/mnebyvpn-controller/fi-known_hosts' > "$work/fi-known"
+          python3 - "$work/fi-known" <<'PY'
+          import base64,pathlib,sys
+          raw=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(raw)<512 and raw.count(b'\n')==1 and raw.endswith(b'\n')
+          host,kind,key=raw.decode('ascii').strip().split()
+          assert (host,kind)==('fi.mnebyvpn.site','ssh-ed25519')
+          decoded=base64.b64decode(key,validate=True)
+          assert len(decoded)==51 and decoded.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          PY
+          fi(){ SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" -o "UserKnownHostsFile=$work/fi-known" -o HostKeyAlias=fi.mnebyvpn.site root@217.11.167.91 "$@"; }
+          ru 'bash -se' <<'RU'
+          echo '--- RU ingress audit ---'
+          svc=mnebyvpn-fi-awg-ingress.service
+          systemctl show "$svc" -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp -p ActiveEnterTimestamp
+          if ss -H -lun 'sport = :51821' | grep -q '188\.120\.254\.223:51821'; then echo RU_UDP_LISTENER=YES;else echo RU_UDP_LISTENER=NO;fi
+          if iptables -C ufw-user-input -d 188.120.254.223/32 -i ens3 -p udp -m udp --dport 51821 -j ACCEPT 2>/dev/null; then echo RU_UFW_EXPECTED_RULE=YES;else echo RU_UFW_EXPECTED_RULE=NO;fi
+          if test -f /etc/mnebyvpn-fi-awg-ingress.conf && grep -qF 'proxy_pass 217.11.167.91:51821;' /etc/mnebyvpn-fi-awg-ingress.conf; then echo RU_UPSTREAM_CONFIG=EXPECTED;else echo RU_UPSTREAM_CONFIG=UNEXPECTED;fi
+          ip -4 route get 217.11.167.91 | awk '{for(i=1;i<=NF;i++)if($i=="dev")print "RU_ROUTE_DEV="$(i+1)}'
+          for x in nginx mnebydns-dot mnebyvpn-fi-monitor.timer;do echo "RU_SERVICE_$x=$(systemctl is-active "$x" || true)";done
+          journalctl -u "$svc" --since '48 hours ago' --no-pager -o cat | awk 'BEGIN{n=0;e=0;p=0} {n++; if(tolower($0)~/error|failed|timeout|refused|denied/)e++; if(tolower($0)~/too many open|worker_connections|no buffer/)p++} END{print "RU_INGRESS_JOURNAL_LINES="n;print "RU_INGRESS_JOURNAL_ERROR_LINES="e;print "RU_INGRESS_RESOURCE_WARNING_LINES="p}'
+          RU
+          fi 'bash -se' <<'FI'
+          echo '--- FI server audit ---'
+          for x in mnebyvpn-nodekit-awg@fi-test-01.service mnebyvpn-nodekit-awg-watchdog@fi-test-01.service;do systemctl show "$x" -p Id -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp;done
+          if ss -H -lun 'sport = :51821' | grep -q ':51821';then echo FI_UDP_LISTENER=YES;else echo FI_UDP_LISTENER=NO;fi
+          if ip link show awg0 >/dev/null 2>&1;then echo FI_AWG_INTERFACE=YES;else echo FI_AWG_INTERFACE=NO;fi
+          /opt/mnebyvpn-amneziawg/awg show awg0 latest-handshakes | awk -v now="$(date +%s)" 'BEGIN{total=0;recent=0;day=0} NF==2{total++;if($2>0&&now-$2<=900)recent++;if($2>0&&now-$2<=86400)day++}END{print "FI_PEERS_TOTAL="total;print "FI_PEERS_HANDSHAKE_15M="recent;print "FI_PEERS_HANDSHAKE_24H="day}'
+          /opt/mnebyvpn-amneziawg/awg show awg0 listen-port | awk '{print "FI_AWG_PORT=" $1}'
+          FI
+          # Each UDP datagram contains a unique run tag. Packet capture uses
+          # that tag only; never records unrelated packets or prints payloads.
+          tag=$(python3 -c 'import secrets;print(secrets.token_hex(4))')
+          capture=$(cat <<'CAP'
+          set +e
+          tag=$1
+          if ! command -v tcpdump >/dev/null; then echo CAPTURE_UNAVAILABLE; exit 0; fi
+          echo CAPTURE_READY
+          for label in relay direct;do
+            case "$label" in relay) typ=0x52454c59;; direct) typ=0x44495243;;esac
+            for dir in in out;do
+              (
+                n=$(timeout 15s tcpdump -ni any -Q "$dir" -q -l -c 3 "udp dst port 51821 and udp[8:4] = 0x$tag and udp[12:4] = $typ" 2>/dev/null | wc -l)
+                printf '%s_%s_count=%s\n' "$label" "$dir" "$n"
+              ) &
+            done
+          done
+          wait
+          CAP
+          )
+          # Single bounded read-only capture per host, matching only the probe.
+          printf '%s\n' "$capture" | ru "bash -s -- '$tag'" > "$work/ru-capture" & rp=$!
+          printf '%s\n' "$capture" | fi "bash -s -- '$tag'" > "$work/fi-capture" & fp=$!
+          for i in {1..10};do
+            if grep -Eq 'CAPTURE_READY|CAPTURE_UNAVAILABLE' "$work/ru-capture" && grep -Eq 'CAPTURE_READY|CAPTURE_UNAVAILABLE' "$work/fi-capture";then break;fi
+            sleep 1
+          done
+          sleep 1
+          python3 - "$tag" <<'PY'
+          import socket,sys,time
+          tag=bytes.fromhex(sys.argv[1])
+          for host,label in [('188.120.254.223',b'RELY'),('217.11.167.91',b'DIRC')]:
+              with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                  for _ in range(3):
+                      sock.sendto(tag+label+b'FI_READONLY_AUDIT',(host,51821))
+                      time.sleep(.2)
+          print('SYNTHETIC_UDP_SENT=6')
+          PY
+          wait "$rp" || echo RU_CAPTURE_SSH_FAILED
+          wait "$fp" || echo FI_CAPTURE_SSH_FAILED
+          sed 's/^/RU_/' "$work/ru-capture"
+          sed 's/^/FI_/' "$work/fi-capture"
+          echo 'READ_ONLY=true'
