@@ -88,6 +88,7 @@ jobs:
               webhook_before=probe('/mnebyvpn-telegram/webhook',False)[0]
               try:
                   assert cfg.read_text()==raw
+              assert raw in call('nginx','-T').stdout, 'Gateway site file not in loaded configuration'
                   write_atomic(out)
                   call('nginx','-t')
                   call('systemctl','reload','nginx')
