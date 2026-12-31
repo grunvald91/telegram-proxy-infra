@@ -43,7 +43,7 @@ jobs:
           decoded=base64.b64decode(key,validate=True)
           assert len(decoded)==51 and decoded.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
           PY
-          fi(){ SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" -o "UserKnownHostsFile=$work/fi-known" -o HostKeyAlias=fi.mnebyvpn.site root@217.11.167.91 "$@"; }
+          fi_node(){ SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F /dev/null "${opts[@]}" -o "UserKnownHostsFile=$work/fi-known" -o HostKeyAlias=fi.mnebyvpn.site root@217.11.167.91 "$@"; }
           ru 'bash -se' <<'RU'
           echo '--- RU ingress audit ---'
           svc=mnebyvpn-fi-awg-ingress.service
@@ -55,7 +55,7 @@ jobs:
           for x in nginx mnebydns-dot mnebyvpn-fi-monitor.timer;do echo "RU_SERVICE_$x=$(systemctl is-active "$x" || true)";done
           journalctl -u "$svc" --since '48 hours ago' --no-pager -o cat | awk 'BEGIN{n=0;e=0;p=0} {n++; if(tolower($0)~/error|failed|timeout|refused|denied/)e++; if(tolower($0)~/too many open|worker_connections|no buffer/)p++} END{print "RU_INGRESS_JOURNAL_LINES="n;print "RU_INGRESS_JOURNAL_ERROR_LINES="e;print "RU_INGRESS_RESOURCE_WARNING_LINES="p}'
           RU
-          fi 'bash -se' <<'FI'
+          fi_node 'bash -se' <<'FI'
           echo '--- FI server audit ---'
           for x in mnebyvpn-nodekit-awg@fi-test-01.service mnebyvpn-nodekit-awg-watchdog@fi-test-01.service;do systemctl show "$x" -p Id -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp;done
           if ss -H -lun 'sport = :51821' | grep -q ':51821';then echo FI_UDP_LISTENER=YES;else echo FI_UDP_LISTENER=NO;fi
@@ -85,7 +85,7 @@ jobs:
           )
           # Single bounded read-only capture per host, matching only the probe.
           printf '%s\n' "$capture" | ru "bash -s -- '$tag'" > "$work/ru-capture" & rp=$!
-          printf '%s\n' "$capture" | fi "bash -s -- '$tag'" > "$work/fi-capture" & fp=$!
+          printf '%s\n' "$capture" | fi_node "bash -s -- '$tag'" > "$work/fi-capture" & fp=$!
           for i in {1..10};do
             if grep -Eq 'CAPTURE_READY|CAPTURE_UNAVAILABLE' "$work/ru-capture" && grep -Eq 'CAPTURE_READY|CAPTURE_UNAVAILABLE' "$work/fi-capture";then break;fi
             sleep 1
