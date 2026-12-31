@@ -88,12 +88,16 @@ jobs:
               webhook_before=probe('/mnebyvpn-telegram/webhook',False)[0]
               try:
                   assert cfg.read_text()==raw
-              assert raw in call('nginx','-T').stdout, 'Gateway site file not in loaded configuration'
+                  assert raw in call('nginx','-T').stdout, 'Gateway site file not in loaded configuration'
                   write_atomic(out)
                   call('nginx','-t')
+                  assert out in call('nginx','-T').stdout, 'New gateway config not loaded by nginx'
                   call('systemctl','reload','nginx')
                   for route,status in zip(routes,['404','404','200']):
-                      observed,body=probe(route,False)
+                      for attempt in range(10):
+                          observed,body=probe(route,False)
+                          if observed==status:break
+                          time.sleep(2)
                       print('DE_CDN_EXPECTED_'+str(status)+'='+observed)
                       assert observed==status
                       if status=='200': assert 'incy://import/' in body
