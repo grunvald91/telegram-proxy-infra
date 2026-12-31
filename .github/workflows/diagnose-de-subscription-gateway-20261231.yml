@@ -1,0 +1,63 @@
+name: Read DE subscription upstream
+on:
+  push:
+    branches: [ops/subscription-gateway-de-20261231]
+    paths: ['.github/workflows/diagnose-de-subscription-gateway-20261231.yml']
+permissions: {contents: read}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass >/dev/null
+          export SSHPASS="$DE_PASSWORD"
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o UpdateHostKeys=no -o ConnectTimeout=10 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib, subprocess, re, tempfile, shutil, os, fcntl, time
+          cfg=pathlib.Path('/etc/nginx/sites-available/mnebyvpn-telegram-8443.conf')
+          tag='# MNEBYVPN_USER_SUBSCRIPTION_GET_GATEWAY'
+          old='http://10.66.77.2:8794'
+          new='http://127.0.0.1:8792'
+          bogus='A'*43
+          routes=['/sub/'+bogus,'/install/'+bogus+'?client=incy','/vpn-install.js']
+          def call(*args,check=True):
+              return subprocess.run(args,capture_output=True,text=True,check=check)
+          def probe(path, local):
+              args=['curl','--noproxy','*','--connect-timeout','4','--max-time','12','-sS','-w','\n%{http_code}']
+              if local: url='http://127.0.0.1:8792'+path
+              else:
+                  args+=['--resolve','cdn.servgo.ru:8443:89.125.90.101']
+                  url='https://cdn.servgo.ru:8443'+path
+              p=call(*args,url,check=False)
+              content,_,status=p.stdout.rpartition('\n')
+              return status,content
+          assert cfg.is_file() and not cfg.is_symlink()
+          assert call('systemctl','is-active','mnebyvpn-web-relocated.service').stdout.strip()=='active'
+          assert call('nginx','-t').returncode==0
+          assert probe('/healthz',True)[0]=='200'
+          for route, status in zip(routes,['404','404','200']):
+              observed,body=probe(route,True)
+              print('DE_LOCAL_EXPECTED_'+str(status)+'='+observed)
+              assert observed==status
+              if status=='200': assert 'incy://import/' in body
+          raw=cfg.read_text()
+          tagpos=raw.index(tag)
+          matches=['location ~ "^/sub/[A-Za-z0-9_-]{43}$"','location ~ "^/install/[A-Za-z0-9_-]{43}$"','location = /vpn-install.js']
+          import urllib.parse
+          for matcher in matches:
+              p=re.escape(matcher)+r'\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}'
+              f=re.findall(p,raw)
+              assert len(f)==1
+              v=re.findall(r'proxy_pass\s+(\S+);',f[0])
+              for u in v:
+                  t=urllib.parse.urlsplit(u)
+                  print('ROUTE='+matcher+' UPSTREAM_HOST='+str(t.hostname)+' PORT='+str(t.port)+' SCHEME='+str(t.scheme))
+              print('GUARDS_OK='+str('limit_except GET { deny all; }' in f[0] and 'access_log off;' in f[0]))
+          print('CURRENT_CDN='+probe(routes[0],False)[0])
+          PY
