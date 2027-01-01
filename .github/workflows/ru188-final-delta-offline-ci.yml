@@ -1,0 +1,19 @@
+name: ru188 final-delta offline safety checks (no SSH)
+on:
+  push:
+    branches: [ops/ru188-final-delta-20270101]
+    paths: ['.github/workflows/ru188-final-delta-offline-ci.yml', 'ops/final-delta-20270101/final-delta.py', 'ops/final-delta-20270101/test-final-delta.py']
+permissions:
+  contents: read
+jobs:
+  syntax-and-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Execute only offline fixture safety tests
+        run: |
+          test ! -e ops/final-delta-20270101/QUIESCED.json
+          python3 -B ops/final-delta-20270101/test-final-delta.py
