@@ -1,0 +1,43 @@
+name: Verify exact held actual-image FRP alternate transport
+on:
+  push:
+    branches: [ops/planeta-de-frp-held-alt-rehearsal-20270102]
+    paths: ['ops/final-delta-20270101/MNEBY-ALT-TEST-CIPHERTEXT.b64']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned DE synthetic credential wire test only
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          sshcmd=(sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101)
+          rel=ops/final-delta-20270101
+          python3 -m py_compile "$rel/mneby-frp-held-alt-verify.py"
+          base64 -d "$rel/MNEBY-ALT-TEST-CIPHERTEXT.b64" > "$RUNNER_TEMP/synthetic.enc"
+          test "$(stat -c %s "$RUNNER_TEMP/synthetic.enc")" = 256
+          "${sshcmd[@]}" 'set -eu; umask 077; test -d /run/mneby-frp-held-alt-rehearsal; test ! -e /run/mneby-frp-held-alt-rehearsal/verify.py; cat > /run/mneby-frp-held-alt-rehearsal/verify.py' < "$rel/mneby-frp-held-alt-verify.py"
+          "${sshcmd[@]}" 'set -eu; trap "rm -f -- /run/mneby-frp-held-alt-rehearsal/verify.py" EXIT; python3 /run/mneby-frp-held-alt-rehearsal/verify.py' < "$RUNNER_TEMP/synthetic.enc"
+          rm -f -- "$RUNNER_TEMP/synthetic.enc"
+      - name: Outside runner denied public alt ports and restricted control
+        run: |
+          python3 - <<'PY'
+          import socket
+          for h in ('89.125.90.101','62.173.154.194'):
+              for p in (25433,28793,28794):
+                  try:
+                      with socket.create_connection((h,p),2):raise SystemExit('unexpected public alternate route')
+                  except OSError:pass
+          try:
+              with socket.create_connection(('89.125.90.101',41907),2):raise SystemExit('unexpected public control route')
+          except OSError:pass
+          print('OUTSIDE_BOTH_HOSTS_ALT_AND_CONTROL_DENIED')
+          PY
