@@ -109,7 +109,8 @@ def validate(node, *, awg_bin=BIN, runner=subprocess.run):
                    check=True,capture_output=True,text=True,timeout=8).stdout.strip()
     require(derived==awg["server_public_key"],"AWG private/public key mismatch")
     return result|{"mode":"production","source_verified":True,
-                   "approved_pool":approval["awgPool"],"approved_egress":iface}
+                   "approved_pool":approval["awgPool"],"approved_egress":iface,
+                   "approved_config_sha256":approval["configSha256"]}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

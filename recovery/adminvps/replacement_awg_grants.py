@@ -21,6 +21,8 @@ from fi_public_enrollment_stage import protected_read
 from replacement_awg_policy import NODE, pool
 import replacement_awg_runtime as runtime
 
+MAX_LEDGER_BYTES=65536
+
 class LeaseError(ValueError):
     pass
 
@@ -135,7 +137,7 @@ def plan(node:Path, command_path:Path, *, now=None):
     admission=runtime.validate(node)
     policy=LeasePolicy(node.name,admission)
     ledger=node/"amneziawg/replacement-peer-grants.json"
-    state=(json.loads(protected_read(ledger,50000),object_pairs_hook=no_duplicates)
+    state=(json.loads(protected_read(ledger,MAX_LEDGER_BYTES),object_pairs_hook=no_duplicates)
            if ledger.exists() or ledger.is_symlink() else policy.empty())
     command=json.loads(protected_read(command_path,4096),object_pairs_hook=no_duplicates)
     now=time.time() if now is None else now
