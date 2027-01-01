@@ -55,11 +55,16 @@ jobs:
           pg=subprocess.run(['runuser','-u','postgres','--','psql','-X','-A','-t','-v','ON_ERROR_STOP=1','-d','flight_bot','-c',q],capture_output=True,text=True,timeout=15,check=True)
           if not re.fullmatch(r'\d+',pg.stdout.strip()): raise RuntimeError('unexpected PG metadata')
           result['flight_pg_sessions']=int(pg.stdout.strip())
-          for db in ('sync.db','sync.db-wal','sync.db-shm'):
-            path=Path('/opt/bandsongbook-sync')/db
-            if not path.exists(): continue
-            f=subprocess.run(['fuser',str(path)],capture_output=True,text=True,timeout=10)
-            if f.returncode not in (0,1): raise RuntimeError('file-holder inventory failed')
-            result['bandsync_db_holders'].append({'file':db,'pids':[int(n) for n in re.findall(r'\b\d+\b',f.stdout)]})
+          targets={str(Path('/opt/bandsongbook-sync')/db):[] for db in ('sync.db','sync.db-wal','sync.db-shm')}
+          for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+              for fd in (proc/'fd').iterdir():
+                try:
+                  name=os.readlink(fd)
+                  if name in targets: targets[name].append(int(proc.name))
+                except (FileNotFoundError,PermissionError,ProcessLookupError,OSError): pass
+            except (FileNotFoundError,PermissionError,ProcessLookupError,OSError): pass
+          result['bandsync_db_holders']=[{'file':Path(k).name,'pids':sorted(set(v))} for k,v in targets.items()]
           print(json.dumps(result,sort_keys=True))
           PY
