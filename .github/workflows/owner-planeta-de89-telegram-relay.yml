@@ -1,3 +1,4 @@
+# Retry after rollback: omit unsupported Match PermitUserEnvironment; no broadened access.
 name: Planeta DE89 dedicated Telegram API relay (owner authorized)
 on:
   push:
