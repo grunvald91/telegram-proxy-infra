@@ -16,3 +16,21 @@ Only the reviewed GitHub main source can run `adminvps-clean-replacement.yml` on
 6. No external E2E or customer release is implied. Controller per-node grant delivery and IPAM, fresh approved test client, actual external AWG handshake/HTTPS/revoke, Smart DNS and Telegram Proxy acceptance are still separate. Preserve account IDs, subscription URLs and expiry; don't switch DNS/publication without their successful checks.
 
 A partially interrupted activation after power loss is not an automatic retry: inspect the protected `replacement-awg-backup`, ownership marker, active units and firewall. The signed approval and manifest identity must remain exact. If uncertain, keep subscriber publication disabled.
+
+## Restricted synthetic delivery after activation
+
+Only after the signed peerless local AWG proof, prepare a **new dedicated** Ed25519 delivery SSH key (different from bootstrap, enrollment and controller signing key). Generate a disposable X25519/AWG test client and new UUID; reserve .253 in the approved /24 for this proof (never assign a paying customer). Review `targets/<node>.awg-delivery.json` exactly: `schema_version:1`, `node_id`, `stage_hostname`, `delivery_ssh_public` (plain ssh-ed25519 public line, without options/comment), `delivery_ssh_sha256` (hash of SSH key blob), `synthetic_entitlement_id` (new canonical UUID not present in billing), `synthetic_peer_sha256` (hash of raw 32-byte client public key), `approved_for_synthetic_delivery:true`, `subscriber_publication_allowed:false`. No private key in this JSON.
+
+Dispatch `delivery` on the same protected workflow after activation. The installed runtime bundle is rechecked read-only; node's active signed AWG/watchdog/egress and exact guard are checked before the separate public key is added to restricted authorized_keys. Its forced command accepts exactly one bounded JSON frame, uses the existing signed apply/receipt path, limits the address to .253, peer and UUID to reviewed synthetic values, and expiry to at most 5 min. Other user leases and arbitrary commands are refused even if signed.
+
+On the trusted controller prepare root-only dedicated config with exactly `target`, `trust`, `delivery` (reviewed objects), `nodeSpkiFile`, `knownHostsFile` (same independently verified host alias/key as enrollment), `sshIdentityFile` (new dedicated delivery key), `controllerSigningKeyFile`, `clientPublicKey` (canonical base64), `applicationRelease`, `applicationCommit`. Provide a SELECT-only DB role: tool denies existing billing entitlement IDs and requires exact enrolled identity. Run a fresh revision (initial grant 1, revoke 2):
+
+```sh
+MNEBYVPN_ENV=production MNEBYVPN_REPLACEMENT_AWG_CANARY=enabled \
+  node /opt/recovery/controller_awg_canary.mjs /root/mnebyvpn-controller/replacement-canary.json grant 1
+# Perform actual external AWG handshake + HTTPS with the isolated disposable client.
+MNEBYVPN_ENV=production MNEBYVPN_REPLACEMENT_AWG_CANARY=enabled \
+  node /opt/recovery/controller_awg_canary.mjs /root/mnebyvpn-controller/replacement-canary.json revoke 2
+```
+
+Tool sends a 120-second grant and checks the real node's signed receipt before reporting success, no customer DB/outbox writes. Test client must receive its profile securely from separately reviewed fresh node material; verify real dataplane and revocation externally. Do not use this command/record as a customer delivery worker: the pinned application has FI217-only allocator, outbox claim, device queue & subscription mapping. Those need a separately reviewed per-node application/IPAM change and customer release E2E. The legacy code is untouched.

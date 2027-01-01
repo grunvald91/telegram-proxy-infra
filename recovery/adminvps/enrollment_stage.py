@@ -76,7 +76,8 @@ RUNTIME_FILES = ("clean_stage.py", "enrollment_stage.py", "fi_enrollment_ssh.py"
                  "fi_awg_production_policy.py", "awg_lifecycle.py", "awg_peer_grants.py",
                  "replacement_awg_policy.py", "replacement_awg_runtime.py",
                  "replacement_awg_grants.py", "replacement_awg_service.py", "replacement_awg_egress.py",
-                 "replacement_awg_guard.py", "replacement_awg_units.py", "replacement_awg_activation.py")
+                 "replacement_awg_guard.py", "replacement_awg_units.py", "replacement_awg_activation.py",
+                 "replacement_awg_delivery.py")
 
 
 def install_runtime(bundle: Path, app: Path, *, install: bool):

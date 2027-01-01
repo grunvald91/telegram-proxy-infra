@@ -44,7 +44,7 @@ export function targetTrust(t,u){
   return {nodeId:t.node_id,host:t.stage_hostname,ip:t.ssh_ipv4,controllerPublic:publicKey,identityHash:u.node_public_sha256,sshKeyHash:u.enrollment_ssh_sha256,hostFingerprint:t.host_key_fingerprint};
 }
 
-function rootPath(path){
+export function rootPath(path){
   if(typeof path!=='string'||!path.startsWith('/')||resolve(path)!==path||path.includes('\u0000')||/[\r\n]/.test(path)||path.length>1024)die();
   for(let parent=dirname(path);;parent=dirname(parent)){
     const st=lstatSync(parent);if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==0||(st.mode&0o022)!==0)die();

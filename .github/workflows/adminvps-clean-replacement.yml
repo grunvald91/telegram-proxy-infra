@@ -9,11 +9,11 @@ name: Clean replacement node (GitHub source only)
         required: true
         type: string
       phase:
-        description: Stage, verify public enrollment trust, export material, or activate a signed peerless AWG runtime
+        description: Stage, enroll, export, activate peerless AWG, or stage restricted synthetic delivery
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment, material, activation]
+        options: [stage, enrollment, material, activation, delivery]
 permissions:
   contents: read
 concurrency:
@@ -45,7 +45,7 @@ jobs:
           set -Eeuo pipefail
           python3 -m unittest discover -s recovery/adminvps/tests -v
           python3 -m unittest discover -s nodekit/tests -p 'test_awg_peer_grants.py' -v
-          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs
+          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs recovery/adminvps/tests/test_controller_awg_canary.mjs
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
@@ -77,7 +77,7 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
-          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
           python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
           if [[ "$RECOVERY_PHASE" != stage ]]; then
@@ -166,7 +166,7 @@ jobs:
           echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
       - name: Install or check reviewed trust, then perform only the selected signed phase
-        if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation'
+        if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation' || inputs.phase == 'delivery'
         env:
           APPROVAL_JSON: ${{ inputs.phase == 'activation' && secrets.RECOVERY_AWG_RUNTIME_APPROVAL || '' }}
         shell: bash
@@ -175,7 +175,7 @@ jobs:
           umask 077
           bundle="$RUNNER_TEMP/recovery-enrollment"
           mkdir -m 0700 "$bundle"
-          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants,replacement_awg_service,replacement_awg_egress,replacement_awg_guard,replacement_awg_units,replacement_awg_activation}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants,replacement_awg_service,replacement_awg_egress,replacement_awg_guard,replacement_awg_units,replacement_awg_activation,replacement_awg_delivery}.py "$bundle/"
           cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage,install_components,fi_awg_production_policy,awg_lifecycle,awg_peer_grants}.py "$bundle/"
           PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
           import hashlib,json,pathlib,sys
@@ -187,6 +187,18 @@ jobs:
           PYCODE
           cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
           cp "recovery/adminvps/targets/$NODE_ID.enrollment.json" "$bundle/trust.json"
+          if [[ "$RECOVERY_PHASE" == delivery ]]; then
+            cp "recovery/adminvps/targets/$NODE_ID.awg-delivery.json" "$bundle/delivery.json"
+            PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
+          import pathlib,sys,json
+          from clean_stage import read_target,no_duplicates
+          from enrollment_stage import load_trust
+          from replacement_awg_delivery import binding
+          root=pathlib.Path(sys.argv[1])
+          binding(read_target(root/'target.json'),load_trust(root/'trust.json'),
+                  json.loads((root/'delivery.json').read_text(),object_pairs_hook=no_duplicates))
+          PYCODE
+          fi
           handler_sha=$(sha256sum "$bundle/fi_enrollment_ssh.py" | awk '{print $1}')
           [[ "$handler_sha" =~ ^[a-f0-9]{64}$ ]]
           opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
@@ -208,11 +220,17 @@ jobs:
           PYCODE
           fi
           scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
-          modes=(check)
-          if [[ "$RECOVERY_PHASE" == enrollment ]]; then modes=(stage check); fi
-          for mode in "${modes[@]}"; do
-            ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/enrollment_stage.py' --target '$remote/target.json' --trust '$remote/trust.json' --handler '$remote/fi_enrollment_ssh.py' --handler-sha256 '$handler_sha' --mode $mode"
-          done
+          if [[ "$RECOVERY_PHASE" == delivery ]]; then
+            # Unlike enrollment, delivery is explicitly post-activation.
+            # Recheck every installed source file without changing manifests.
+            ssh "${opts[@]}" "root@$TARGET_IP" "PYTHONPATH='$remote' python3 -B -c 'import pathlib; from enrollment_stage import install_runtime; install_runtime(pathlib.Path(\"$remote\"),pathlib.Path(\"/opt/mnebyvpn-nodekit\"),install=False)'"
+          else
+            modes=(check)
+            if [[ "$RECOVERY_PHASE" == enrollment ]]; then modes=(stage check); fi
+            for mode in "${modes[@]}"; do
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/enrollment_stage.py' --target '$remote/target.json' --trust '$remote/trust.json' --handler '$remote/fi_enrollment_ssh.py' --handler-sha256 '$handler_sha' --mode $mode"
+            done
+          fi
           runtime=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_activation.py
           case "$RECOVERY_PHASE" in
             enrollment)
@@ -231,6 +249,12 @@ jobs:
               # any activation transaction or service state change.
               ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$runtime' --node-id '$NODE_ID' --mode plan --approval '$remote/approved-runtime.json'"
               ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_ACTIVATION=enabled python3 '$runtime' --node-id '$NODE_ID' --mode activate --approval '$remote/approved-runtime.json'"
+              ;;
+            delivery)
+              delivery=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_delivery.py
+              for mode in stage check; do
+                ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_SYNTHETIC_DELIVERY=enabled python3 '$delivery' --node-id '$NODE_ID' --target '$remote/target.json' --trust '$remote/trust.json' --review '$remote/delivery.json' --mode $mode"
+              done
               ;;
             *) exit 2 ;;
           esac
