@@ -1,0 +1,79 @@
+name: Isolated new Planeta FI UDP ingress signed disposable peer proof with live public source receipt and extended pre-gate window
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-fi-planeta-isolated-ingress-receipt-v2.yml']
+permissions: {contents: read, statuses: write}
+concurrency:
+  group: mnebyvpn-fleet-fi
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: node-fi
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.4'
+          check-latest: false
+      - name: Validate exact isolated script and build tested official client
+        run: |
+          set -Eeuo pipefail
+          test "$(git hash-object ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh)" = 172e1bcfdd492b7f7124d32eb7398bb76bbd2873
+          bash -n ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          python3 -m py_compile nodekit/fi_awg_live_customer_e2e.py
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py'
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_production_policy.py'
+          grep -Fq 'Endpoint = 62.173.154.194:15182' ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          ! grep -Fq -- '--mode ru-record' ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass iproute2 iputils-ping curl make gcc >/dev/null
+          mkdir -p "$RUNNER_TEMP/awgrepos" "$RUNNER_TEMP/awgbin"
+          cd "$RUNNER_TEMP/awgrepos"
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-go.git userspace
+          git -C userspace checkout -q --detach 08fe3d33bbb116be09a6183d02609311b8b0c9e8
+          [[ "$(git -C userspace rev-parse HEAD)" == 08fe3d33bbb116be09a6183d02609311b8b0c9e8 ]]
+          (cd userspace && GOTOOLCHAIN=local go build -trimpath -o "$RUNNER_TEMP/awgbin/amneziawg-go" .)
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-tools.git tools
+          git -C tools checkout -q --detach ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+          [[ "$(git -C tools rev-parse HEAD)" == ee0f0a9aa34ff0a0da4b3433b9512781cfe02843 ]]
+          make -s -C tools/src
+          install -m 0755 tools/src/wg "$RUNNER_TEMP/awgbin/awg"
+          install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/awgbin/awg-quick"
+      - name: Request exact runner egress-only temporary UDP test route
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          ip=$(curl -4fsS --noproxy '*' --max-time 10 https://api.ipify.org)
+          python3 - "$ip" <<'PY'
+          import ipaddress,sys
+          p=ipaddress.IPv4Address(sys.argv[1]);assert p.is_global
+          PY
+          printf 'PLANETA_FI_RUNNER_SOURCE=%s RUN_ID=%s TEST_PORT=15182\n' "$ip" "$GITHUB_RUN_ID"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context="fi-planeta-isolated-source-ip" -f description="$ip run=$GITHUB_RUN_ID port=15182" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          export PLANETA_FI_RUNNER_IP="$ip"
+          ready=no
+          for i in $(seq 1 72); do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/ops/held-bandbook-relay/PLANETA-FI-UDP-READY.json?ref=ops/held-bandbook-relay-identity-20270102" > "$RUNNER_TEMP/fi-ready.json" 2>/dev/null; then
+              if python3 - "$RUNNER_TEMP/fi-ready.json" <<'PY'
+          import base64,json,os,sys,datetime
+          raw=json.load(open(sys.argv[1]));g=json.loads(base64.b64decode(raw['content']))
+          assert g=={"schemaVersion":1,"runId":int(os.environ["GITHUB_RUN_ID"]),"runnerSourceIp":os.environ["PLANETA_FI_RUNNER_IP"],"targetIp":"62.173.154.194","testPort":15182,"sourceGuardInstalled":True,"timerSeconds":600,"oldPublicIngressUnchanged":True,"syntheticOnly":True}
+          PY
+              then ready=yes;break;fi
+            fi
+            sleep 10
+          done
+          test "$ready" = yes
+          test "$(curl -4fsS --noproxy '*' --max-time 10 https://api.ipify.org)" = "$ip"
+          export PLANETA_FI_TEST_APPROVED=yes
+          bash ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
