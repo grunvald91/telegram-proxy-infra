@@ -1,0 +1,62 @@
+name: Activate reviewed DOT5 DE client only after exact coordinated gate
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-DOT5-PRIVATE-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-DOT5-PRIVATE-APPROVED.json'))=={"schemaVersion":1,"action":"activate-dot5-de-client-only","operatorApproved":True,"targetHeldConfigVerified":True,"oldPublicRoutesPreserved":True,"writerAuthorityHeld":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import os,pathlib,subprocess,re,hashlib,time,json
+          d=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101')
+          base=d/'client-final.held.toml';target=d/'client-final-dot5.held.toml'
+          unit='bandbook-frp-production-de-client.service'
+          preserve=['bandbook-frp-production-de-guard.service','bandbook-frp-production-de-server.service','mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service']
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=30).decode().strip()
+          assert hashlib.sha256(pathlib.Path('/etc/nginx/conf.d/tproxy-web-ru-bridge.conf').read_bytes()).hexdigest()=='566ecf094a912e093095213b3ee00ce5bbfb9403b612a7c6642d155e34fbcdea'
+          assert not pathlib.Path('/etc/mnebyvpn/planeta-private-rpc-apply-approved.json').exists()
+          assert target.read_bytes().startswith(base.read_bytes()) and target.stat().st_mode&0o777==0o600
+          assert sh('systemctl','is-active',unit)=='active' and sh('systemctl','is-enabled',unit)=='enabled'
+          before=[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+          assert all(sh('systemctl','is-active',n)=='active' for n in preserve)
+          assert not sh('ss','-H','-ltn','sport = :18858')
+          assert '10.66.77.1:1853' in sh('ss','-H','-ltn','sport = :1853')
+          assert '62.173.154.194 tcp dport 41908 accept' in sh('nft','list','table','inet','bandbook_frp_held')
+          sh(str(d/'frpc'),'verify','-c',str(target))
+          drop=pathlib.Path('/etc/systemd/system')/(unit+'.d'); f=drop/'90-dot5-private.conf'
+          assert not f.exists() and not f.is_symlink()
+          drop.mkdir(mode=0o755,exist_ok=True)
+          os.umask(0o077)
+          with f.open('x') as x:x.write('[Service]\nExecStart=\nExecStart='+str(d/'frpc')+' -c '+str(target)+'\nIPAddressAllow=10.66.77.1/32\n')
+          try:
+              sh('systemctl','daemon-reload');sh('systemd-analyze','verify',unit)
+              sh('systemctl','restart',unit)
+              for i in range(10):
+                  time.sleep(1)
+                  if '127.0.0.1:18858' in sh('ss','-H','-ltn','sport = :18858') and '127.0.0.1:13002' in sh('ss','-H','-ltn','sport = :13002'):break
+              else:raise RuntimeError('private listeners absent')
+              assert sh('systemctl','is-active',unit)=='active' and sh('systemctl','is-enabled',unit)=='enabled'
+              for p in (18858,13002):
+                  rows=sh('ss','-H','-ltn','sport = :'+str(p)).splitlines()
+                  assert len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(p)
+              assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+              print(json.dumps({'dot5_de_client_ready':True,'exact_loopback_visitors':[13002,18858],'frps_guard_old_node_tunnel_unchanged':True,'old_public_decoy_unchanged':True,'writer_held':True,'persistent':True}))
+          except BaseException:
+              f.unlink(missing_ok=True)
+              sh('systemctl','daemon-reload');sh('systemctl','restart',unit)
+              print('DOT5_DE_CLIENT_ROLLBACK_V1',flush=True)
+              raise
+          PY
