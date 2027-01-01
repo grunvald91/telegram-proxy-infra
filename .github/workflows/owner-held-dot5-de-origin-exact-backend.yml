@@ -1,0 +1,69 @@
+name: Switch only new DOT5 origin proxy to exact existing DE backend without old ACL change
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-dot5-de-origin-exact-backend.yml']
+permissions: {contents: read}
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import hashlib,os,pathlib,re,ssl,socket,subprocess,time,json
+          d=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101')
+          unit='bandbook-frp-production-de-client.service'
+          preserve=['bandbook-frp-production-de-guard.service','bandbook-frp-production-de-server.service','mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service']
+          old=d/'client-final-dot5.held.toml';target=d/'client-final-dot5-origin.held.toml'
+          p=pathlib.Path('/etc/systemd/system')/(unit+'.d')/'90-dot5-private.conf'
+          backup=d/'dot5-de-client-v2-dropin.original'
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=25).decode().strip()
+          assert hashlib.sha256(pathlib.Path('/etc/mnebydns/personal-private-origin/nginx.conf').read_bytes()).hexdigest()=='1a90348329ed592fcaf6b5c0fbc6083b12f6687103c9e83c056bc0b0937f2e12'
+          assert hashlib.sha256(pathlib.Path('/etc/nginx/conf.d/tproxy-web-ru-bridge.conf').read_bytes()).hexdigest()=='566ecf094a912e093095213b3ee00ce5bbfb9403b612a7c6642d155e34fbcdea'
+          assert not pathlib.Path('/etc/mnebyvpn/planeta-private-rpc-apply-approved.json').exists()
+          assert not target.exists() and not backup.exists()
+          original=p.read_bytes()
+          assert original==('[Service]\nExecStart=\nExecStart='+str(d/'frpc')+' -c '+str(old)+'\nIPAddressAllow=10.66.77.1/32\n').encode()
+          src=old.read_bytes()
+          pattern=rb'(name = "mneby-dot-origin-de"\ntype = "stcp"\nsecretKey = "[0-9a-f]{64}"\n)localIP = "10\.66\.77\.1"\nlocalPort = 1853'
+          updated,count=re.subn(pattern,lambda m:m.group(1)+b'localIP = "89.125.90.101"\nlocalPort = 853',src)
+          assert count==1 and updated.count(b'type = "stcp"')==5
+          assert updated.startswith((d/'client-final.held.toml').read_bytes())
+          before=[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+          assert all(sh('systemctl','is-active',n)=='active' for n in preserve+[unit])
+          # direct exact existing upstream CA/SNI verifies before changing the new private client
+          def tls():
+              with socket.create_connection(('89.125.90.101',853),timeout=4) as raw:
+                  with ssl.create_default_context().wrap_socket(raw,server_hostname='dns.mnebyvpn.site') as s:assert s.version() in ('TLSv1.2','TLSv1.3')
+          tls()
+          os.umask(0o077)
+          with target.open('xb') as f:f.write(updated)
+          sh(str(d/'frpc'),'verify','-c',str(target))
+          with backup.open('xb') as f:f.write(original)
+          def put(data):
+              t=p.with_name('.'+p.name+'.tmp');assert not t.exists()
+              with t.open('xb') as f:f.write(data)
+              os.replace(t,p)
+          try:
+              put(('[Service]\nExecStart=\nExecStart='+str(d/'frpc')+' -c '+str(target)+'\nIPAddressAllow=\nIPAddressAllow=127.0.0.0/8 89.125.90.101/32\n').encode())
+              sh('systemctl','daemon-reload');sh('systemd-analyze','verify',unit);sh('systemctl','restart',unit)
+              for i in range(10):
+                  time.sleep(1)
+                  if '127.0.0.1:18858' in sh('ss','-H','-ltn','sport = :18858'):break
+              else:raise RuntimeError('visitor absent')
+              allow=set(sh('systemctl','show',unit,'-p','IPAddressAllow','--value').split())
+              assert allow=={'127.0.0.0/8','89.125.90.101/32'}
+              assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+              tls()
+              print(json.dumps({'dot5_exact_existing_origin_de_ready':True,'direct_tls_ca_verified':True,'old_acl_unchanged':True,'other_four_services_preserved':True,'old_node_tunnel_frps_guard_unchanged':True,'new_client_own_public_ip_exact_only':True,'old_public_decoy_unchanged':True}))
+          except BaseException:
+              put(original);sh('systemctl','daemon-reload');sh('systemctl','restart',unit)
+              print('DOT5_ORIGIN_CORRECTION_ROLLBACK',flush=True)
+              raise
+          PY
