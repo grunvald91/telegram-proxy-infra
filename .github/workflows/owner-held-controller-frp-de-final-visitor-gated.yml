@@ -1,0 +1,68 @@
+name: Switch exact DE private controller tunnel contract after source and target final gates
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-CONTROLLER-FINAL-VISITOR-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-CONTROLLER-FINAL-VISITOR-APPROVED.json'))=={"schemaVersion":1,"action":"switch-exact-de-controller-private-visitors","operatorApproved":True,"oldSourceWritersFenced":True,"finalSealedBackupVerified":True,"targetActualRestoreVerified":True,"targetPrivateServicesReady":True,"oldDeWebFenced":True,"noDualWriters":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,subprocess,hashlib,os,json,time,socket,struct,urllib.request,urllib.error
+          d=pathlib.Path('/root/planeta-de-frp-production-held-20270101')
+          marker=d/'ACTIVATE_FINAL_APPROVED';old='mnebyvpn-web-relocated-tunnel.service';name='mneby-controller-frp-de-final.service'
+          preserve=['mnebyvpn-vpn-provisioner.service','bandbook-frp-production-de-client.service','bandbook-frp-production-de-server.service','mneby-controller-frp-de-server.service','mneby-controller-frp-de-guard.service']
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=25).decode().strip()
+          assert (d/'ACTIVATE_SERVER_APPROVED').exists() and not marker.exists()
+          assert pathlib.Path('/root/mneby-de-callback-fence-held-20270102/FENCE_ACTIVE').exists()
+          assert sh('systemctl','show','mnebyvpn-web-relocated.service','-p','MainPID','--value')=='0'
+          assert sh('systemctl','is-active',old)=='active'
+          assert all(sh('systemctl','is-active',n)=='active' for n in preserve)
+          before=[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+          src=d/name;target=pathlib.Path('/etc/systemd/system')/name
+          assert not target.exists() and not target.is_symlink() and hashlib.sha256(src.read_bytes()).hexdigest()=='21a8764c7ab1332f6ec23c9b623d45baf324510571cd2601a9ff64f4126c739d'
+          ports=[55433,8793,8794]
+          for p in ports:assert '127.0.0.1:'+str(p) in sh('ss','-H','-ltn','sport = :'+str(p))
+          with target.open('xb') as x:x.write(src.read_bytes());target.chmod(0o644)
+          try:
+              sh('systemctl','stop',old)
+              for i in range(10):
+                  if all(not sh('ss','-H','-ltn','sport = :'+str(p)) for p in ports):break
+                  time.sleep(1)
+              else:raise RuntimeError('old private port still occupied')
+              marker.touch(mode=0o600);sh('systemctl','daemon-reload');sh('systemctl','enable','--now',name)
+              for i in range(15):
+                  time.sleep(1)
+                  if all('127.0.0.1:'+str(p) in sh('ss','-H','-ltn','sport = :'+str(p)) for p in ports):break
+              else:raise RuntimeError('new private ports absent')
+              for p in ports:
+                  rows=sh('ss','-H','-ltn','sport = :'+str(p)).splitlines();assert len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(p)
+              with socket.create_connection(('127.0.0.1',55433),timeout=4) as s:
+                  s.settimeout(4);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1) in (b'S',b'N')
+              for p in (8793,8794):
+                  with urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/readyz',timeout=6) as x:assert x.status==200
+              try:
+                  urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8794/profile',data=b'{}',headers={'Content-Type':'application/json'}),timeout=5)
+                  raise RuntimeError('unauth profile accepted')
+              except urllib.error.HTTPError as e:assert e.code==401
+              assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+              print(json.dumps({'de_private_visitors_switched':True,'exact_loopback_ports':ports,'postgres_protocol_confirmed':True,'cabinet_and_worker_ready200':True,'unauth_profile401':True,'old_tunnel_stopped':True,'de_web_remains_fenced':True,'old_node_and_other_relay_unchanged':True}))
+          except BaseException:
+              subprocess.run(['systemctl','disable','--now',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              marker.unlink(missing_ok=True);target.unlink(missing_ok=True)
+              subprocess.run(['systemctl','daemon-reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print('DE_VISITOR_SWITCH_FAILED_NEW_STOPPED_OLD_RESTART_HELD_FOR_COORDINATED_ROLLBACK',flush=True)
+              raise
+          PY
