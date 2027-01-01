@@ -1,0 +1,31 @@
+name: ru188 final migration read-only inventory
+on:
+  push:
+    branches: [ops/ru188-final-readonly-inventory-20270101]
+    paths: ['.github/workflows/ru188-final-readonly-inventory-20270101.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile exact inventory source
+        run: python3 -B -c 'compile(open("ops/final-delta-20270101/readonly-inventory.py").read(),"inventory","exec")'
+      - name: Pinned source read-only bounded inventory; no archive or service mutation
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B - --source ru188' < ops/final-delta-20270101/readonly-inventory.py
