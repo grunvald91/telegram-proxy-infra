@@ -1,0 +1,19 @@
+name: Planeta to DE Telemt wire canary contract (offline only)
+on:
+  pull_request:
+    paths:
+      - 'recovery/ru-controller/planeta-de-telemt-wire-canary*'
+      - '.github/workflows/planeta-de-telemt-wire-canary-review.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node --test recovery/ru-controller/planeta-de-telemt-wire-canary.test.mjs
+# No secrets, SSH, workflow_dispatch, main push trigger or live job.
+# A separately reviewed exact driver/environment must be added after independent approval.
