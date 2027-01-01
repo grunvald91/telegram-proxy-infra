@@ -1,0 +1,29 @@
+name: RU188 scoped Flight/BandSync offline fixture verification
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths:
+      - '.github/workflows/ru188-flight-bandsync-offline-fixtures.yml'
+      - 'ops/final-delta-20270101/flight-bandsync-final.py'
+      - 'ops/final-delta-20270101/flight-bandsync-scoped-gate.py'
+      - 'ops/final-delta-20270101/test-flight-bandsync-final.py'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify source scope, exact trusted MNEBAK recipient, and fabricated fixtures only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ops/final-delta-20270101
+          python3 -c 'import cryptography'
+          python3 -m py_compile flight-bandsync-final.py flight-bandsync-scoped-gate.py test-flight-bandsync-final.py
+          python3 -c 'from pathlib import Path; from cryptography.hazmat.primitives import serialization; from mnebyvpn_seal import public_fp; assert public_fp(serialization.load_pem_public_key(Path("mnebyvpn-recovery-public.pem").read_bytes()))=="474f0a9f39ac67c3a51492ea715d0e25e86651260c5c75526d05e270646ae451"'
+          python3 test-flight-bandsync-final.py -v
+          sha256sum flight-bandsync-final.py flight-bandsync-scoped-gate.py test-flight-bandsync-final.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem
