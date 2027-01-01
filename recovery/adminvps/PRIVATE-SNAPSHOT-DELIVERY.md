@@ -39,3 +39,30 @@ separate legacy workers are unchanged. Future installation must provide
 the observed protected private SSH forwarding for DNS meter and Telemt,
 their independent dedicated/isolated identities and socket ownership,
 fresh certs, actual DB roles and source release pins.
+
+### Dedicated forwarding plans
+
+`replacement_private_forwarding_bundle.py` creates a source-only runtime
+bundle and can render client unit/server configuration from a separately
+signed, short-lived forwarding review. The review binds node, service kind,
+exact new SSH IPv4/hostname/host-key digest, dedicated forwarding-only
+user/key, local Unix socket, exact remote loopback port and the already
+signed DNS/Telemt transport descriptor digest. It explicitly denies
+subscriber publication; old VPS addresses and root SSH identities are not
+accepted. DNS uses a per-node reviewed controller loopback port 19096–19159
+bridged to the protected controller Unix meter socket; Telemt uses the
+foreign node's authenticated 127.0.0.1:9096 API. The signed meter request or
+fresh Telemt API Authorization token is still independently required.
+
+Use a distinct non-login user for each direction/node, root-owned
+authorized_keys and the exact generated sshd Match block: local forwarding
+only, PermitOpen exact 127.0.0.1 port, no remote/streamlocal forwarding,
+no agent, no tty, MaxSessions 0, no shell. Verify effective sshd settings
+and syntax on the approved fresh host before any reload. Client uses pinned
+known_hosts, a distinct protected SSH key, one mode-0600 Unix socket,
+ExitOnForwardFailure, no shell and no default SSH config. The live client
+and controller loopback bridge require explicit environment gate and stop
+when signed forwarding review expires. The bridge is bounded to one signed
+meter frame and never exposes a public port. The source bundle contains no
+private key or auth token. No user, sshd, socket or tunnel has been created
+here; these plans are independently deployable after new-node approval.
