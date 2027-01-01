@@ -13,6 +13,8 @@ Artifact 18394030592 contained exactly `catalog.json` and `provenance.json`; the
 
 The review validated canonical encoding, full configured rule equivalence, known positive/direct controls, no own product hostnames and no credential-like labels. These are observed active route data, not a certificate that the existing server is uncompromised or that every external destination works. No keys, customer records, executable code or old arbitrary config are in the files.
 
+The exact extractor, independent validator and offline tests are also preserved in this PR under `scripts/ru188-domain-catalog-*.py` and `scripts/test_ru188_domain_catalog_readonly.py`, without an automatic production extraction trigger.
+
 Future catalog backups should be versioned under `data/` with a new date and hash prefix plus provenance, never overwrite sole historical evidence, preserve a reviewed source/ref/checksum and reject invalid/incomplete data. The actual replacement target still requires its own separate review pin, not an implicit public activation. Do not use the disposable extraction workflow as a production sync workflow or merge that isolated branch.
 
 A reviewed, complete normalized data-only JSON `{"exact":[...],"families":[...]}` must be independently verified against the approved source or retained data evidence, then checked into Git as data (not a server Corefile, executable, old key or arbitrary server configuration). The current full-catalog validator requires at least 262 exact names and 75 roots; all current positive controls must be present and preserved direct-service names must not be mapped. The test fixtures are synthetic, not publishable.
