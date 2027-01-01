@@ -1,0 +1,15 @@
+name: Planeta Telegram HTTP CONNECT offline contract
+on:
+  push:
+    branches: [ops/planeta-telegram-egress-20270101]
+    paths: ['.github/workflows/owner-planeta-telegram-connect-test.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: python3 scripts/test-planeta-telegram-connect-bridge.py -v
