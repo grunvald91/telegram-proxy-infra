@@ -41,3 +41,17 @@ digest. Remaining: authenticated generic controller meter transport on the real
 replacement, fresh TLS and private origin service wiring, guarded public
 ingress and actual Android/HTTPS/DNS/billing/revoke E2E. No public service or
 subscriber credentials have been activated.
+
+### Replacement authenticated query metering (offline contract)
+The replacement RPC uses the independently reviewed node signing identity,
+country, private-release transcript SHA-256, UUIDv4 request and 15-second
+timestamp/nonce. The controller signs the exact request digest and result.
+App PR #310 migration 0171 keeps a separate node/release request ledger and
+shares existing canonical subscription quota windows and reservations; legacy
+functions do not change. The new Python client does not accept plain boolean
+decisions. The transport descriptor binds the controller SSH host-key digest,
+node identity and a protected local Unix socket. A separately configured
+authenticated private tunnel and controller worker must exist before runtime
+activation; it is not installed or started by this module. The signed private
+release must independently bind the descriptor digest. No public DNS listener,
+customer data export or production change is made here.
