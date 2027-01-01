@@ -1,0 +1,16 @@
+name: Offline signed node private listener authority checks
+on:
+  push:
+    branches: [ops/de-node-loopback-rpc-held-20270102]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m py_compile scripts/mnebyvpn-vpn-provisioner.py
+          python3 -m unittest discover -s tests -p test_mnebyvpn_planeta_private_rpc.py -v
