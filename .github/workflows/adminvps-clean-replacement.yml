@@ -13,7 +13,7 @@ name: Clean replacement node (GitHub source only)
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment, material, activation, delivery]
+        options: [stage, enrollment, material, activation, delivery, dns-candidate]
 permissions:
   contents: read
 concurrency:
@@ -51,9 +51,10 @@ jobs:
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py' -v
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_dns_customer_policy.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_shared_routes.py' -v
   stage:
     needs: offline
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase != 'dns-candidate'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: adminvps-clean-recovery
@@ -270,3 +271,41 @@ jobs:
       - name: Remove ephemeral runner credentials
         if: always()
         run: rm -f -- "$RUNNER_TEMP/recovery-key" "$RUNNER_TEMP/recovery-known-hosts" "$RUNNER_TEMP/recovery-enrollment/approved-runtime.json"
+  dns-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'dns-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build private candidate from an explicitly reviewed Git catalog; no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          review="recovery/adminvps/targets/$NODE_ID.dns-review.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          source=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["source_repository"])' "$review")
+          case "$source" in
+            grunvald91/telegram-proxy-infra) checkout=. ;;
+            grunvald91/Mnebyvpn) checkout=app-source ;;
+            *) exit 2 ;;
+          esac
+          python3 recovery/adminvps/replacement_dns_catalog.py --target "$target" --review "$review" --source-checkout "$checkout" --output "$RUNNER_TEMP/dns-candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-dns-candidate-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/dns-candidate/
+          if-no-files-found: error
+          retention-days: 1
