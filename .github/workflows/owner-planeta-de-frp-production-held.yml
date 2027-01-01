@@ -1,0 +1,142 @@
+name: Prepare held production FRP configurations on DE, no activation
+on:
+  push:
+    branches: [ops/planeta-de-frp-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-frp-production-held.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE fresh held mTLS keys/configs, verify only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import os,subprocess,hashlib,hmac,base64,socket,shutil,json
+          from pathlib import Path
+          w=Path('/root/planeta-de-frp-production-held-20270101');old=Path('/root/planeta-de-frp-canary-20270101')
+          assert not w.exists() and not (old/'server.key').exists() and not (old/'visitor.toml').exists()
+          os.umask(0o077)
+          def run(a,**kw):return subprocess.run(a,capture_output=True,check=True,timeout=30,**kw)
+          def probe(a):return subprocess.run(a,capture_output=True,timeout=10)
+          for p in (41907,25433,28793,28794):
+              s=socket.socket();s.bind(('0.0.0.0',p));s.close()
+          assert probe(['nft','list','table','inet','mneby_frp_canary']).returncode!=0
+          assert probe(['nft','list','table','inet','mneby_frp_production']).returncode!=0
+          assert b'active'==run(['systemctl','is-active','mnebyvpn-web-relocated-tunnel.service']).stdout.strip()
+          w.mkdir(0o700)
+          for n in ('frpc','frps'):
+              src=old/n;assert src.is_file() and not src.is_symlink();shutil.copyfile(src,w/n);(w/n).chmod(0o700)
+              assert run([str(w/n),'--version']).stdout.strip()==b'0.73.0'
+          assert hashlib.sha256((w/'frpc').read_bytes()).hexdigest()=='60c63c44c710ebd4bd19f2797e97d95ddc6d648db650549e56ab786a81fd7810'
+          (w/'planeta-exchange.pub').write_bytes(base64.b64decode('LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUNvd0JRWURLMlZ1QXlFQUwva0ZlTWp0WWxONUVTZ1Rpa3VOYkxvYmN1SzArd1B1S01sc3cvQVdpbjQ9Ci0tLS0tRU5EIFBVQkxJQyBLRVktLS0tLQo=',validate=True))
+          (w/'planeta-ca.crt').write_bytes(base64.b64decode('LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURUekNDQWplZ0F3SUJBZ0lVT2V0WnVRVFFING8yNW5zTExRNU5RM3FFWlI0d0RRWUpLb1pJaHZjTkFRRUwKQlFBd0x6RXRNQ3NHQTFVRUF3d2tVR3hoYm1WMFlTQk5Ua1ZDV1NCa1pXUnBZMkYwWldRZ2RISmhibk53YjNKMApJRU5CTUI0WERUSTNNREV3TVRFMU5Ea3hNVm9YRFRJM01EWXpNREUxTkRreE1Wb3dMekV0TUNzR0ExVUVBd3drClVHeGhibVYwWVNCTlRrVkNXU0JrWldScFkyRjBaV1FnZEhKaGJuTndiM0owSUVOQk1JSUJJakFOQmdrcWhraUcKOXcwQkFRRUZBQU9DQVE4QU1JSUJDZ0tDQVFFQXNnMlVITGg3RUd0ZFgyRitEYlFFa0paQWtNMVVSMU1QbTNTbgoxSXErOGpXUEpWRkU0czVXZk1Xa1M3SCtoa1VYYUVmcEJtOXhyUnFuNkhybjZlSWNpd2Q0QTR2d2pBNWtBaVl4CnZtc256KzNiYlRxekpKSEdhdXFDMk9Vayt3MzFlTVVDeGhReUczZGt5U3JwQnczTmcvclF4WlZteDlxYWplbmYKdHhSUUI3WmxGQW9GMEpwWDJxQ2xtMWZSVkdXNUdQbjRXaEcyTGY5RlE2MWFFclNIUlhFTDZxbE8xOFFDWkJQbApDSmFXR0s5NDdYV1pNWmI2MmRWNzZ5UkxWdzZyMS9CcTBHelRKYlVyK0lDM1c3a1pzZmFNa09QL3dOUk5oR2JvClRqaVl2S2M2Y1dhOVgzWCtTM0w3NEpYYU5LV2tMMHl5SThvNVFEdFRtZXBQMTJwODV3SURBUUFCbzJNd1lUQWQKQmdOVkhRNEVGZ1FVMmlBVUFRVVVocS9LbXlSZ1UzVVdBdUhzTFF3d0h3WURWUjBqQkJnd0ZvQVUyaUFVQVFVVQpocS9LbXlSZ1UzVVdBdUhzTFF3d0R3WURWUjBUQVFIL0JBVXdBd0VCL3pBT0JnTlZIUThCQWY4RUJBTUNBUVl3CkRRWUpLb1pJaHZjTkFRRUxCUUFEZ2dFQkFLY2VpMFluaDR4OVZUb1l1NDdEKzBIaWNoRUlta2FjVUI0cElwS3YKUEJVRUtpNnNoNlVpOU84NXRZaGx6WGtMcERST0JHM0V1UWZYeTF3VVpxRHhSdFhDekkzblhHcTBPVVQyQ1UxSQo5Q05ZNXFXYXg4cEdWdWhrM2hKejA3VTEwdzB5SXBrWnhPRlJhVU1sb04wRkRjUWZ2ZnVWcHZ0V1NoOEVCQmZjCjFPTURNOEViSzBzd25Nc3RKcHBYbEh6UTRETWo1TUI5dVZNYnkzcmhMeFhFM0NtUEtwaHdub0ZXaEp0dmUrYTUKUXROR01NMlJYTEVwZ1lET1diUHFKNXFDQm5xKzl4c0I0MlF4NmRvaFFTdmIyMGxUMGhMcERDN3Q3QVdkcEY1SgpYb1pCNm82TnhycGtML25QTnFEZlFja0RrZFJ1ZjJ6a1MwY2JwN3hhQ2JjenlmRT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=',validate=True))
+          run(['openssl','genpkey','-algorithm','X25519','-out',str(w/'exchange.key')])
+          run(['openssl','pkey','-in',str(w/'exchange.key'),'-pubout','-out',str(w/'exchange.pub')])
+          shared=run(['openssl','pkeyutl','-derive','-inkey',str(w/'exchange.key'),'-peerkey',str(w/'planeta-exchange.pub')]).stdout
+          assert len(shared)==32 and any(shared);(w/'exchange.key').unlink()
+          def derive(label):return hmac.new(shared,b'mneby-planeta-frp-production-v1\x00'+label.encode(),hashlib.sha256).hexdigest()
+          auth=derive('auth');services={n:derive(n) for n in ('mneby-db','mneby-cabinet','mneby-worker')}
+          assert len(set([auth,*services.values()]))==4
+          de_ca=w/'de-ca.crt';cak=w/'de-ca.key'
+          run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','180','-subj','/CN=DE MNEBY dedicated transport CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(cak),'-out',str(de_ca)])
+          for n,eku,san in [('server','serverAuth','subjectAltName=IP:89.125.90.101,IP:127.0.0.1\n'),('visitor','clientAuth','')]:
+              key=w/(n+'.key');csr=w/(n+'.csr');cert=w/(n+'.crt');ext=w/(n+'.ext')
+              run(['openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=de-mneby-'+n,'-keyout',str(key),'-out',str(csr)])
+              ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage='+eku+'\n'+san)
+              run(['openssl','x509','-req','-in',str(csr),'-CA',str(de_ca),'-CAkey',str(cak),'-CAcreateserial','-days','180','-sha256','-extfile',str(ext),'-out',str(cert)])
+              run(['openssl','verify','-purpose','sslserver' if n=='server' else 'sslclient','-CAfile',str(de_ca),str(cert)])
+              csr.unlink();ext.unlink()
+          cak.unlink();(w/'de-ca.srl').unlink(missing_ok=True)
+          (w/'client-ca-bundle.crt').write_bytes(de_ca.read_bytes()+(w/'planeta-ca.crt').read_bytes())
+          server=f'''bindAddr = "0.0.0.0"
+          bindPort = 41907
+          proxyBindAddr = "127.0.0.1"
+          maxPortsPerClient = 3
+          allowPorts = [{{ single = 55433 }}, {{ single = 8793 }}, {{ single = 8794 }}]
+          detailedErrorsToClient = false
+          auth.method = "token"
+          auth.token = "{auth}"
+          auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+          transport.tls.force = true
+          transport.tls.certFile = "{w}/server.crt"
+          transport.tls.keyFile = "{w}/server.key"
+          transport.tls.trustedCaFile = "{w}/client-ca-bundle.crt"
+          log.level = "error"
+          '''
+          base=f'''serverAddr = "127.0.0.1"
+          serverPort = 41907
+          user = "mneby-controller"
+          loginFailExit = true
+          auth.method = "token"
+          auth.token = "{auth}"
+          auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+          transport.protocol = "tcp"
+          transport.tls.enable = true
+          transport.tls.trustedCaFile = "{w}/de-ca.crt"
+          transport.tls.certFile = "{w}/visitor.crt"
+          transport.tls.keyFile = "{w}/visitor.key"
+          log.level = "error"
+          '''
+          def visitor(ports):
+              c=base
+              for n,port in zip(services,ports):c+=f'\n[[visitors]]\nname = "{n}-visitor"\ntype = "stcp"\nserverName = "{n}"\nsecretKey = "{services[n]}"\nbindAddr = "127.0.0.1"\nbindPort = {port}\n'
+              return c
+          (w/'server.toml').write_text(server);(w/'visitor-alt.toml').write_text(visitor((25433,28793,28794)));(w/'visitor-final.toml').write_text(visitor((55433,8793,8794)))
+          run([str(w/'frps'),'verify','-c',str(w/'server.toml')])
+          for n in ('visitor-alt','visitor-final'):run([str(w/'frpc'),'verify','-c',str(w/(n+'.toml'))])
+          guard=w/'guard.held.nft';guard.write_text('''table inet mneby_frp_production {
+            chain input {
+              type filter hook input priority -20; policy accept;
+              iifname "eth0" ip saddr 62.173.154.194 tcp dport 41907 accept
+              iifname "lo" ip saddr 127.0.0.1 tcp dport 41907 accept
+              tcp dport 41907 drop
+            }
+          }
+          ''');run(['nft','-c','-f',str(guard)])
+          for n,exe,ips in [('server','frps','127.0.0.0/8 62.173.154.194/32'),('visitor-alt','frpc','127.0.0.0/8'),('visitor-final','frpc','127.0.0.0/8')]:
+              gate=str(w/('ACTIVATE_ALT_APPROVED' if n=='visitor-alt' else 'ACTIVATE_FINAL_APPROVED' if n=='visitor-final' else 'ACTIVATE_SERVER_APPROVED'))
+              unit=f'''[Unit]
+          Description=MNEBY Planeta FRP held {n}
+          After=network-online.target
+          ConditionPathExists={gate}
+          StartLimitIntervalSec=300
+          StartLimitBurst=5
+          [Service]
+          Type=simple
+          ExecStart={w}/{exe} -c {w}/{n}.toml
+          User=root
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          PrivateTmp=yes
+          CapabilityBoundingSet=
+          RestrictAddressFamilies=AF_INET AF_UNIX
+          IPAddressDeny=any
+          IPAddressAllow={ips}
+          UMask=0077
+          StandardOutput=null
+          StandardError=null
+          Restart=on-failure
+          RestartSec=10
+          [Install]
+          WantedBy=multi-user.target
+          '''
+              p=w/('mneby-frp-held-'+n+'.service');p.write_text(unit);run(['systemd-analyze','verify',str(p)])
+          assert not any(w.glob('ACTIVATE_*'))
+          print('held_de_exchange_public='+base64.b64encode((w/'exchange.pub').read_bytes()).decode())
+          print('held_de_ca_public='+base64.b64encode(de_ca.read_bytes()).decode())
+          print(json.dumps({'held_three_configs_verified':True,'fresh_mTLS_and_distinct_service_secrets':True,'guard_syntax_only':True,'activation_markers_absent':True,'old_tunnel_active_unchanged':True,'no_new_listener_started':True,'frpc_sha256':hashlib.sha256((w/'frpc').read_bytes()).hexdigest()}))
+          PY
