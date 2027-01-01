@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "source": "ru188-flight-bandsync",
+  "confirmation": "FREEZE_RU188_FLIGHT_BANDSYNC_ONLY",
+  "requested_utc": "2027-01-01T16:57:15Z",
+  "target_ready": true,
+  "operator_approved": true,
+  "no_dual_writers": true
+}
