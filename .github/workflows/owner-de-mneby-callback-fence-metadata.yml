@@ -1,0 +1,39 @@
+name: DE89 MNEBY payment callback and writer fence metadata only
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-de-mneby-callback-fence-metadata.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,re,json
+          def out(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,text=True)
+          unit='mnebyvpn-web-relocated.service'
+          pid=out(['systemctl','show',unit,'--property=MainPID','--value']).strip();assert int(pid)>0
+          data=dict(x.split(b'=',1) for x in (pathlib.Path('/proc')/pid/'environ').read_bytes().split(b'\0') if b'=' in x)
+          allow=('WEB_YOOKASSA_ENABLED','WEB_PRODAMUS_WEBHOOK_ENABLED','WEB_PAYMENT_PROVIDER_TESTED','WEB_CHECKOUT_ENABLED','WEB_TRIAL_ENABLED','WEB_EMAIL_LOGIN_ENABLED','WEB_TELEGRAM_OIDC_ENABLED','MNEBYVPN_ACCOUNT_LINKING_ENABLED')
+          flags={k:('enabled' if data.get(k.encode()) in (b'yes',b'1',b'true') else 'disabled_or_unset') for k in allow}
+          print(json.dumps({'feature_flags_only':flags,'unit_active':True}))
+          n=out(['nginx','-T'])
+          # Scope only MNEBY and legacy cdn vhosts. Never output entire config.
+          file=None;results=[]
+          for line in n.splitlines():
+            if line.startswith('# configuration file '):file=line.split(' ',3)[-1].rstrip(':')
+            if not file or not re.search(r'mnebyvpn|cdn.servgo',file,re.I):continue
+            if re.search(r'\bserver_name\b',line):
+              names=re.findall(r'\b(?:[A-Za-z0-9-]+\.)+(?:site|ru)\b',line)
+              results.append({'file':file,'server_names':names})
+            if re.search(r'location\s+(?:=\s+|\^~\s+)?/(?:webhooks/(?:yookassa|prodamus|telegram)|mnebyvpn-telegram/webhook|sub/|install/)',line):results.append({'file':file,'recognized_route':True,'payment_callback':bool(re.search(r'yookassa|prodamus',line)),'telegram_callback':bool(re.search(r'telegram',line))})
+          print(json.dumps({'configured_vhost_metadata':results,'no_secrets_or_opaque_paths':True}))
+          PY
