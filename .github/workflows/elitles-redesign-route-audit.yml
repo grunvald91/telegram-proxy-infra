@@ -1,0 +1,28 @@
+name: Read-only Elitles redesign DNS and legacy HTTP route metadata
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/elitles-redesign-route-audit.yml']
+permissions:
+  contents: read
+jobs:
+  dns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Authoritative public DNS for exact domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          for host in redesign.elitles-sochi.ru elitles-sochi.ru www.elitles-sochi.ru; do
+            echo "DNS $host"
+            for type in A AAAA CNAME; do dig +time=4 +tries=2 "$host" "$type" +noall +answer; done
+          done
+          for ns in $(dig +short NS elitles-sochi.ru); do
+            echo "AUTH $ns"
+            for type in A AAAA CNAME; do dig +time=4 +tries=2 @"$ns" redesign.elitles-sochi.ru "$type" +noall +answer; done
+          done
+      - name: Exact legacy no-data HTTP status
+        run: |
+          curl --noproxy '*' --resolve redesign.elitles-sochi.ru:80:188.120.254.223 --silent --show-error --max-time 15 -o /dev/null -w 'old exact HTTP %{http_code}\n' http://redesign.elitles-sochi.ru/
+          curl --noproxy '*' --resolve redesign.elitles-sochi.ru:80:62.173.154.194 --silent --show-error --max-time 15 -o /dev/null -w 'new exact HTTP %{http_code}\n' http://redesign.elitles-sochi.ru/
