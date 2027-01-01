@@ -42,11 +42,15 @@ def main():
         q="SELECT count(*) FROM pg_stat_activity WHERE datname='flight_bot' AND pid<>pg_backend_pid() AND backend_type='client backend'"
         pg=subprocess.run(["runuser","-u","postgres","--","psql","-X","-A","-t","-v","ON_ERROR_STOP=1","-d","flight_bot","-c",q],capture_output=True,text=True,check=True,timeout=15)
         if pg.stdout.strip()!="0":raise RuntimeError("remaining Flight PostgreSQL connections")
-        for f in ("sync.db","sync.db-wal","sync.db-shm"):
-            p=Path("/opt/bandsongbook-sync")/f
-            if p.exists():
-                r=subprocess.run(["fuser",str(p)],capture_output=True,text=True,timeout=10)
-                if r.returncode!=1 or r.stdout.strip():raise RuntimeError("BandSync SQLite still in use")
+        targets={str(Path("/opt/bandsongbook-sync")/f) for f in ("sync.db","sync.db-wal","sync.db-shm")}
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():continue
+            try:
+                for fd in (proc/"fd").iterdir():
+                    try:
+                        if os.readlink(fd) in targets:raise RuntimeError("BandSync SQLite still in use")
+                    except (FileNotFoundError,ProcessLookupError,OSError):pass
+            except (FileNotFoundError,ProcessLookupError,OSError):pass
     print(json.dumps({"mode":sys.argv[1],"exact_units":rows,"pass":True,"other_services_untouched":True},sort_keys=True))
 if __name__=="__main__":
     try:main()
