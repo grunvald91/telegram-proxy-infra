@@ -1,0 +1,46 @@
+name: Diagnose exact DE private mapped DoT TLS and source guard without changes
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-dot5-de-origin-diagnosis.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import json,subprocess,re,pathlib,ssl,socket,hashlib
+          p=pathlib.Path('/etc/mnebydns/personal-private-origin/nginx.conf')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='1a90348329ed592fcaf6b5c0fbc6083b12f6687103c9e83c056bc0b0937f2e12'
+          data=p.read_text()
+          guards=[]
+          for l in data.splitlines():
+              m=re.match(r'^\s*(allow|deny|listen|proxy_pass|proxy_bind|proxy_protocol|ssl_preread)\s+([^;]+);',l)
+              if not m:continue
+              d,v=m.groups()
+              if d in ('allow','deny') and re.fullmatch(r'(?:all|(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?)',v.strip()):guards.append({'directive':d,'value':v.strip()})
+              elif re.fullmatch(r'(?:10\.66\.77\.1|89\.125\.90\.101|127\.0\.0\.1):\d{1,5}',v.strip()):guards.append({'directive':d,'value':v.strip()})
+              elif v.strip() in ('on','off'):guards.append({'directive':d,'value':v.strip()})
+          print(json.dumps({'exact_origin_config_guard':guards}))
+          def sh(*x):
+              p=subprocess.run(x,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=10)
+              return p.stdout if p.returncode==0 else ''
+          unit='bandbook-frp-production-de-client.service'
+          print(json.dumps({'client_active':sh('systemctl','is-active',unit).strip()=='active','client_ip_allow':sh('systemctl','show',unit,'-p','IPAddressAllow','--value').strip(),'client_ip_deny':sh('systemctl','show',unit,'-p','IPAddressDeny','--value').strip()}))
+          for ip,port in [('10.66.77.1',1853),('89.125.90.101',853),('127.0.0.1',8857)]:
+              try:
+                  ctx=ssl.create_default_context()
+                  with socket.create_connection((ip,port),timeout=4) as raw:
+                      with ctx.wrap_socket(raw,server_hostname='dns.mnebyvpn.site') as tls:
+                          print(json.dumps({'ip':ip,'port':port,'tls_verified':True,'tls_version':tls.version(),'cert_sha256':hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()}))
+              except Exception as e:print(json.dumps({'ip':ip,'port':port,'tls_verified':False,'exception_type':type(e).__name__}))
+          raw=sh('journalctl','-u',unit,'--since','-10min','--no-pager','-o','cat')
+          print(json.dumps({'recent_client_log_line_count':len(raw.splitlines()),'connecting_error_count':len(re.findall(r'connect.*(?:error|failed|denied)',raw,re.I)),'no_logs_dumped':True}))
+          PY
