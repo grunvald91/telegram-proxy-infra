@@ -1,0 +1,73 @@
+name: Held RU188 Flight/BandSync exact ciphertext transfer (receipt gate)
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['ops/final-delta-20270101/flight-bandsync-transfer-approved.json']
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: ru188-flight-bandsync-final-transfer
+  cancel-in-progress: false
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify explicit exact receipt and transfer source-sealed ciphertext only
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          HOST: 188.120.254.223
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          python3 -B - <<'PY' > "$tmp/receipt"
+          import datetime as d,json,re
+          from pathlib import Path
+          g=json.loads(Path("ops/final-delta-20270101/flight-bandsync-transfer-approved.json").read_text())
+          assert set(g)=={"schema_version","source","approved_at","target_receiver_ready","ciphertext_only","final_backup_run_id","filename","sha256","bytes"}
+          assert g["schema_version"]==1 and g["source"]=="ru188-flight-bandsync" and g["target_receiver_ready"] is True and g["ciphertext_only"] is True
+          assert type(g["final_backup_run_id"]) is int and g["final_backup_run_id"]>0
+          assert re.fullmatch(r"ru188-flight-bandsync-final-[0-9]{8}T[0-9]{6}Z\.tar\.gz\.mnebak",g["filename"]) and re.fullmatch(r"[0-9a-f]{64}",g["sha256"]) and type(g["bytes"]) is int and 0<g["bytes"]<=2*1024**3
+          assert -30<=(d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(g["approved_at"].replace("Z","+00:00"))).total_seconds()<=900
+          print(g["filename"]);print(g["sha256"]);print(g["bytes"])
+          PY
+          mapfile -t receipt < "$tmp/receipt"
+          name="${receipt[0]}";sha="${receipt[1]}";bytes="${receipt[2]}"
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          echo EXACT_SOURCE_HOST_KEY_PIN_VERIFIED
+          src=(sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=30 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST")
+          test "$("${src[@]}" "set -eu; p=/var/backups/mnebyvpn-sealed/$name; test -f \"\$p\"; test ! -L \"\$p\"; LC_ALL=C stat -c '%s:%u:%F' \"\$p\"")" = "$bytes:0:regular file"
+          test "$("${src[@]}" "sha256sum /var/backups/mnebyvpn-sealed/$name" | awk '{print $1}')" = "$sha"
+          ssh-keygen -q -t ed25519 -N '' -C flight-bandsync-final -f "$tmp/key"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context=flight-bandsync-final-receiver-key -f description="$(cat "$tmp/key.pub")" >/dev/null
+          printf '%s\n' '62.173.154.194 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICKPg929ZjIGv9QtH7NF9dnoFDvFI31fWFbxRodnCWKh' > "$tmp/dst-known"
+          test "$(ssh-keygen -lf "$tmp/dst-known" | awk '{print $2}')" = 'SHA256:bDeDy9UuLrs0J9ke1s5c/RunqmvhU1Y3eIcK/7GX3a4'
+          dst=(ssh -T -i "$tmp/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/dst-known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=8 mneby-flight-final-receiver@62.173.154.194)
+          # Confirm the ephemeral key is installed without repeatedly streaming the archive.
+          ready=false
+          for attempt in $(seq 1 72); do
+            set +e
+            "${dst[@]}" "$name" </dev/null > "$tmp/probe-out" 2> "$tmp/probe-err"
+            rc=$?
+            set -e
+            if test "$rc" = 2 && grep -q 'TRANSFER_REJECTED' "$tmp/probe-err"; then ready=true;break;fi
+            sleep 5
+          done
+          test "$ready" = true
+          "${src[@]}" "cat -- /var/backups/mnebyvpn-sealed/$name" | "${dst[@]}" "$name" > "$tmp/accepted"
+          python3 -B - "$tmp/accepted" "$name" "$sha" "$bytes" <<'PY'
+          import json,sys
+          a=json.load(open(sys.argv[1]));assert a=={"file":sys.argv[2],"bytes":int(sys.argv[4]),"sha256":sys.argv[3],"accepted":True}
+          print(json.dumps(a,sort_keys=True))
+          PY
+          echo DIRECT_SCOPED_FINAL_CIPHERTEXT_TRANSFER_COMPLETE
