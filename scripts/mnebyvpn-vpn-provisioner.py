@@ -21,6 +21,7 @@ import pwd
 import grp
 import re
 import signal
+import stat
 import socket
 import subprocess
 import sys
@@ -66,10 +67,33 @@ SECRET = ETC / 'provisioner.key'
 XRAY = '/opt/xray/xray'
 WG = '10.66.77.1'
 PORT = 18944
+PRIVATE_RPC_PORT = 18945
+PRIVATE_RPC_GATE = ETC / 'planeta-private-rpc-apply-approved.json'
 SOCK_PORT = 18943
 REALITY_PORT = 2053
 REALITY_PUBLIC = ETC / 'reality-public.json'
 REALITY_ANNOUNCE = ETC / 'reality-announce-enabled'
+
+def private_rpc_listener_enabled() -> bool:
+    return os.environ.get('MNEBYVPN_PLANETA_RPC_LISTENER') == 'yes'
+
+def private_rpc_writer_authority() -> bool:
+    """Root-only exact gate; malformed gate fails closed, not dual writers."""
+    if not private_rpc_listener_enabled():
+        return False
+    try:
+        fd = os.open(PRIVATE_RPC_GATE, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077 or st.st_size > 2048:
+            raise RuntimeError('Unsafe private writer authority gate')
+        gate = json.load(f)
+    if gate != {'schemaVersion': 1, 'authority': 'planeta-controller',
+                'oldControllerFenced': True, 'operatorApproved': True}:
+        raise RuntimeError('Invalid private writer authority gate')
+    return True
 
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
@@ -290,6 +314,25 @@ class Agent:
             elif not self.child or self.child.poll() is not None:
                 self._spawn()
 
+    def inspect_without_sweep(self, identifier: str) -> dict:
+        """Read under the existing lock, never commit, sweep, spawn or restart."""
+        try:
+            identifier = str(uuid.UUID(identifier))
+        except (ValueError, AttributeError, TypeError):
+            raise ValueError('Invalid entitlement')
+        with self.lock:
+            current = self.state.get(identifier)
+            if not current:
+                return {'revision': 0, 'enabled': False, 'expiresAt': None}
+            active = bool(current['enabled']) and normalized_datetime(
+                current['expiresAt']) > utcnow() and self.child is not None and self.child.poll() is None
+            result = {'revision': current['revision'], 'enabled': active,
+                      'expiresAt': current['expiresAt'] if active else None,
+                      'credential': current['credential'] if active else None}
+            if active and self.reality_public is not None and REALITY_ANNOUNCE.is_file():
+                result['reality'] = self.reality_public
+            return result
+
     def operation(self, body: dict) -> dict:
         op = body.get('op')
         identifier = body.get('id')
@@ -386,7 +429,11 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             stamp=data.get('ts')
             if not isinstance(stamp,(int,float)) or isinstance(stamp,bool) or abs(time.time()-stamp)>90:
                 raise ValueError('Invalid timestamp')
-            result=AGENT.operation(data)
+            with AGENT.lock:
+                if data.get('op') == 'apply' and private_rpc_writer_authority():
+                    self._reply(503, {'error':'OLD_CONTROLLER_FENCED'})
+                    return
+                result=AGENT.operation(data)
             self._reply(200,result)
         except Exception:
             self._reply(503, {'error':'PROVISIONING_RETRY_REQUIRED'})
@@ -398,14 +445,61 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode())
 
+class PrivateLoopbackRequestHandler(RequestHandler):
+    """Dedicated loopback-only RPC reached via separately authenticated STCP.
+    It has the same HMAC key and original request contract. No public bind.
+    """
+    def do_POST(self) -> None:
+        if self.path != '/v1/provision' or self.client_address[0] != '127.0.0.1':
+            self._reply(403, {'error':'FORBIDDEN'})
+            return
+        raw_len=self.headers.get('Content-Length','')
+        if not raw_len.isdecimal() or not 0 < int(raw_len) <= 4096:
+            self._reply(413, {'error':'INVALID_LENGTH'})
+            return
+        raw=self.rfile.read(int(raw_len))
+        signature=self.headers.get('X-Mnebyvpn-Signature','')
+        exp=hmac.new(AGENT.key,raw,hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(exp,signature):
+            self._reply(401, {'error':'AUTH_REQUIRED'})
+            return
+        try:
+            data=json.loads(raw)
+            if not isinstance(data,dict):raise ValueError('Invalid body')
+            stamp=data.get('ts')
+            if not isinstance(stamp,(int,float)) or isinstance(stamp,bool) or abs(time.time()-stamp)>90:
+                raise ValueError('Invalid timestamp')
+            with AGENT.lock:
+                if data.get('op') == 'inspect':
+                    if set(data) != {'op','id','ts'}:raise ValueError('Invalid inspect scope')
+                    result=AGENT.inspect_without_sweep(data.get('id'))
+                elif data.get('op') == 'apply':
+                    if not private_rpc_writer_authority():
+                        self._reply(503, {'error':'PRIVATE_WRITER_HELD'})
+                        return
+                    result=AGENT.operation(data)
+                else:
+                    self._reply(403, {'error':'FORBIDDEN'})
+                    return
+            self._reply(200,result)
+        except Exception:
+            self._reply(503, {'error':'PROVISIONING_RETRY_REQUIRED'})
+
 def main() -> None:
     global AGENT
     AGENT=Agent()
     server=http.server.ThreadingHTTPServer((WG,PORT),RequestHandler)
     server.daemon_threads=True
+    private_server=None
+    if private_rpc_listener_enabled():
+        private_server=http.server.ThreadingHTTPServer(('127.0.0.1',PRIVATE_RPC_PORT),PrivateLoopbackRequestHandler)
+        private_server.daemon_threads=True
+        threading.Thread(target=private_server.serve_forever,daemon=True,kwargs={'poll_interval':.4}).start()
     def shutdown(_signum:int,_frame:Any) -> None:
         AGENT.stop.set()
         threading.Thread(target=server.shutdown,daemon=True).start()
+        if private_server is not None:
+            threading.Thread(target=private_server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,shutdown)
     signal.signal(signal.SIGINT,shutdown)
     def sweep() -> None:
@@ -417,7 +511,9 @@ def main() -> None:
                 os._exit(12)
     threading.Thread(target=sweep,daemon=True).start()
     try:server.serve_forever(poll_interval=.4)
-    finally:AGENT.stop_all();server.server_close()
+    finally:
+        AGENT.stop_all();server.server_close()
+        if private_server is not None:private_server.server_close()
 
 if __name__=='__main__':
     main()
