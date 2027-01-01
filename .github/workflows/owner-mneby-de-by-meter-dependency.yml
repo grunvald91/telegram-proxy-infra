@@ -1,0 +1,37 @@
+name: Audit exact DE BY meter DB endpoint and active consumer metadata
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-de-by-meter-dependency.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import json,subprocess,re,pathlib
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,text=True).strip()
+          ss=sh('ss','-H','-ltnp','sport = :18865')
+          print(json.dumps({'local18865_binds':[{'address':l.split()[3],'process':re.findall(r'"([A-Za-z0-9._-]+)",pid=',l)} for l in ss.splitlines()]}))
+          for l in sh('systemctl','list-units','--type=service','--state=running','--no-legend','--plain').splitlines():
+              n=l.split()[0]
+              if ('dns' in n.lower() and any(x in n.lower() for x in ('meter','belarus','by-'))):
+                  p=int(sh('systemctl','show',n,'-p','MainPID','--value'))
+                  if not p:continue
+                  env={}
+                  for b in pathlib.Path('/proc/'+str(p)+'/environ').read_bytes().split(b'\0'):
+                      if b'=' not in b:continue
+                      k,v=b.split(b'=',1)
+                      try:k=k.decode();v=v.decode()
+                      except UnicodeError:continue
+                      if 'DSN' in k or 'DATABASE' in k:
+                          env[k]={'present':bool(v),'uses_local18865':'127.0.0.1:18865' in v or 'localhost:18865' in v}
+                  print(json.dumps({'unit':n,'process':pathlib.Path('/proc/'+str(p)+'/comm').read_text().strip(),'dsn_metadata':env}))
+          PY
