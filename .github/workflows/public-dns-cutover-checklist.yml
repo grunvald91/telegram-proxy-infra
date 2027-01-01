@@ -14,3 +14,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B ops/final-delta-20270101/public-dns-cutover-checklist.py
+
+# After authorized Jino changes: authoritative plus recursive readback.
