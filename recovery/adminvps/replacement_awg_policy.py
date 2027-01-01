@@ -59,6 +59,20 @@ def message(approval):
                        [hashes[k] for k in sorted(BINARIES)], approval["awgPool"], iface,
                        approval["approvalRevision"]], separators=(",",":"), ensure_ascii=True).encode("ascii")
 
+def material_message(material):
+    require(type(material) is dict and set(material)==FIELDS-{"approvalRevision","signature"},
+            "Unexpected material fields")
+    return message(material|{"approvalRevision":1,"signature":"A"*86})
+
+
+def material_digest(material):
+    return hashlib.sha256(material_message(material)).hexdigest()
+
+
+def attestation_message(material):
+    return json.dumps(["MNEBYVPN_REPLACEMENT_AWG_MATERIAL_V1",material_digest(material)],
+                      separators=(",",":"),ensure_ascii=True).encode("ascii")
+
 def verify(approval, node_public, controller_public, *, runner=subprocess.run):
     raw=message(approval)
     for key,value in (("nodePublicSha256",node_public),("controllerPublicSha256",controller_public)):

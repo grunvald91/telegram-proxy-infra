@@ -79,7 +79,8 @@ def verify_binaries(hashes, awg_bin):
                 not p.stat().st_mode&0o022 and p.stat().st_mode&stat.S_IXUSR and digest(p)==expected,
                 "Unsafe or changed AWG executable")
 
-def validate(node, *, awg_bin=BIN, runner=subprocess.run):
+def context(node, *, staged, runner=subprocess.run):
+    """Read protected data, validate flags and compute exact public material."""
     require(policy.NODE.fullmatch(node.name),"Replacement node ID required")
     for path in (node.parent,node,node/"identity",node/"amneziawg"):
         protected_dir(path)
@@ -88,30 +89,52 @@ def validate(node, *, awg_bin=BIN, runner=subprocess.run):
     require(target.get("node_id")==node.name,"Local path and target differ")
     manifest=read_json(node/"manifest.json")
     awg=read_json(node/"amneziawg/manifest.json")
-    require(manifest.get("state")=="active" and manifest.get("activation_enabled") is True and
-            manifest.get("registration_enabled") is True and
-            isinstance(manifest.get("roles"),list) and
+    require(isinstance(manifest.get("roles"),list) and
             {"vpn","dns","sni-proxy","tunnel"}.issubset(set(manifest["roles"])) and
-            awg.get("state")=="active" and awg.get("activation_enabled") is True and
-            awg.get("peers_enabled") is True and awg.get("subscribers_enabled") is False,
-            "Only explicitly active, unpublished AWG runtime admitted")
+            awg.get("subscribers_enabled") is False,"Replacement roles or customer state differs")
+    if staged:
+        require(manifest.get("state")=="testing" and manifest.get("activation_enabled") is False and
+                manifest.get("registration_enabled") is False and awg.get("state")=="staged" and
+                awg.get("activation_enabled") is False and awg.get("peers_enabled") is False,
+                "Only peerless staged replacement can export/activate")
+    else:
+        require(manifest.get("state")=="active" and manifest.get("activation_enabled") is True and
+                manifest.get("registration_enabled") is True and awg.get("state")=="active" and
+                awg.get("activation_enabled") is True and awg.get("peers_enabled") is True,
+                "Only explicitly active unpublished AWG runtime admitted")
     conf=protected_read(node/"amneziawg/awg0.conf",100000)
     entries=validate_config(conf)
-    approval=read_json(node/"amneziawg/replacement-approval.json",4096)
     node_pub=protected_read(node/"identity/node-public.spki",100)
     controller_pub=protected_read(node/"controller-access.spki",100)
     iface=observe_network(target,runner=runner)
-    result=policy.admit(approval,target,trust,manifest,awg,conf,node_pub,controller_pub,egress_interface=iface)
+    args=(target,trust,manifest,awg,conf,node_pub,controller_pub)
+    material=policy.material(*args,egress_interface=iface)
+    return args,entries,material
+
+
+def verify_backend(args,entries,*,awg_bin=BIN,runner=subprocess.run):
+    awg=args[3]
     verify_binaries(awg["source_binary_sha256"],awg_bin)
-    # Check the actual peerless config's private key corresponds to the public
-    # key signed by the controller; the secret is never included in argv/logs.
+    # Never include a private key in command arguments or diagnostics.
     derived=runner([str(awg_bin/"awg"),"pubkey"],input=entries["PrivateKey"]+"\n",
                    check=True,capture_output=True,text=True,timeout=8).stdout.strip()
     require(derived==awg["server_public_key"],"AWG private/public key mismatch")
+
+
+def admit_context(args,entries,material,approval,*,awg_bin=BIN,runner=subprocess.run):
+    # The controller signature is validated BEFORE executing an AWG binary.
+    result=policy.admit(approval,*args,egress_interface=material["egressInterface"])
+    verify_backend(args,entries,awg_bin=awg_bin,runner=runner)
     return result|{"mode":"production","source_verified":True,
-                   "approved_pool":approval["awgPool"],"approved_egress":iface,
+                   "approved_pool":approval["awgPool"],"approved_egress":approval["egressInterface"],
                    "approved_config_sha256":approval["configSha256"],
                    "approved_binary_hashes":approval["sourceBinarySha256"]}
+
+
+def validate(node, *, awg_bin=BIN, runner=subprocess.run):
+    args,entries,material=context(node,staged=False,runner=runner)
+    approval=read_json(node/"amneziawg/replacement-approval.json",4096)
+    return admit_context(args,entries,material,approval,awg_bin=awg_bin,runner=runner)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

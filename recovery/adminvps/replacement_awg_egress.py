@@ -141,6 +141,17 @@ def down(node,*,run=RUN,forward=FORWARD,runner=subprocess.run):
     with lock(node,run):
         return _down(node,paths(node,run)[1],forward,runner)
 
+def verify_active(node,approval,*,run=RUN,forward=FORWARD,runner=subprocess.run):
+    old=load_state(node,paths(node,run)[1])
+    expected=rules(node,approval["approved_pool"],approval["approved_egress"])
+    require(old is not None and old["pool"]==approval["approved_pool"] and
+            old["iface"]==approval["approved_egress"] and forwarding(forward)=="1" and
+            len(owned_rules(node,runner))==len(expected) and
+            all(ipt(runner,t,"-C",c,a,check=False).returncode==0 for t,c,a in expected),
+            "Active egress not verified")
+    guard.verify(node,approval=approval,runner=runner)
+    return {"network_enabled":True,"published":False}
+
 def up(node,*,run=RUN,forward=FORWARD,runner=subprocess.run):
     approval=runtime.validate(node,runner=runner)
     expected=rules(node,approval["approved_pool"],approval["approved_egress"])
