@@ -1,0 +1,33 @@
+name: DE89 proposed RPC loopback port and runtime health read-only
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-de-node-rpc-port-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,re,json,os,stat,urllib.request
+          def out(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,text=True)
+          ports={}
+          for p in (18945,18946,28945,41908,18802,13002,28797,28798,28799):
+            s=out(['ss','-H','-ltnp','sport = :'+str(p)])
+            ports[p]={'free':not bool(s.strip()),'owners':sorted(set(os.readlink('/proc/'+pid+'/exe') for pid in re.findall(r'pid=([0-9]+)',s) if pathlib.Path('/proc/'+pid+'/exe').exists()))}
+          h=urllib.request.urlopen('http://10.66.77.1:18944/healthz',timeout=4)
+          assert h.status==200 and json.load(h).get('healthy') is True
+          rp=pathlib.Path('/etc/mnebyvpn/reality-public.json');a=pathlib.Path('/etc/mnebyvpn/reality-announce-enabled')
+          meta={'present':rp.is_file(),'announced':a.is_file()}
+          if rp.is_file():
+            s=rp.stat();j=json.loads(rp.read_text());meta.update({'owner':s.st_uid,'mode':oct(stat.S_IMODE(s.st_mode)),'keys':sorted(j.keys()),'object':isinstance(j,dict)})
+          print(json.dumps({'ports':ports,'old_agent_health200':True,'reality_metadata_only':meta,'no_signed_request_sent':True}))
+          PY
