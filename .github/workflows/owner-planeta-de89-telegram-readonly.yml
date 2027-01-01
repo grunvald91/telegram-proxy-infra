@@ -1,0 +1,38 @@
+name: Planeta DE89 Telegram egress readiness (read-only)
+on:
+  push:
+    branches: [ops/planeta-telegram-egress-20270101]
+    paths: ['.github/workflows/owner-planeta-de89-telegram-readonly.yml']
+permissions:
+  contents: read
+concurrency:
+  group: planeta-de89-telegram-readonly
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Read-only SSH proof with independently pinned known host
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$PASSWORD"
+          sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends sshpass >/dev/null
+          awk '$1=="89.125.90.101" && $2=="ssh-ed25519"{print}' ops/mnebydns-owner-ssh-known_hosts > "$RUNNER_TEMP/known"
+          [[ $(wc -l < "$RUNNER_TEMP/known") == 1 ]]
+          fp="$(ssh-keygen -lf "$RUNNER_TEMP/known" -E sha256 | awk '{print $2}')"
+          [[ "$fp" == 'SHA256:+SqoDNS4YTI9OKHifsEpbLwWof6oXONbdFX+GLSTlC0' ]]
+          printf 'DE89_PIN=%s\n' "$fp"
+          export SSHPASS="$PASSWORD"
+          sshpass -e ssh -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'set -eu
+          test "$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 | awk "{print \$2}")" = "SHA256:+SqoDNS4YTI9OKHifsEpbLwWof6oXONbdFX+GLSTlC0"
+          code=$(curl -4 -sS --noproxy "*" --connect-timeout 8 --max-time 15 -o /dev/null -w "%{http_code}" https://api.telegram.org/) || exit 2
+          case "$code" in 200|301|302|303|307|308|404) echo "DE89_DIRECT_TELEGRAM_HTTP=$code";; *) exit 2;; esac
+          if getent passwd mneby-planeta-tg-relay >/dev/null; then echo RELAY_USER_EXISTS=true; else echo RELAY_USER_EXISTS=false; fi
+          /usr/sbin/sshd -T -C user=mneby-planeta-tg-relay,host=planeta,addr=62.173.154.194 | grep -E "^(allowtcpforwarding|permitopen|disableforwarding|pubkeyauthentication|authorizedkeysfile|passwordauthentication|permittty|forcecommand) "
+          echo DE89_READONLY_PROOF=PASS'
