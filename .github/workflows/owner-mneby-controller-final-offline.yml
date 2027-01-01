@@ -1,0 +1,16 @@
+name: Offline MNEBY controller scoped final gate
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-final-gated-20270102]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m py_compile ops/final-delta-20270101/mneby-controller-scoped-final.py
+          python3 ops/final-delta-20270101/mneby-controller-scoped-final.py --selftest
