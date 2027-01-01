@@ -1,0 +1,32 @@
+name: Held MNEBY controller exact final capture
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-final-gated-20270102]
+    paths: ['ops/final-delta-20270101/MNEBY-CONTROLLER-CAPTURE-APPROVED.json']
+permissions:
+  contents: read
+concurrency:
+  group: mneby-controller-final-capture
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    environment: node-fi
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned capture only after independently approved source and DE writer fence
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' '188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq' > "$RUNNER_TEMP/known"
+          sshcmd=(sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@188.120.254.223)
+          rel=ops/final-delta-20270101
+          python3 "$rel/mneby-controller-scoped-final.py" --selftest
+          d="/root/mneby-controller-final-$GITHUB_RUN_ID"
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          tar -C "$rel" -cf - mneby-controller-scoped-final.py final-delta.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem MNEBY-CONTROLLER-CAPTURE-APPROVED.json | "${sshcmd[@]}" "set -eu; umask 077; install -d -m 700 '$d'; tar -C '$d' -xf -; chmod 600 '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'; python3 '$d/mneby-controller-scoped-final.py' --gate '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'"
