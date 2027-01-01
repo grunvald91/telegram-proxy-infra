@@ -1,0 +1,69 @@
+name: VPS cost inventory (read-only)
+on:
+  push:
+    branches: [ops/vps-readonly-inventory-20270101]
+    paths: ['.github/workflows/vps-cost-inventory-20270101.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      HOST: '188.120.254.223'
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned SSH identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get install -y -qq sshpass >/dev/null
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          cp ops/mnebydns-owner-ssh-known_hosts /tmp/vps-audit-known-hosts
+      - name: Read capacity and application inventory without changing the server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/vps-audit-known-hosts -o GlobalKnownHostsFile=/dev/null -o ClearAllForwardings=yes -o ForwardAgent=no -o PubkeyAuthentication=no root@"$HOST" 'bash -s' <<'REMOTE'
+          set -u
+          echo '=== SERVER IDENTITY ==='
+          hostname
+          date -u +%FT%TZ
+          echo '=== CPU / RAM / LOAD ==='
+          nproc
+          uptime
+          free -m
+          echo '=== DISK / FILESYSTEM ==='
+          df -h -x tmpfs -x devtmpfs -x overlay
+          echo '=== RUNNING SERVICES (names only) ==='
+          systemctl list-units --type=service --state=running --plain --no-legend --no-pager | awk '{print $1}'
+          echo '=== ENABLED SERVICES (names only) ==='
+          systemctl list-unit-files --type=service --state=enabled --no-legend --no-pager | awk '{print $1}'
+          echo '=== TIMER NAMES ==='
+          systemctl list-timers --all --no-legend --no-pager | awk '{for(i=1;i<=NF;i++) if($i ~ /\.timer$/) print $i}'
+          echo '=== DOCKER CONTAINERS / COMPOSE ==='
+          if command -v docker >/dev/null; then
+           docker ps -a --format '{{.Names}} | {{.Image}} | {{.Status}}' || true
+           docker compose ls --all 2>/dev/null || true
+           timeout 20 docker stats --no-stream --format '{{.Name}} | CPU {{.CPUPerc}} | RAM {{.MemUsage}}' 2>/dev/null || true
+           docker system df 2>/dev/null || true
+           docker volume ls --format '{{.Name}}' 2>/dev/null || true
+          fi
+          echo '=== TOP MEMORY PROCESSES (names only) ==='
+          ps -eo comm=,rss= | awk '{a[$1]+=$2} END {for(k in a) print a[k],k}' | sort -nr | head -15
+          echo '=== TOP LEVEL APPLICATION DISK USE (no file contents) ==='
+          timeout 30 du -xhd1 /opt /srv /var/www /var/backups 2>/dev/null | sort -h | tail -40 || true
+          echo '=== WEB SITE CONFIG FILENAMES ==='
+          for d in /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/caddy; do
+            [ -d "$d" ] && find "$d" -maxdepth 1 -type f -o -maxdepth 1 -type l | sed 's@.*/@@' | head -50
+          done
+          echo '=== BACKUP DIRECTORIES PRESENT ==='
+          for d in /opt/backups /var/backups /srv/backups /opt/ai_growth_os/backups /opt/mnebyvpn/backups /opt/booking_bot/backups; do
+           if [ -d "$d" ]; then printf '%s: ' "$d"; find "$d" -maxdepth 1 -type f -printf '%TY-%Tm-%Td\n' 2>/dev/null | sort | tail -1; fi
+          done
+          echo AUDIT_READ_ONLY_OK
+          REMOTE
