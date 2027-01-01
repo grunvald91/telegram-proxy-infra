@@ -1,0 +1,50 @@
+name: Verify reverse decoy on same separate FRP alternate session
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/PLANETA-ALT-READY.json']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          g=json.load(open('ops/held-bandbook-relay/PLANETA-ALT-READY.json'))
+          assert set(g)=={'target_run_id','three_rounds_pass','synthetic_only','same_session'} and type(g['target_run_id']) is int
+          assert all(g[k] is True for k in ('three_rounds_pass','synthetic_only','same_session'))
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,json
+          d=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101')
+          names=('bandbook-frp-alt-de-server','bandbook-frp-alt-de-client','bandbook-frp-alt-de-fixtures','mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service')
+          def out(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,text=True,timeout=60)
+          def pids():return tuple(out(['systemctl','show',n,'--property=MainPID','--value']).strip() for n in names)
+          def links():return {x.split()[4] for x in out(['ss','-H','-nt']).splitlines() if len(x.split())>4 and x.split()[0]=='ESTAB' and x.split()[3].endswith(':41908') and x.split()[4].startswith('62.173.154.194:')}
+          before=pids();initial=links();assert all(int(x)>0 for x in before) and initial
+          outp=out(['python3',str(d/'verify-bandbook-relay-synthetic.py'),'--side','de'])
+          rows=[json.loads(x) for x in outp.splitlines()]
+          assert len(rows)==3 and all(x['reverse_decoy_marker'] and x['negative_methods_hosts_paths'] for x in rows)
+          assert pids()==before and initial & links()
+          for row in rows:print(json.dumps({**row,'same_de_processes':True,'same_planeta_tcp_session':True,'old_node_and_gateway_pids_unchanged':True}))
+          print('SEPARATE_RELAY_REVERSE_DECOY_THREE_ROUNDS_PASS')
+          PY
+      - name: Outside runner denied public alt/control
+        run: |
+          python3 - <<'PY'
+          import socket
+          for host,ports in [('89.125.90.101',(41908,28797,28798,28799)),('62.173.154.194',(28796,28799,8798))]:
+              for p in ports:
+                  try:
+                      with socket.create_connection((host,p),2):raise SystemExit('unexpected public alternate route')
+                  except OSError:pass
+          print('OUTSIDE_BOTH_HOSTS_RELAY_ALT_DENIED')
+          PY
