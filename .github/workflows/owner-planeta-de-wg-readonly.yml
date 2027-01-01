@@ -1,0 +1,51 @@
+name: Planeta DE independent WireGuard collision audit
+on:
+  push:
+    branches: [ops/planeta-de-private-wg-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-wg-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE read-only WireGuard candidate collision and firewall metadata
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import json,subprocess,shutil,ipaddress
+          n=ipaddress.ip_network('10.253.246.0/30')
+          def out(a):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=10)
+              return p.stdout if p.returncode==0 else ''
+          addrs=json.loads(out(['ip','-j','addr','show']))
+          nets=[ipaddress.ip_network(str(y['local'])+'/'+str(y['prefixlen']),strict=False) for x in addrs for y in x.get('addr_info',[]) if y.get('family')=='inet']
+          routes=json.loads(out(['ip','-j','route','show','table','all']))
+          collision=False
+          for r in routes:
+              dst=r.get('dst','default')
+              if dst=='default':continue
+              try:collision|=ipaddress.ip_network(dst,strict=False).overlaps(n)
+              except ValueError:pass
+          udp=out(['ss','-H','-lun']);occupied=any(len(r.split())>3 and r.split()[3].endswith(':41897') for r in udp.splitlines())
+          tcp=out(['ss','-H','-ltn']);alt=[r.split()[3] for r in tcp.splitlines() if len(r.split())>3 and r.split()[3].rsplit(':',1)[-1] in ['25433','28793','28794']]
+          route=json.loads(out(['ip','-j','route','get','62.173.154.194']))[0]
+          nft=json.loads(out(['nft','-j','list','ruleset'])).get('nftables',[])
+          chains=[]
+          for x in nft:
+              ch=x.get('chain',{})
+              if ch.get('hook')=='input':chains.append({k:ch.get(k) for k in ['family','table','name','prio','policy']})
+          print(json.dumps({'wg_available':bool(shutil.which('wg')),'nft_available':bool(shutil.which('nft')),'candidate_address_collision':any(x.overlaps(n) for x in nets),'candidate_route_collision':collision,'candidate_udp_occupied':occupied,'alternate_tcp_occupied':alt,'public_route_dev':route.get('dev'),'public_route_source':route.get('prefsrc'),'input_base_chains':chains,'existing_wg_interfaces':out(['wg','show','interfaces']).strip().split() if shutil.which('wg') else []}))
+          PY
