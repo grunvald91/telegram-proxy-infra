@@ -229,7 +229,7 @@ grant_attempted=yes
 fi_node "timeout 35s python3 /opt/mnebyvpn-nodekit/awg_peer_grants.py --node-id fi-test-01 --mode apply --command '$fi_dir/grant.json'" > "$work/grant-applied.json"
 echo 'FI_AWG_LIVE_E2E_SIGNED_GRANT=PASS'
 stage=public_endpoint_and_client_config
-echo_ip=$(getent ahostsv4 api.ipify.org | awk '/STREAM/ {print $1;exit}')
+echo_ip=$(getent ahostsv4 checkip.amazonaws.com | awk '/STREAM/ {print $1;exit}')
 [[ "$echo_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 # Exact operator-approved alternate test endpoint, no customer DNS change.
 test "${PLANETA_FI_TEST_APPROVED:-}" = yes
@@ -262,7 +262,7 @@ sudo ping -I "$iface" -n -c 3 -W 4 10.73.91.1 >/dev/null
 handshake=$(sudo "$ext/awg" show "$iface" latest-handshakes | awk 'NF==2 {print $2;exit}')
 [[ "$handshake" =~ ^[1-9][0-9]*$ ]] || exit 2
 stage=client_https_egress
-curl --noproxy '*' --interface "$iface" -4 --fail --silent --show-error --connect-timeout 8 --max-time 16 -o "$work/observed-ip" --resolve "api.ipify.org:443:$echo_ip" https://api.ipify.org
+curl --noproxy '*' --interface "$iface" -4 --fail --silent --show-error --connect-timeout 8 --max-time 16 -o "$work/observed-ip" --resolve "checkip.amazonaws.com:443:$echo_ip" https://checkip.amazonaws.com
 [[ "$(cat "$work/observed-ip")" == 217.11.167.91 ]] || exit 2
 transfer=$(sudo "$ext/awg" show "$iface" transfer | awk 'NF==3 && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $2>0 && $3>0 {print "yes"}')
 [[ "$transfer" == yes ]] || exit 2
