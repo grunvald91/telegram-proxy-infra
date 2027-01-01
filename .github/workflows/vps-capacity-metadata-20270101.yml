@@ -1,0 +1,60 @@
+name: VPS capacity and backup metadata (read-only)
+on:
+  push:
+    branches: [ops/vps-readonly-inventory-20270101]
+    paths: ['.github/workflows/vps-capacity-metadata-20270101.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      HOST: '188.120.254.223'
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned SSH identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get install -y -qq sshpass >/dev/null
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          cp ops/mnebydns-owner-ssh-known_hosts /tmp/vps-audit-known-hosts
+      - name: Read capacity and application inventory without changing the server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/vps-audit-known-hosts -o GlobalKnownHostsFile=/dev/null -o ClearAllForwardings=yes -o ForwardAgent=no -o PubkeyAuthentication=no root@"$HOST" 'bash -s' <<'REMOTE'
+          set -u
+          echo '=== RESOURCE PRESSURE AND NETWORK TOTALS ==='
+          hostname
+          date -u +%FT%TZ
+          uptime
+          free -m
+          cat /proc/pressure/memory /proc/pressure/cpu 2>/dev/null || true
+          vmstat 1 5
+          if command -v vnstat >/dev/null; then vnstat -m --oneline 2>/dev/null || vnstat -m 2>/dev/null || true; fi
+          iface="$(ip -4 route show default | awk 'NR==1 {print $5}')"
+          if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/statistics" ]; then
+            printf 'Default interface RX bytes: '; cat "/sys/class/net/$iface/statistics/rx_bytes"
+            printf 'Default interface TX bytes: '; cat "/sys/class/net/$iface/statistics/tx_bytes"
+          fi
+          echo '=== DISK USE BY COMPONENT ==='
+          timeout 45 du -xsh /var/lib/docker /var/lib/containerd /var/lib/postgresql /var/mail /var/spool/mail /var/log /var/backups /opt /srv /var/www /root 2>/dev/null || true
+          echo '=== LOCAL POSTGRES DATABASE SIZES ==='
+          if command -v psql >/dev/null && id postgres >/dev/null 2>&1; then
+            timeout 12 runuser -u postgres -- psql -X -Atqc "select datname,pg_database_size(datname) from pg_database where not datistemplate order by pg_database_size(datname) desc;" 2>/dev/null || true
+          fi
+          echo '=== BACKUP AGE AND SIZES ONLY ==='
+          for d in /var/backups /opt/ai_growth_os/backups /opt/mnebyvpn/backups /opt/booking_bot/backups /opt/eunoia-deploy-backups; do
+            if [ -d "$d" ]; then
+              echo "$d"
+              timeout 15 find "$d" -xdev -type f -size +1M -printf '%TY-%Tm-%Td %s\n' 2>/dev/null | sort -r | head -10 || true
+            fi
+          done
+          echo AUDIT_CAPACITY_OK
+          REMOTE
