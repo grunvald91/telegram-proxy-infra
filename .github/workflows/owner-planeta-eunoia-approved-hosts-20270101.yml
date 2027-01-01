@@ -1,0 +1,60 @@
+name: Extend EUNOIA only to owner-approved exact application API hostnames
+on:
+  push:
+    branches: [ops/planeta-app-egress-20270101]
+    paths: ['.github/workflows/owner-planeta-eunoia-approved-hosts-20270101.yml']
+permissions:
+  contents: read
+concurrency:
+  group: planeta-app-egress-20270101
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Pinned scoped EUNOIA ACL update
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || { sudo apt-get -qq update; sudo apt-get -qq install sshpass; }
+          awk '$1=="89.125.90.101" && $2=="ssh-ed25519"{print}' ops/mnebydns-owner-ssh-known_hosts > "$RUNNER_TEMP/known"
+          [[ $(wc -l < "$RUNNER_TEMP/known") == 1 ]]
+          [[ $(ssh-keygen -lf "$RUNNER_TEMP/known" -E sha256 | awk '{print $2}') == 'SHA256:+SqoDNS4YTI9OKHifsEpbLwWof6oXONbdFX+GLSTlC0' ]]
+          sshpass -e ssh -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          dir=/etc/planeta-app-egress
+          f="$dir/eunoia.conf"
+          b="$dir/eunoia-before-approved-hosts-20270101.conf"
+          before="$(sha256sum "$dir/servgo.conf" /etc/ssh/sshd_config.d/90-mneby-planeta-tg-relay.conf)"
+          test ! -e "$b"
+          grep -Fxq 'acl approved dstdomain -n api.telegram.org openrouter.ai' "$f"
+          cp -a -- "$f" "$b"
+          sed -i 's/^acl approved dstdomain -n api.telegram.org openrouter.ai$/acl approved dstdomain -n api.telegram.org openrouter.ai api.claudehub.fun oauth.yandex.ru login.yandex.ru oauth.mail.ru/' "$f"
+          if ! /usr/sbin/squid -k parse -f "$f" >/dev/null 2>&1 || ! systemctl restart planeta-eunoia-proxy.service; then
+            cp -a -- "$b" "$f"
+            systemctl restart planeta-eunoia-proxy.service
+            exit 1
+          fi
+          for i in $(seq 1 10); do
+            ss -H -ltn 'sport = :3182' | grep -q '127.0.0.1:3182' && break
+            sleep 1
+          done
+          test "$(ss -H -ltn 'sport = :3182' | awk '{print $4}')" = 127.0.0.1:3182
+          test "$(ss -H -ltn 'sport = :3181' | awk '{print $4}')" = 127.0.0.1:3181
+          ! ss -H -ltn 'sport = :3128' | grep -q .
+          test "$(sha256sum "$dir/servgo.conf" /etc/ssh/sshd_config.d/90-mneby-planeta-tg-relay.conf)" = "$before"
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+          for probe in 'https://api.telegram.org/:407' 'https://api.claudehub.fun/:407' 'https://oauth.yandex.ru/:407' 'https://login.yandex.ru/:407' 'https://oauth.mail.ru/:407' 'https://example.com/:403' 'https://127.0.0.1/:403' 'https://api.telegram.org:8443/:403' 'https://graph.facebook.com/:403'; do
+            url=${probe%:*}; expected=${probe##*:}
+            code=$(curl -sS --proxy http://127.0.0.1:3182 --noproxy '' --max-time 10 -o /dev/null -w '%{http_connect}' "$url" 2>/dev/null || true)
+            test "$code" = "$expected" || { echo NEGATIVE_TEST_FAILED; exit 1; }
+          done
+          echo EUNOIA_EXACT_APPROVED_ADDITIONS_AND_NEGATIVE_TESTS_PASS
+          echo SERVGO_AND_TELEGRAM_CONFIG_UNCHANGED
+          REMOTE
