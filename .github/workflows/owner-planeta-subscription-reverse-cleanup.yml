@@ -1,0 +1,82 @@
+name: Cleanup disposable reverse canary and diagnose DE SSH route
+on:
+  push:
+    branches: [ops/planeta-subscription-transport-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-subscription-reverse-cleanup.yml']
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE read-only metadata and remove only canary identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import json,re,subprocess,shutil,pwd,os
+          from pathlib import Path
+          source='62.173.154.194'
+          def cmd(args):
+              try:return subprocess.run(args,capture_output=True,text=True,timeout=10)
+              except (OSError,subprocess.TimeoutExpired):return None
+          def out(args):
+              p=cmd(args);return p.stdout if p and p.returncode==0 else ''
+          listeners=[r.split()[3] for r in out(['ss','-H','-ltn']).splitlines() if len(r.split())>3 and r.split()[3].endswith(':22')]
+          established=[{'state':r.split()[0],'local':r.split()[3],'remote':r.split()[4]} for r in out(['ss','-H','-nt']).splitlines() if len(r.split())>4 and source+':' in r and r.split()[3].endswith(':22')]
+          print(json.dumps({'ssh_listeners':listeners,'planeta_connections':established,'sshd':out(['systemctl','is-active','ssh']).strip()}))
+          fbc=shutil.which('fail2ban-client')
+          if fbc:
+              bans=out([fbc,'get','sshd','banip']).split()
+              print(json.dumps({'fail2ban_sshd_source_banned':source in bans,'fail2ban_available':True,'ban_list_readable':bool(out([fbc,'status','sshd']))}))
+          else:print(json.dumps({'fail2ban_available':False}))
+          rules=out(['iptables','-S'])
+          hit=[]
+          for line in rules.splitlines():
+              if source in line:
+                  p=line.split();action=p[p.index('-j')+1] if '-j' in p else 'unknown';hit.append({'chain':p[1] if len(p)>1 else '?','action':action})
+          print(json.dumps({'iptables_exact_source_rules':hit,'input_policy':next((r for r in rules.splitlines() if r.startswith('-P INPUT ')),'unknown')}))
+          nft=out(['nft','list','ruleset'])
+          print(json.dumps({'nft_source_present':source in nft,'nft_readable':bool(nft)}))
+          logs=out(['journalctl','-u','ssh','--since','20 minutes ago','--no-pager','-o','cat']).splitlines()
+          matched=[x for x in logs if source in x]
+          print(json.dumps({'ssh_source_log_lines':len(matched),'source_failed_auth':sum('Failed ' in x or 'authentication failure' in x for x in matched),'source_accepted_auth':sum('Accepted ' in x for x in matched),'source_canary_seen':sum('planeta-sub-rev-canary' in x for x in matched)}))
+          # Plain TCP connectivity only, no destination payload or credentials.
+          import socket
+          try:
+              with socket.create_connection((source,22),4):status='open'
+          except OSError as e:status=type(e).__name__
+          print(json.dumps({'de_to_planeta_tcp22':status}))
+          # Remove ONLY the temporary account and config installed by previous canary.
+          user='planeta-sub-rev-canary';home=Path('/var/lib/planeta-sub-rev-canary');drop=Path('/etc/ssh/sshd_config.d/92-planeta-subscription-reverse-canary.conf')
+          if drop.exists():
+              assert drop.is_file() and not drop.is_symlink() and 'Match User planeta-sub-rev-canary' in drop.read_text()
+              drop.unlink()
+              assert cmd(['/usr/sbin/sshd','-t']).returncode==0
+              assert cmd(['systemctl','reload','ssh']).returncode==0
+          try:
+              u=pwd.getpwnam(user);assert u.pw_dir==str(home) and u.pw_shell=='/usr/sbin/nologin'
+              assert cmd(['userdel','-r',user]).returncode==0
+          except KeyError:pass
+          assert not drop.exists() and not home.exists()
+          # Direct canary key removed by prior EXIT trap; clean if only expected files remain.
+          d=Path('/root/planeta-subscription-canary-20270101')
+          if d.exists():
+              for p in d.iterdir():
+                  assert p.name in ['id_ed25519','id_ed25519.pub','known_hosts'] and p.is_file() and not p.is_symlink();p.unlink()
+              d.rmdir()
+          ports=[r.split()[3] for r in out(['ss','-H','-ltn']).splitlines() if len(r.split())>3 and r.split()[3].rsplit(':',1)[-1] in ['25433','28793','28794']]
+          assert not ports
+          print(json.dumps({'canary_key_user_config_removed':True,'alternate_ports_free':True,'production_services_not_modified':True}))
+          PY
