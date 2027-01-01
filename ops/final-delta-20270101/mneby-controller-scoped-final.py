@@ -19,10 +19,11 @@ LEGACY_SHA="bd32adfe3059f652d5b07ef6787ec257c41a5de0a2fb66ed42a723d0b4a7246a"
 DNS_DATA={POLICY,LEGACY_POLICY,"/etc/mnebydns/personal-dot/fullchain.pem","/etc/mnebydns/personal-dot/privkey.pem"}
 AWG_DATA={"/root/mnebyvpn-controller/controller-signing-key.pem","/root/mnebyvpn-controller/awg-delivery-ssh","/root/mnebyvpn-controller/awg-delivery-known_hosts","/root/mnebyvpn-controller/fi-known_hosts","/root/mnebyvpn-controller/controller-public.spki","/root/mnebyvpn-controller/fi-node-public.spki"}
 AWG_HASHES={"/root/mnebyvpn-controller/controller-signing-key.pem":"811f3e636aae3a87b042615440901c537f38e38704c998f8c74fc8be1493fca2","/root/mnebyvpn-controller/awg-delivery-ssh":"297048417e84605e70d312c85ce816c07d5e22fee321de8008ab2ae638966a07","/root/mnebyvpn-controller/awg-delivery-known_hosts":"bb3bcb3c04c73af8656d04c87e00726d2c61064838d7656369742d5b0cf018f5","/root/mnebyvpn-controller/fi-known_hosts":"bb3bcb3c04c73af8656d04c87e00726d2c61064838d7656369742d5b0cf018f5","/root/mnebyvpn-controller/controller-public.spki":"e4c862bd0171e5be4ae64770a555029e090d3a8fcfa5ef2a82ffb0b798552844","/root/mnebyvpn-controller/fi-node-public.spki":"c3689b687e8888d15e3ece8e45cf7d01672b9dadb77b1963a7871ffd8e967ed9"}
+FI_SNAPSHOT="/var/lib/mnebyvpn-fi-dns-controller/snapshot.json"
 FILES={
 "/opt/mnebyvpn/bot/web.env","/opt/mnebyvpn/bot/worker.env","/opt/mnebyvpn/bot/purchase-notices-cutover.env","/opt/mnebyvpn/bot/provisioner.key",
 "/opt/mnebyvpn/public/web.env","/opt/mnebyvpn/public/auth-db.env","/opt/mnebyvpn/public/billing-db.env","/opt/mnebyvpn/public/subscription-db.env","/opt/mnebyvpn/public/prodamus.env","/opt/mnebyvpn/public/yookassa.env",
-"/opt/mnebyvpn/staging/postgres.env","/opt/mnebyvpn/staging/web.env","/root/mnebyvpn-controller/config/awg-delivery.env","/root/mnebyvpn-controller/config/fi-dns-meter.env","/root/mnebyvpn-controller/config/fi-dns-publisher.env","/root/mnebyvpn-controller/config/fi-enrollment.env","/etc/mnebyvpn-owner-mtproxy/worker.env"}|DNS_DATA|AWG_DATA
+"/opt/mnebyvpn/staging/postgres.env","/opt/mnebyvpn/staging/web.env","/root/mnebyvpn-controller/config/awg-delivery.env","/root/mnebyvpn-controller/config/fi-dns-meter.env","/root/mnebyvpn-controller/config/fi-dns-publisher.env","/root/mnebyvpn-controller/config/fi-enrollment.env","/etc/mnebyvpn-owner-mtproxy/worker.env"}|DNS_DATA|AWG_DATA|{FI_SNAPSHOT}
 DBS=("mnebyvpn_public","mnebyvpn_stage")
 def require(ok,msg): old.require(ok,msg)
 def sql(db,q):
@@ -103,9 +104,11 @@ def capture(gate,here):
         for x in sorted(FILES|certs):
             p=Path(x)
             if not p.exists():
-                require(x not in DNS_DATA and x not in AWG_DATA and x not in certs and x!="/opt/mnebyvpn/bot/provisioner.key","required path missing")
+                require(x not in DNS_DATA and x not in AWG_DATA and x!=FI_SNAPSHOT and x not in certs and x!="/opt/mnebyvpn/bot/provisioner.key","required path missing")
                 manifest["missing_optional"].append(x);continue
             if x in AWG_HASHES: require(hashlib.sha256(p.read_bytes()).hexdigest()==AWG_HASHES[x] and p.stat().st_mode&0o777==0o600,"AWG/FI authenticated data drift")
+            if x==FI_SNAPSHOT:
+                snap=json.loads(p.read_bytes());require(p.stat().st_mode&0o777==0o600 and isinstance(snap,dict) and set(snap)=={"countryCode","grants","issuedAt","nodeId","revision","schemaVersion","signature","validUntil"},"invalid historical signed FI snapshot")
             members.append((safe_file(p),"rootfs/"+x.lstrip("/")))
         # Dedicated known key filename candidates: capture only exact regular key suffix
         # under the reviewed controller config root; never old code.
