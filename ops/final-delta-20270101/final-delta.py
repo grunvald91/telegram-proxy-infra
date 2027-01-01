@@ -27,6 +27,7 @@ BASELINES={
 "ru188":[("/etc/mnebydns","2027-01-01T12:01:05Z","dns"),("/etc/telemt","2027-01-01T12:01:05Z","config"),("/etc/mnebyvpn","2027-01-01T12:01:05Z","config"),("/etc/wireguard","2027-01-01T12:01:05Z","config"),("/etc/amneziawg","2027-01-01T12:01:05Z","config"),("/etc/nginx","2027-01-01T12:01:05Z","config"),("/etc/letsencrypt","2027-01-01T12:01:05Z","config"),("/var/lib/mnebyvpn","2027-01-01T12:01:05Z","state"),("/var/lib/mnebyvpn-nodekit","2027-01-01T12:01:05Z","state"),("/opt/mnebyvpn/.env","2027-01-01T12:01:05Z","config"),("/opt/mtproto/config.toml","2027-01-01T12:01:05Z","config"),("/opt/mtproto-canary","2027-01-01T12:01:05Z","config")],
 "eunoia157":[("/opt/eunoia/.env.production","2027-01-01T06:28:14Z","config"),("/opt/eunoia/.env","2027-01-01T06:28:14Z","config"),("/opt/eunoia/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/.env","2027-01-01T06:28:14Z","config"),("/var/lib/docker/volumes/eunoia_uploads_data/_data","2027-01-01T06:28:14Z","data"),("/var/lib/docker/volumes/eunoia_qdrant_data/_data","2027-01-01T06:28:14Z","qdrant"),("/var/lib/docker/volumes/eunoia_dkim_keys/_data","2027-01-01T06:28:14Z","config"),("/srv/dsh-agent/state","2027-01-01T12:41:44Z","state"),("/srv/dsh-agent/config","2027-01-01T12:41:44Z","config")]}
 EXTRA_BASELINES={"servgo155":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/id-bot/stats.db","1970-01-01T00:00:00Z","legacy-state"],["/root/mlm_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mlm_bot/.env.production","1970-01-01T00:00:00Z","legacy-config"],["/etc/booking-web-api/mnebyvpn-mail.env","1970-01-01T00:00:00Z","config"],["/etc/servgo-mail-push.env","1970-01-01T00:00:00Z","config"],["/etc/nginx/.htpasswd-growth-studio","1970-01-01T00:00:00Z","config"]],"ru188":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/bandsongbook-sync/.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/etc/flight-bot/airlabs.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/private_cache/discovery.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/flight_bot/data","1970-01-01T00:00:00Z","legacy-state"],["/opt/mishkin-krd-bot/settings.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/mishkin-krd-bot/data/bot.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/wb-ozon-avito-bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mnebyvpn-controller/config/awg-delivery.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-meter.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-publisher.env","1970-01-01T00:00:00Z","config"]],"eunoia157":[["/srv/dsh-agent/.dsh/.env","1970-01-01T00:00:00Z","config"]]}
+EXTRA_BASELINES["servgo155"].extend([["/var/spool/postfix/"+d,"1970-01-01T00:00:00Z","mail-queue-quarantine"] for d in ("active","incoming","deferred","hold","maildrop","defer","bounce","trace","flush")])
 EXTRA_BASELINES["servgo155"].extend([["/opt/sto_money/data/sto.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/sto_money/keys/inbox_key.pem","1970-01-01T00:00:00Z","legacy-config"],["/etc/nginx/sto_money/htpasswd","1970-01-01T00:00:00Z","legacy-config"],["/opt/grunvald-form/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/cityservice_start_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/sochi-concierge/.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/sushef/.env","1970-01-01T00:00:00Z","legacy-config"]])
 EXTRA_BASELINES["ru188"].extend([["/etc/flight-bot-profile.key","1970-01-01T00:00:00Z","legacy-config"],["/opt/mnebyvpn/bot/provisioner.key","1970-01-01T00:00:00Z","config"]])
 for source,extra in EXTRA_BASELINES.items():BASELINES[source]=extra+BASELINES[source]
@@ -37,7 +38,7 @@ MAX_DB_BYTES=512*1024**2
 SAFE_WRITER=re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,100}")
 REQUIRED_SYSTEMD={
 "servgo155":{"bandsongbook-sync.service","booking-bot-relay89.service","booking-bot.service","booking-web-api.service","cityservice_start_bot.service","dovecot.service","id-bot.service","mlm_bot.service","postfix@-.service","servgo-mail-worker.service","servgo-promo-web.service","sto-money.service","grunvald-form.service","sochi-concierge-web.service","elitles-tg-proxy.service"},
-"ru188":{"bandsongbook-sync.service","dating_bot.service","flight-bot.service","flight-passenger-web.service","mnebyvpn-awg-delivery.service","mnebyvpn-by-de-dns-meter.service","mnebyvpn-fi-dns-meter.service","mnebyvpn-fi-dns-publisher.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service"},
+"ru188":{"bandsongbook-sync.service","flight-bot.service","flight-passenger-web.service","mnebyvpn-awg-delivery.service","mnebyvpn-by-de-dns-meter.service","mnebyvpn-fi-dns-meter.service","mnebyvpn-fi-dns-publisher.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service"},
 "eunoia157":{"dsh-superagent.service"}}
 REQUIRED_DOCKER={
 "servgo155":{"ai-growth-os-api-1","ai-growth-os-telegram-1","ai-growth-os-worker-1","sushef-bot-1"},
@@ -62,7 +63,7 @@ def gate_check(name,path):
     for c in g["stopped_docker"]:
         require(isinstance(c,str) and SAFE_WRITER.fullmatch(c),"invalid container name")
         require(call(["/usr/bin/docker","inspect","--format","{{.State.Running}}",c]).strip()=="false","listed container writer still active")
-    retired={"ru188":("mishkin-krd-bot.service","wb-ozon-avito-bot.service"),"servgo155":("sochi-concierge.service",),"eunoia157":()}
+    retired={"ru188":("mishkin-krd-bot.service","wb-ozon-avito-bot.service","dating_bot.service"),"servgo155":("sochi-concierge.service",),"eunoia157":()}
     for u in retired[name]:
         r=subprocess.run(["/usr/bin/systemctl","is-active",u],capture_output=True,text=True,timeout=10)
         require(r.stdout.strip() in {"inactive","unknown"},"retired bot unexpectedly active")
@@ -82,9 +83,25 @@ def extra_mail_mounts(name):
     return result
 def service_reference_scopes(name):
     return [("/etc/systemd/system/"+u,"1970-01-01T00:00:00Z","legacy-unit-config-reference") for u in sorted(REQUIRED_SYSTEMD[name])]
+def band_audio_scopes(name):
+    if name!="ru188":return [],{}
+    root=Path("/opt/bandsongbook-sync/audio_objects");dbpath=Path("/opt/bandsongbook-sync/sync.db")
+    require(root.is_dir() and not root.is_symlink() and dbpath.is_file() and not dbpath.is_symlink(),"BandSync authoritative source missing")
+    with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=30) as db:
+        rows=db.execute("SELECT object_key,size_bytes,content_hash FROM audio_objects ORDER BY object_key").fetchall()
+    require(1<=len(rows)<=10000,"BandSync object count bound")
+    result=[];expected={};total=0
+    for key,bytes_,sha in rows:
+        rel=Path(key);p=root/rel
+        require(not rel.is_absolute() and ".." not in rel.parts and re.fullmatch(r"[A-Za-z0-9_./-]{1,300}",key) and re.fullmatch(r"[0-9a-f]{64}",sha),"invalid BandSync reference")
+        require(p.resolve()==p and p.is_file() and not p.is_symlink() and p.stat().st_size==bytes_ and p not in expected,"BandSync exact object missing or changed")
+        total+=bytes_;require(total<=3*1024**3,"BandSync object bound")
+        expected[str(p)]=sha;result.append((str(p),"2027-01-01T14:54:08Z","bandsync-audio"))
+    return result,expected
 def selected_files(name):
     inventory={};links=[];scopes=[];hash_bytes=0;excluded=0
-    for path,since,kind in BASELINES[name]+extra_mail_mounts(name)+service_reference_scopes(name):
+    audio_scopes,audio_expected=band_audio_scopes(name)
+    for path,since,kind in BASELINES[name]+extra_mail_mounts(name)+service_reference_scopes(name)+audio_scopes:
         root=Path(path);cut=parse_time(since).timestamp()
         if not root.exists() or root.is_symlink():
             scopes.append({"path":path,"baseline":since,"kind":kind,"present":False});continue
@@ -100,9 +117,12 @@ def selected_files(name):
             if n in inventory:continue
             if stat.S_ISLNK(st.st_mode):links.append({"name":n,"symlink":os.readlink(p)});continue
             if not stat.S_ISREG(st.st_mode):excluded+=1;continue
-            if p.suffix.lower() in CODE_EXT or st.st_mode&0o111 or p.name.lower().endswith((".lock",".pid",".tmp","-wal","-shm","-journal")) or p.name==".lock":excluded+=1;continue
+            if kind=="mail-queue-quarantine" and not re.fullmatch(r"[A-Za-z0-9]{5,64}",p.name):excluded+=1;continue
+            if p.suffix.lower() in CODE_EXT or (st.st_mode&0o111 and kind!="mail-queue-quarantine") or p.name.lower().endswith((".lock",".pid",".tmp","-wal","-shm","-journal")) or p.name==".lock":excluded+=1;continue
             hash_bytes+=st.st_size;require(hash_bytes<=MAX_HASH_BYTES and len(inventory)<=MAX_FILES,"bounded source hash scope exceeded")
-            h=hash_file(p);after=p.stat();require((st.st_ino,st.st_size,st.st_mtime_ns)==(after.st_ino,after.st_size,after.st_mtime_ns),"source changed after quiesce")
+            h=hash_file(p)
+            if kind=="bandsync-audio":require(h==audio_expected[str(p)],"BandSync indexed object hash mismatch")
+            after=p.stat();require((st.st_ino,st.st_size,st.st_mtime_ns)==(after.st_ino,after.st_size,after.st_mtime_ns),"source changed after quiesce")
             with p.open("rb") as f:magic=f.read(16)
             if magic.startswith((b"\x7fELF",b"MZ",b"#!",b"\x00asm")):excluded+=1;continue
             sqlite=magic==b"SQLite format 3\x00"
