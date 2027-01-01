@@ -1,0 +1,56 @@
+name: Audit exact old RU188 public ingress transports and Telemt metadata without secrets
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-ru-ingress-port-map.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess,re,pathlib,hashlib
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,text=True).strip()
+          ss=sh('ss','-H','-lntup')
+          binds=[]
+          for l in ss.splitlines():
+              f=l.split(maxsplit=6)
+              if len(f)<6:continue
+              addr=f[4]
+              if not addr.startswith(('0.0.0.0:','[::]:','*:','188.120.254.223:')):continue
+              names=re.findall(r'"([A-Za-z0-9._-]+)",pid=',f[-1])
+              binds.append({'transport':f[0],'local':addr,'process':names})
+          print(json.dumps({'public_listeners':binds,'no_client_addresses':True}))
+          out=[]
+          for p in pathlib.Path('/etc/nginx/streams.d').glob('*.conf'):
+              if not p.is_file():continue
+              s=p.read_text()
+              rows=[]
+              for l in s.splitlines():
+                  l=l.strip()
+                  if l.startswith('#'):continue
+                  m=re.match(r'(listen|proxy_pass|server|ssl_preread|proxy_protocol|preread_timeout|proxy_timeout|map|default)\s+([^;{]+)',l)
+                  if not m:continue
+                  d,val=m.groups()
+                  # print only local/approved old server endpoints and allowed routing symbols, never opaque identifiers
+                  ep=re.findall(r'(?:127\.0\.0\.1|0\.0\.0\.0|10\.66\.77\.[12]|89\.125\.90\.101|188\.120\.254\.223|\[::\]):\d{1,5}',val)
+                  if d=='listen':
+                      port=re.match(r'^\d{1,5}\b',val)
+                      if port:ep.append(port.group(0))
+                  if ep:rows.append({'directive':d,'endpoints':ep,'proxy_protocol':bool(re.search(r'\bproxy_protocol\b',val)),'ssl_preread':bool(re.search(r'\bssl_preread\b',val))})
+                  elif d in ('ssl_preread','proxy_protocol','preread_timeout','proxy_timeout') and re.fullmatch(r'(?:on|off|\d+[smh]?)',val.strip()):rows.append({'directive':d,'value':val.strip()})
+                  elif d in ('proxy_pass','default','map'):rows.append({'directive':d,'symbol_reference':True})
+              if rows:out.append({'file':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'routes':rows})
+          print(json.dumps({'stream_metadata':out,'no_protected_sni_or_uri_output':True}))
+          for n in sh('systemctl','list-units','--type=service','--state=running','--no-legend','--plain').splitlines():
+              unit=n.split()[0]
+              if any(t in unit.lower() for t in ('telemt','mtproxy','tproxy','wireguard','wg-quick','dot','dns','quic','xray','awg','mnebyvpn')):
+                  print(json.dumps({'active_unit':unit}))
+          PY
