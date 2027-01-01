@@ -1,0 +1,75 @@
+name: Stage guarded independent WireGuard canary DE endpoint
+on:
+  push:
+    branches: [ops/planeta-de-private-wg-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-wg-stage.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE temporary source-restricted WireGuard only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'bash -se' <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          d=/root/planeta-de-wg-canary-20270101
+          test ! -e "$d"
+          if ip link show mnb-canary >/dev/null 2>&1 || nft list table inet mneby_wg_canary >/dev/null 2>&1;then exit 2;fi
+          if ss -H -lun | awk '{print $4}' | grep -Eq ':41897$';then exit 2;fi
+          test "$(ip -j route get 62.173.154.194 | python3 -c 'import json,sys;r=json.load(sys.stdin)[0];print(r["dev"],r["prefsrc"])')" = 'eth0 89.125.90.101'
+          mkdir -m 700 "$d"
+          wg genkey > "$d/private.key"
+          chmod 600 "$d/private.key"
+          cat > "$d/cleanup.sh" <<'CLEAN'
+          #!/bin/bash
+          set -u
+          ip link delete mnb-canary 2>/dev/null || true
+          nft delete table inet mneby_wg_canary 2>/dev/null || true
+          rm -f /root/planeta-de-wg-canary-20270101/private.key
+          CLEAN
+          chmod 700 "$d/cleanup.sh"
+          trap 'bash "$d/cleanup.sh"' ERR
+          cat > "$d/guard.nft" <<'NFT'
+          table inet mneby_wg_canary {
+            chain input {
+              type filter hook input priority -20; policy accept;
+              iifname "eth0" ip saddr 62.173.154.194 udp sport 41898 udp dport 41897 accept
+              udp dport 41897 drop
+              iifname "mnb-canary" ip saddr 10.253.246.2 ip daddr 10.253.246.1 ct state established,related accept
+              iifname "mnb-canary" drop
+            }
+            chain forward {
+              type filter hook forward priority -20; policy accept;
+              iifname "mnb-canary" drop
+              oifname "mnb-canary" drop
+            }
+          }
+          NFT
+          nft -c -f "$d/guard.nft"
+          nft -f "$d/guard.nft"
+          systemd-run --quiet --unit=planeta-de-wg-canary-cleanup --on-active=8m /bin/bash "$d/cleanup.sh"
+          ip link add dev mnb-canary type wireguard
+          wg set mnb-canary private-key "$d/private.key" listen-port 41897 peer 'i89eaRhusBbVIyTe4RYOWUY52gIaZx0hWOl4bOYreGQ=' allowed-ips 10.253.246.2/32 endpoint 62.173.154.194:41898
+          ip addr add 10.253.246.1/30 dev mnb-canary
+          ip link set mtu 1380 dev mnb-canary up
+          test "$(wg show mnb-canary allowed-ips | awk '{print $2}')" = 10.253.246.2/32
+          test "$(wg show mnb-canary listen-port)" = 41897
+          printf 'de_wg_public='; wg pubkey < "$d/private.key"
+          echo 'exact_source_guard=true; no_forwarding_or_nat=true; automatic_cleanup=true; no_existing_interfaces_changed=true'
+          trap - ERR
+          REMOTE
