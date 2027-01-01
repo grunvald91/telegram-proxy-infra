@@ -1,0 +1,134 @@
+name: Activate reviewed separate final private relay DE-side only
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-FINAL-PRIVATE-APPROVED.json']
+permissions:
+  contents: read
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-FINAL-PRIVATE-APPROVED.json'))=={"schemaVersion":1,"action":"start-final-private-de-frp-held-only","operatorApproved":True,"noPublicRouteChange":True,"writerAuthorityHeld":True,"decoySwitchHeld":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,hashlib,subprocess,socket,os,time,json,urllib.request
+          d=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101')
+          marker=d/'ACTIVATE_FINAL_PRIVATE_APPROVED'
+          guard=d/'guard.held.nft'
+          units=('bandbook-frp-production-de-guard.service','bandbook-frp-production-de-server.service','bandbook-frp-production-de-client.service')
+          old=('mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service')
+          def run(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,timeout=30)
+          def yes(a):return subprocess.run(a,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode==0
+          def pid(n):return run(['systemctl','show',n,'--property=MainPID','--value']).strip()
+          assert not marker.exists() and not any(d.glob('ACTIVATE_*'))
+          assert not (d/'synthetic-node-key').exists()
+          assert not pathlib.Path('/etc/mnebyvpn/planeta-private-rpc-apply-approved.json').exists()
+          assert hashlib.sha256(pathlib.Path('/opt/mnebyvpn/vpn-provisioner.py').read_bytes()).hexdigest()=='19e72a680983513afaaf3c3bb0b93cea8cd0897ba5b3dd9f4da4d7e346de3cee'
+          assert hashlib.sha256(pathlib.Path('/etc/nginx/conf.d/99-bandbook-relay-planeta-private.conf').read_bytes()).hexdigest()=='09e1c2d636290a16e3238aa7bcbfbd7435b1893cd37f50311eb626d2a4407e9b'
+          for p in (18802,28945):
+              rows=run(['ss','-H','-ltn','sport = :'+str(p)]).decode().splitlines();assert len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(p)
+          for host,p in [('10.66.77.1',18944),('127.0.0.1',28945)]:
+              r=urllib.request.urlopen('http://'+host+':'+str(p)+'/healthz',timeout=3);assert r.status==200 and json.load(r).get('healthy') is True
+          assert not yes(['nft','list','table','inet','bandbook_frp_held'])
+          for p in (41908,13002,28797,28798,28799):
+              s=socket.socket();s.bind(('0.0.0.0',p));s.close()
+          before=tuple(pid(n) for n in old);assert all(int(x)>0 for x in before)
+          assert yes([str(d/'frps'),'verify','-c',str(d/'server.held.toml')]) and yes([str(d/'frpc'),'verify','-c',str(d/'client-final.held.toml')])
+          expected='''table inet bandbook_frp_held {
+            chain input {
+              type filter hook input priority -20; policy accept;
+              iifname "eth0" ip saddr 62.173.154.194 tcp dport 41908 accept
+              iifname "lo" ip saddr 127.0.0.1 tcp dport 41908 accept
+              tcp dport 41908 drop
+            }
+          }'''
+          assert ' '.join(guard.read_text().split())==' '.join(expected.split()) and yes(['nft','-c','-f',str(guard)])
+          paths=[pathlib.Path('/etc/systemd/system')/n for n in units];assert all(not p.exists() and not p.is_symlink() for p in paths)
+          common='''User=root
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          PrivateTmp=yes
+          CapabilityBoundingSet=
+          RestrictAddressFamilies=AF_INET AF_UNIX
+          IPAddressDeny=any
+          UMask=0077
+          StandardOutput=null
+          StandardError=null
+          Restart=on-failure
+          RestartSec=10
+          '''
+          texts=[
+            f'''[Unit]
+          Description=Separate MNEBY/BandBook relay exact control source guard
+          Before={units[1]}
+          ConditionPathExists={marker}
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f {guard}
+          ExecStop=/usr/sbin/nft delete table inet bandbook_frp_held
+          [Install]
+          WantedBy=multi-user.target
+          ''',
+            f'''[Unit]
+          Description=Separate MNEBY/BandBook final private STCP server
+          Requires={units[0]}
+          BindsTo={units[0]}
+          After=network-online.target {units[0]}
+          ConditionPathExists={marker}
+          [Service]
+          Type=simple
+          ExecStart={d}/frps -c {d}/server.held.toml
+          IPAddressAllow=127.0.0.0/8 62.173.154.194/32
+          '''+common+'[Install]\nWantedBy=multi-user.target\n',
+            f'''[Unit]
+          Description=Separate MNEBY/BandBook final private DE STCP client
+          Requires={units[1]}
+          BindsTo={units[1]}
+          After={units[1]}
+          ConditionPathExists={marker}
+          [Service]
+          Type=simple
+          ExecStart={d}/frpc -c {d}/client-final.held.toml
+          IPAddressAllow=127.0.0.0/8
+          '''+common+'[Install]\nWantedBy=multi-user.target\n']
+          os.umask(0o077)
+          try:
+            for p,s in zip(paths,texts):
+              with p.open('x') as f:f.write('\n'.join(x.strip() for x in s.splitlines())+'\n')
+            run(['systemd-analyze','verify',*map(str,paths)])
+            marker.touch(mode=0o600)
+            run(['systemctl','daemon-reload'])
+            for n in units:
+              run(['systemctl','start',n]);time.sleep(1);assert yes(['systemctl','is-active','--quiet',n])
+            assert tuple(pid(n) for n in old)==before
+            ports=run(['ss','-H','-ltn','sport = :13002']).decode().splitlines();assert len(ports)==1 and ports[0].split()[3]=='127.0.0.1:13002'
+            assert not any(yes(['systemctl','is-enabled','--quiet',n]) for n in units)
+            print(json.dumps({'actual_final_private_de_ready':True,'exact_source_guard':True,'loopback_decoy_visitor13002':True,'old_node_and_gateway_pids_unchanged':True,'writer_authority_held':True,'not_enabled_for_boot':True,'public_routes_changed':False,'decoy_upstream_unchanged':True}))
+          except BaseException:
+            for n in reversed(units):subprocess.run(['systemctl','stop',n],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            marker.unlink(missing_ok=True)
+            for p in paths:p.unlink(missing_ok=True)
+            subprocess.run(['systemctl','daemon-reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            raise
+          PY
+      - name: Outside runner denied new control and private ports
+        run: |
+          python3 - <<'PY'
+          import socket
+          for p in (41908,13002,18802,28945,28797,28798,28799):
+              try:
+                  with socket.create_connection(('89.125.90.101',p),2):raise SystemExit('unexpected public relay route')
+              except OSError:pass
+          print('OUTSIDE_DE_CONTROL_AND_PRIVATE_PORTS_DENIED')
+          PY
