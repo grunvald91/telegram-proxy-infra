@@ -1,0 +1,62 @@
+name: Quiesce exact old RU canonical writers only after final operator gate
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/RU-CONTROLLER-QUIESCE-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  quiesce:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/RU-CONTROLLER-QUIESCE-APPROVED.json'))=={"schemaVersion":1,"action":"quiesce-exact-old-ru-canonical-writers","operatorApproved":True,"deCallbackFenced":True,"deWebStopped":True,"targetHeldReady":True,"oldScheduledWritersFrozen":True,"backupAutomationsPaused":True,"noDualWriters":True,"fiSyntheticCleaned":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess,pathlib,os,time,datetime
+          units=['mnebyvpn-awg-delivery.service','mnebyvpn-by-de-dns-meter.service','mnebyvpn-fi-dns-meter.service','mnebyvpn-fi-dns-publisher.service']
+          containers=['mnebyvpn-stage-web','mnebyvpn-bot-info','mnebyvpn-purchase-notices','mnebyvpn-vpn-worker','mnebyvpn-dns-mtproxy-bonus-worker','mnebydns-personal-dot','mnebydns-personal-dot-private','mnebydns-personal-dot-private-previous-20261117']
+          preserve=['mnebyvpn-fi-awg-ingress.service','mnebyvpn-fi-dns-reverse.service','mnebyvpn-owner-telemt-tunnel.service','mneby-awg-tg-relay.service']
+          d=pathlib.Path('/root/mneby-controller-final-quiesce-20270102')
+          assert not d.exists()
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=45).decode().strip()
+          assert all(sh('systemctl','is-active',n)=='active' for n in units)
+          assert all(sh('docker','inspect','--format','{{.State.Running}}',n)=='true' for n in containers)
+          # Preserve exact observed state, including pre-existing degraded reverse; do not restart/change them.
+          pstate={n:sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve}
+          orig={'units':{n:sh('systemctl','is-enabled',n) for n in units},'containers':{n:sh('docker','inspect','--format','{{.HostConfig.RestartPolicy.Name}}',n) for n in containers},'preserved_pids':pstate}
+          os.umask(0o077);d.mkdir(mode=0o700)
+          (d/'original-metadata.json').write_text(json.dumps(orig))
+          stopped_u=[];stopped_c=[]
+          try:
+              for n in units:
+                  sh('systemctl','stop',n);stopped_u.append(n)
+                  assert sh('systemctl','show',n,'-p','MainPID','--value')=='0'
+              for n in containers:
+                  sh('docker','stop','-t','10',n);stopped_c.append(n)
+                  assert sh('docker','inspect','--format','{{.State.Running}}',n)=='false'
+              def sessions():
+                  return int(sh('docker','exec','mnebyvpn-stage-postgres','psql','-XAt','-v','ON_ERROR_STOP=1','-U','mnebyvpn_stage','-d','mnebyvpn_stage','-c',"SELECT count(*) FROM pg_stat_activity WHERE datname IN ('mnebyvpn_stage','mnebyvpn_public') AND pid<>pg_backend_pid()"))
+              for i in range(15):
+                  if sessions()==0:break
+                  time.sleep(1)
+              else:raise RuntimeError('canonical DB sessions remain')
+              assert pstate=={n:sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve}
+              at=datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00','Z')
+              result={'schema_version':1,'source':'ru188','scope':'mneby-controller-only','quiesced_at':at,'target_ready':True,'operator_approved':True,'no_dual_writers':True,'de_callback_fenced':True,'stopped_systemd':sorted(stopped_u),'stopped_docker':sorted(stopped_c)}
+              (d/'capture-gate.json').write_text(json.dumps(result))
+              print(json.dumps({'exact_writer_quiesce':True,'canonical_sessions':0,'preserved_data_plane_unchanged':True,'capture_gate':result}),flush=True)
+          except BaseException:
+              # No target writer active is gate precondition. Restore only units actually stopped.
+              for n in reversed(stopped_c):subprocess.run(['docker','start',n],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              for n in reversed(stopped_u):subprocess.run(['systemctl','start',n],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print('RU_QUIESCE_FAILED_OLD_SCOPED_ROLLBACK_ATTEMPTED',flush=True)
+              raise
+          PY
