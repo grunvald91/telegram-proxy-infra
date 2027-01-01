@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "source": "ru188-flight-bandsync",
+  "approved_at": "2027-01-01T16:59:50Z",
+  "target_receiver_ready": true,
+  "ciphertext_only": true,
+  "final_backup_run_id": 53169461267,
+  "filename": "ru188-flight-bandsync-final-20270101T165725Z.tar.gz.mnebak",
+  "sha256": "4bcf8dfdbabf4c59218a2586d800cb3848ad8a3a8dbf05259850cffbcc8da009",
+  "bytes": 2141105
+}
