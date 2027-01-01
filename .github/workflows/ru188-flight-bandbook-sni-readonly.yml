@@ -9,7 +9,7 @@ jobs:
   inventory:
     environment: node-fi
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -26,4 +26,4 @@ jobs:
           trap 'rm -rf -- "$tmp"' EXIT
           grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
           test -s "$tmp/known"
-          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=30 -o ConnectionAttempts=2 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' < ops/final-delta-20270101/flight-bandbook-sni-readonly.py
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=45 -o ConnectionAttempts=3 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' < ops/final-delta-20270101/flight-bandbook-sni-readonly.py
