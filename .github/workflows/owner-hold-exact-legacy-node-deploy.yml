@@ -1,0 +1,28 @@
+name: Temporarily hold exact legacy node autodeploy
+on:
+  push:
+    branches: [ops/hold-exact-legacy-node-deploy-20270102]
+    paths: ['.github/workflows/owner-hold-exact-legacy-node-deploy.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  hold:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Disable only explicitly authorized exact old workflow ID
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = grunvald91/telegram-proxy-infra
+          id=409320165
+          prefix="repos/$GITHUB_REPOSITORY/actions/workflows/$id"
+          test "$(gh api "$prefix" --jq .path)" = '.github/workflows/mnebyvpn-vpn-provisioner-deploy.yml'
+          test "$(gh api "$prefix" --jq .state)" = active
+          for status in in_progress queued waiting pending requested; do
+            test "$(gh api "$prefix/runs?status=$status&per_page=100" --jq .total_count)" = 0
+          done
+          gh api --method PUT "$prefix/disable" >/dev/null
+          test "$(gh api "$prefix" --jq .state)" = disabled_manually
+          echo EXACT_LEGACY_WORKFLOW_409320165_DISABLED_PREVIOUSLY_ACTIVE
