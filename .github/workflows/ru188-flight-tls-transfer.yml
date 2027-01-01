@@ -1,0 +1,49 @@
+name: RU188 exact valid Flight TLS ciphertext transfer
+on:
+  push:
+    branches: [ops/ru188-final-readonly-inventory-20270101]
+    paths: ['.github/workflows/ru188-flight-tls-transfer.yml']
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: ru188-legacy-small-20270101
+  cancel-in-progress: false
+jobs:
+  final-delta:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned source to exact forced receiver
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          connection=(sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST")
+          ssh-keygen -q -t ed25519 -N '' -C flight-tls-ru188 -f "$tmp/key"
+          key=$(cat "$tmp/key.pub")
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context=flight-tls-receiver -f description="$key" >/dev/null
+          printf '%s\n' '62.173.154.194 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICKPg929ZjIGv9QtH7NF9dnoFDvFI31fWFbxRodnCWKh' > "$tmp/dst-known"
+          test "$(ssh-keygen -lf "$tmp/dst-known" | awk '{print $2}')" = 'SHA256:bDeDy9UuLrs0J9ke1s5c/RunqmvhU1Y3eIcK/7GX3a4'
+          dst=(ssh -T -i "$tmp/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/dst-known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=8 mneby-legacy-receiver@62.173.154.194)
+          name='ru188-legacy-small-20270101T145300Z.tar.gz.mnebak'
+          for attempt in $(seq 1 24); do
+            if "${connection[@]}" "cat -- /var/backups/mnebyvpn-sealed/$name" | "${dst[@]}" "$name"; then
+              echo DIRECT_LEGACY_CIPHERTEXT_TRANSFER_COMPLETE
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 2
