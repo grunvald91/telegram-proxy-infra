@@ -1,4 +1,4 @@
-name: ru188 backup only (encrypted, source retained)
+name: ru188 supplemental backup only (encrypted, source retained)
 on:
   push:
     branches: [ops/ru188-sealed-migration-20270101]
@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - name: Synthetic encryption and SQLite verification
         run: python3 -B ops/migration-sealed-20270101/test_backup.py
-      - name: Read-only database and selected config snapshots; seal on source
+      - name: Read-only database, explicit config, named app volume and inventory snapshots; seal on source
         env:
           SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
           HOST: 188.120.254.223

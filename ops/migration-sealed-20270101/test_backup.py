@@ -20,3 +20,15 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run([sys.executable,str(root/"mnebyvpn_seal.py"),"decrypt","--private-key",str(private),"--password-file",str(password),"--input",str(cipher),"--output",str(plain)],check=True,capture_output=True)
  assert plain.read_bytes()==data.getvalue()
  print("SYNTHETIC_SEALED_SQLITE_RESTORE_PASS")
+
+# Logical engine volumes must not be copied as generic application data.
+from unittest.mock import patch
+def fake_call(args,**kw):
+ if args[2]=="ls":return "mneby-postgres-data\nflight-uploads\n"
+ name=args[-1];return "local\t/var/lib/docker/volumes/"+name+"/_data\n"
+with patch.object(m,"call",side_effect=fake_call):
+ paths,inv=m.docker_volume_scope()
+ assert not any("postgres" in str(x) for x in paths)
+ assert [x["status"] for x in inv if x["name"]=="mneby-postgres-data"]==["engine_volume_excluded"]
+assert m.include(pathlib.Path("/etc/flight-bot"),pathlib.Path("/etc/flight-bot/custom"))
+print("SUPPLEMENT_SCOPE_PASS")
