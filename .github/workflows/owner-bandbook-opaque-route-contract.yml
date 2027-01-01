@@ -1,0 +1,73 @@
+name: Compare protected relay URI matching contract without URI output
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-bandbook-opaque-route-contract.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 -' > "$RUNNER_TEMP/ru.scope" <<'PY'
+          import pathlib,re,json
+          s=pathlib.Path('/etc/nginx/sites-enabled/bandbook').read_text();p=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s))
+          a=[m.group(1).strip() for i,m in enumerate(p) if re.search(r'proxy_pass\s+http://tproxy_ru_over_wireguard\s*;',s[m.end():p[i+1].start() if i+1<len(p) else len(s)])]
+          assert len(a)==1
+          print(json.dumps({'location':a[0]}))
+          PY
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 -' > "$RUNNER_TEMP/de.scope" <<'PY'
+          import re,hashlib,json,subprocess
+          allcfg=subprocess.check_output(['nginx','-T'],stderr=subprocess.DEVNULL,text=True)
+          s=[]
+          for m in re.finditer(r'\bserver\s*\{',allcfg):
+            depth=1;i=m.end()
+            while i<len(allcfg) and depth:
+              if allcfg[i]=='{':depth+=1
+              elif allcfg[i]=='}':depth-=1
+              i+=1
+            q=allcfg[m.end():i-1]
+            if re.search(r'listen\s+10\.66\.77\.1:8082\s*;',q):s.append(q)
+          assert len(s)==1
+          s=s[0];p=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s));a=[]
+          for i,m in enumerate(p):
+            b=s[m.end():p[i+1].start() if i+1<len(p) else len(s)]
+            pp=re.search(r'proxy_pass\s+http://([^;]+);',b)
+            if not pp:continue
+            val=pp[1];authority=val.split('/',1)[0]
+            direct=authority=='127.0.0.1:8084'
+            if not direct:
+              up=re.search(r'upstream\s+'+re.escape(authority)+r'\s*\{([^}]+)\}',allcfg,re.S)
+              direct=bool(up and re.search(r'server\s+127\.0\.0\.1:8084(?:\s|;)',up[1]))
+            headers={k:(v if re.fullmatch(r'"?\$[A-Za-z0-9_]+"?|"?upgrade"?|"?close"?',v) else 'literal-redacted') for k,v in re.findall(r'(?m)^\s*proxy_set_header\s+([A-Za-z0-9_-]+)\s+([^;]+);',b)}
+            a.append({'location':m.group(1).strip(),'direct_or_named_to_8084':direct,'proxy_pass_uri_suffix':('/' in val),'rewrite_present':bool(re.search(r'(?m)^\s*rewrite\s+',b)),'headers':headers,'buffering_off':bool(re.search(r'proxy_buffering\s+off;',b))})
+          print(json.dumps(a))
+          PY
+          python3 - "$RUNNER_TEMP/ru.scope" "$RUNNER_TEMP/de.scope" <<'PY'
+          import json,sys,re
+          r=json.load(open(sys.argv[1]));d=json.load(open(sys.argv[2]))
+          loc=r['location'];m=re.fullmatch(r'\^~\s+(/[A-Za-z0-9_./-]{8,300})',loc);assert m
+          uri=m[1];out=[]
+          for x in d:
+            raw=x.pop('location');modifier,_,p=raw.partition(' ')
+            if modifier not in ('=','^~','~','~*'):modifier='prefix';p=raw
+            p=p.strip().strip('"').strip("'")
+            def match(q):
+              if modifier=='=':return p==q
+              if modifier in ('^~','prefix'):return q.startswith(p)
+              try:return bool(re.search(p,q,re.I if modifier=='~*' else 0))
+              except re.error:return None
+            out.append({'modifier':modifier,'matches_ru_prefix':match(uri),'matches_ru_suffix':match(uri+'migration-synthetic'),**x})
+          print(json.dumps({'de_route_contracts':out,'uri_never_printed':True}))
+          PY
+          rm -f -- "$RUNNER_TEMP/ru.scope" "$RUNNER_TEMP/de.scope"
