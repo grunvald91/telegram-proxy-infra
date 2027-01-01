@@ -1,0 +1,67 @@
+name: Switch exact DE private decoy upstream after reviewed gate
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-DECOY-SWITCH-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-DECOY-SWITCH-APPROVED.json'))=={"schemaVersion":1,"action":"switch-de-local-decoy-upstream-only","operatorApproved":True,"persistentPlanetaVerified":True,"oldIngressPreserved":True,"writerAuthorityHeld":True,"noDnsChange":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import os,pathlib,subprocess,hashlib,urllib.request,urllib.error,json
+          p=pathlib.Path('/etc/nginx/conf.d/tproxy-web-ru-bridge.conf')
+          backup=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101/original-decoy-bridge.conf')
+          expected='1738fedb46eb8435d62bdc87deeed55fcb9b5cde98703790d40c6423e461a68c'
+          assert not p.is_symlink() and p.is_file() and not backup.exists()
+          original=p.read_bytes()
+          assert hashlib.sha256(original).hexdigest()=='566ecf094a912e093095213b3ee00ce5bbfb9403b612a7c6642d155e34fbcdea'
+          old=b'proxy_pass http://10.66.77.2:3001;';new=b'proxy_pass http://127.0.0.1:13002;'
+          assert original.count(old)==1 and new not in original
+          updated=original.replace(old,new)
+          assert not pathlib.Path('/etc/mnebyvpn/planeta-private-rpc-apply-approved.json').exists()
+          names=['bandbook-frp-production-de-guard.service','bandbook-frp-production-de-server.service','bandbook-frp-production-de-client.service','mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service']
+          def run(*a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,timeout=20).decode().strip()
+          assert all(run('systemctl','is-active',n)=='active' for n in names)
+          assert all(run('systemctl','is-enabled',n)=='enabled' for n in names[:3])
+          before=[run('systemctl','show',n,'-p','MainPID','--value') for n in names]
+          st=p.stat()
+          def put(data):
+              temp=p.with_name('.'+p.name+'.migration-tmp')
+              assert not temp.exists()
+              fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+              with os.fdopen(fd,'wb') as f:f.write(data);os.fsync(f.fileno())
+              os.chown(temp,st.st_uid,st.st_gid);os.chmod(temp,st.st_mode&0o777)
+              os.replace(temp,p)
+          def req(port,path,host='bandbook.site',method='GET'):
+              r=urllib.request.Request('http://127.0.0.1:'+str(port)+path,headers={'Host':host},method=method)
+              try:
+                  with urllib.request.urlopen(r,timeout=5) as x:return x.status,hashlib.sha256(x.read()).hexdigest()
+              except urllib.error.HTTPError as x:return x.code,None
+          assert req(13002,'/')==(200,expected)
+          assert req(13002,'/sync/pull')[0]==404 and req(13002,'/audio/file/fixture')[0]==404
+          fd=os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+          with os.fdopen(fd,'wb') as f:f.write(original);os.fsync(f.fileno())
+          try:
+              put(updated)
+              run('nginx','-t');run('systemctl','reload','nginx')
+              assert req(3002,'/')==(200,expected)
+              assert req(3002,'/sync/pull')[0]==404 and req(3002,'/audio/file/fixture')[0]==404
+              assert before==[run('systemctl','show',n,'-p','MainPID','--value') for n in names]
+              print(json.dumps({'decoy_only_switched':True,'exact_one_literal':True,'new_sha256':hashlib.sha256(updated).hexdigest(),'root_digest_match':True,'private_paths404':True,'old_node_tunnel_and_relay_pids_unchanged':True,'writer_held':True,'dns_changed':False}))
+          except BaseException:
+              put(original);run('nginx','-t');run('systemctl','reload','nginx')
+              print('DE_DECOY_ROLLBACK_ORIGINAL_RESTORED',flush=True)
+              raise
+          PY
