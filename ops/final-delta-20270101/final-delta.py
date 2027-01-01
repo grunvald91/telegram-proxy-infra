@@ -59,7 +59,7 @@ def gate_check(name,path):
     for u in g["stopped_systemd"]:
         require(isinstance(u,str) and SAFE_WRITER.fullmatch(u) and u.endswith(".service"),"invalid service name")
         r=subprocess.run(["/usr/bin/systemctl","is-active",u],capture_output=True,text=True,timeout=10)
-        require(r.stdout.strip() in {"inactive","failed","unknown"},"listed writer still active")
+        require(r.stdout.strip() in {"inactive","failed"},"listed writer still active or unverified")
     for c in g["stopped_docker"]:
         require(isinstance(c,str) and SAFE_WRITER.fullmatch(c),"invalid container name")
         require(call(["/usr/bin/docker","inspect","--format","{{.State.Running}}",c]).strip()=="false","listed container writer still active")
@@ -94,7 +94,7 @@ def band_audio_scopes(name):
     for key,bytes_,sha in rows:
         rel=Path(key);p=root/rel
         require(not rel.is_absolute() and ".." not in rel.parts and re.fullmatch(r"[A-Za-z0-9_./-]{1,300}",key) and re.fullmatch(r"[0-9a-f]{64}",sha),"invalid BandSync reference")
-        require(p.resolve()==p and p.is_file() and not p.is_symlink() and p.stat().st_size==bytes_ and p not in expected,"BandSync exact object missing or changed")
+        require(p.resolve()==p and p.is_file() and not p.is_symlink() and p.stat().st_size==bytes_ and str(p) not in expected,"BandSync exact object missing or changed")
         total+=bytes_;require(total<=3*1024**3,"BandSync object bound")
         expected[str(p)]=sha;result.append((str(p),"2027-01-01T14:54:08Z","bandsync-audio"))
     return result,expected
