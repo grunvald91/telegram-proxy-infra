@@ -1,0 +1,113 @@
+name: Verify sustained synthetic FRP STCP sessions
+on:
+  push:
+    branches: [ops/planeta-de-frp-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-frp-verify.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE three rounds and one wrong-service-key negative
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import socket,struct,http.client,json,subprocess,time,secrets,os,concurrent.futures
+          from pathlib import Path
+          w=Path('/root/planeta-de-frp-canary-20270101');os.umask(0o077)
+          def run(a):return subprocess.run(a,capture_output=True,check=True,timeout=15)
+          def state():
+              return tuple(run(['systemctl','show',n,'--property=MainPID','--value']).stdout.strip() for n in ('planeta-frp-de-server','planeta-frp-de-visitor'))
+          def links():
+              return {x.split()[4] for x in run(['ss','-H','-nt']).stdout.decode().splitlines() if len(x.split())>4 and x.split()[0]=='ESTAB' and x.split()[3].endswith(':41907') and x.split()[4].startswith('62.173.154.194:')}
+          ids=state();initial=links();assert all(x.isdigit() and int(x)>0 for x in ids) and initial
+          def read_exact(s,n):
+              b=b''
+              while len(b)<n:
+                  part=s.recv(n-len(b))
+                  if not part:raise EOFError()
+                  b+=part
+              return b
+          def receive(s):
+              kind=read_exact(s,1);length=struct.unpack('!I',read_exact(s,4))[0];assert 4<=length<=65536
+              return kind,read_exact(s,length-4)
+          def send(s,kind,body):s.sendall(kind+struct.pack('!I',len(body)+4)+body)
+          startup=struct.pack('!I',196608)+b'user\x00canary_ro\x00database\x00canary_db\x00\x00'
+          def pg_round(negative=False):
+              with socket.create_connection(('127.0.0.1',25433),4) as pg:
+                  pg.settimeout(8);pg.sendall(struct.pack('!I',len(startup)+4)+startup)
+                  while True:
+                      kind,body=receive(pg)
+                      if kind==b'R':assert struct.unpack('!I',body[:4])[0]==0
+                      if kind==b'E':raise RuntimeError('synthetic PG startup denied')
+                      if kind==b'Z':break
+                  def query(sql):
+                      send(pg,b'Q',sql.encode()+b'\x00');rows=[];errors=[]
+                      while True:
+                          kind,body=receive(pg)
+                          if kind==b'D':
+                              assert struct.unpack('!H',body[:2])[0]==1
+                              n=struct.unpack('!I',body[2:6])[0];assert n==len(body)-6;rows.append(body[6:].decode())
+                          if kind==b'E':errors.extend(x[1:].decode() for x in body.split(b'\x00') if x.startswith(b'C'))
+                          if kind==b'Z':return rows,errors
+                  assert query('SELECT marker FROM transport_fixture;')==(['PLANETA_FRP_SYNTHETIC_20270101'],[])
+                  if negative:
+                      rows,errors=query("INSERT INTO transport_fixture VALUES ('MUTATION_MUST_FAIL');");assert not rows and '42501' in errors
+                  send(pg,b'X',b'')
+          def http_round(port):
+              h=http.client.HTTPConnection('127.0.0.1',port,timeout=6);h.request('GET','/healthz',headers={'Connection':'close'});r=h.getresponse();assert r.status==200 and json.loads(r.read())=={'ready':True,'synthetic':True,'port':port};h.close()
+              h=http.client.HTTPConnection('127.0.0.1',port,timeout=6);h.request('POST','/profile',body=b'{}',headers={'Connection':'close'});r=h.getresponse();assert r.status==401;r.read();h.close()
+          for index in range(3):
+              pg_round(index==0)
+              for port in (28793,28794):http_round(port)
+              assert state()==ids and initial & links()
+              print(json.dumps({'round':index+1,'pg_read':True,'http_both':True,'unauth_post_denied':True,'same_server_visitor_processes':True,'same_planeta_tcp_session':True}))
+              if index<2:time.sleep(5)
+          print(json.dumps({'synthetic_pg_write_denied':True,'sustained_three_rounds':True}))
+          # Correct mTLS/global auth, different per-service secret; local visitor only.
+          wrong=w/'wrong.toml';base=(w/'visitor.toml').read_text().split('[[visitors]]',1)[0]
+          wrong.write_text(base+'\n[[visitors]]\nname = "wrong-key-visitor"\ntype = "stcp"\nserverName = "pg-canary"\nsecretKey = "'+secrets.token_hex(32)+'"\nbindAddr = "127.0.0.1"\nbindPort = 29433\n')
+          try:
+              run([str(w/'frpc'),'verify','-c',str(wrong)])
+              run(['systemd-run','--quiet','--unit=planeta-frp-de-wrong','--property=RuntimeMaxSec=25s','--property=NoNewPrivileges=yes','--property=StandardOutput=null','--property=StandardError=null',str(w/'frpc'),'-c',str(wrong)])
+              time.sleep(2);denied=False
+              try:
+                  with socket.create_connection(('127.0.0.1',29433),3) as pg:
+                      pg.settimeout(4);pg.sendall(struct.pack('!I',len(startup)+4)+startup)
+                      # Any valid PG protocol response is a failure of per-service isolation.
+                      denied=pg.recv(1)==b''
+              except (OSError,EOFError):denied=True
+              assert denied
+              print(json.dumps({'wrong_service_key_no_backend_response':True}))
+          finally:
+              subprocess.run(['systemctl','stop','planeta-frp-de-wrong'],capture_output=True,timeout=10)
+              wrong.unlink(missing_ok=True)
+          def blocked(pair):
+              try:
+                  with socket.create_connection(pair,2):return False
+              except OSError:return True
+          probes=[(host,p) for host in ('62.173.154.194','89.125.90.101') for p in (25433,28793,28794)]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:assert all(pool.map(blocked,probes))
+          print(json.dumps({'public_alternate_ports_denied_both_hosts':True,'subscriber_publication':False}))
+          PY
+      - name: Outside runner cannot reach restricted control port
+        run: |
+          python3 - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(('89.125.90.101',41907),3):raise SystemExit('outside control port unexpectedly reachable')
+          except OSError:print('outside_control_port_denied=true')
+          PY
