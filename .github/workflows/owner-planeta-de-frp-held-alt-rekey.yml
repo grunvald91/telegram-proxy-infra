@@ -1,0 +1,34 @@
+name: Re-key one-use synthetic proof after HTTP harness fix
+on:
+  push:
+    branches: [ops/planeta-de-frp-held-alt-rehearsal-20270102]
+    paths: ['.github/workflows/owner-planeta-de-frp-held-alt-rekey.yml']
+permissions:
+  contents: read
+jobs:
+  rekey:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,base64,os,json
+          t=pathlib.Path('/run/mneby-frp-held-alt-rehearsal')
+          def run(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,timeout=15)
+          assert t.is_dir() and not (t/'exchange.key').exists() and not (t/'exchange.pub').exists()
+          assert not (t/'verify.py').exists() and not (t/'rekey-once').exists()
+          for u in ('mneby-frp-alt-rehearsal-server','mneby-frp-alt-rehearsal-visitor','mnebyvpn-web-relocated-tunnel'):
+            assert run(['systemctl','is-active',u]).strip()==b'active'
+          assert any(x.split()[0]=='ESTAB' and x.split()[3].endswith(':41907') and x.split()[4].startswith('62.173.154.194:') for x in run(['ss','-H','-nt']).decode().splitlines() if len(x.split())>4)
+          assert run(['systemctl','is-active','mneby-frp-alt-rehearsal-cleanup-guard.timer']).strip()==b'active'
+          os.umask(0o077);(t/'rekey-once').touch()
+          run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',str(t/'exchange.key')])
+          run(['openssl','pkey','-in',str(t/'exchange.key'),'-pubout','-out',str(t/'exchange.pub')])
+          print('MNEBY_ALT_RETRY_PUBLIC_KEY='+base64.b64encode((t/'exchange.pub').read_bytes()).decode())
+          print(json.dumps({'same_active_transport':True,'fresh_one_use_public_key':True,'no_new_frp_session_started':True}))
+          PY
