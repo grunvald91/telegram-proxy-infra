@@ -56,31 +56,36 @@ jobs:
               local=parts[3]
               if re.fullmatch(r'(?:[0-9.]+|\[::\]|\*):[0-9]+',local) and int(local.rsplit(':',1)[1]) in ports:listeners.append(local)
           print(json.dumps({'selected_listeners':listeners,'no_changes':True}))
-          import urllib.parse
-          p=subprocess.run(['docker','ps','--format','{{.Names}}'],capture_output=True,text=True,timeout=8)
-          deps=[]
-          for name in p.stdout.splitlines():
-              if not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}',name) or 'mnebyvpn' not in name:continue
-              d=subprocess.run(['docker','inspect',name],capture_output=True,text=True,timeout=8)
-              if d.returncode:continue
-              obj=json.loads(d.stdout)[0]
-              conf=obj.get('Config',{});host=obj.get('HostConfig',{})
-              env={}
-              for item in conf.get('Env',[]):
-                  key,sep,val=item.partition('=')
-                  if key in ['DATABASE_URL','VPN_SUBSCRIPTION_DATABASE_URL','WEB_AUTH_DATABASE_URL','WEB_BILLING_DATABASE_URL'] and sep:
-                      try:
-                          u=urllib.parse.urlsplit(val)
-                          if u.scheme in ['postgres','postgresql'] and u.hostname and re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}',u.hostname) and re.fullmatch(r'/[A-Za-z0-9_-]{1,80}',u.path):
-                              env[key]={'host':u.hostname,'port':u.port or 5432,'database':u.path[1:]}
-                          else:env[key]={'configured':bool(val),'endpoint':'omitted'}
-                      except ValueError:env[key]={'configured':bool(val),'endpoint':'omitted'}
-              if env:deps.append({'container':name,'network_mode':host.get('NetworkMode',''),'db_route_metadata':env})
-          print(json.dumps({'db_dependencies':deps,'no_values_or_secrets_printed':True}))
+          import urllib.parse,os
+          def safe_db(val):
+              try:
+                  u=urllib.parse.urlsplit(val)
+                  if u.scheme in ['postgres','postgresql'] and u.hostname and re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}',u.hostname) and re.fullmatch(r'/[A-Za-z0-9_-]{1,80}',u.path):
+                      return {'host':u.hostname,'port':u.port or 5432,'database':u.path[1:]}
+              except ValueError:pass
+              return {'configured':bool(val),'endpoint':'omitted'}
           p=subprocess.run(['ss','-H','-ltnp'],capture_output=True,text=True,timeout=8)
           for row in p.stdout.splitlines():
               fields=row.split()
-              if len(fields)>3 and fields[3] in ['127.0.0.1:8792','127.0.0.1:8794','127.0.0.1:55433']:
-                  names=re.findall(r'\(\("([A-Za-z0-9_.-]+)",pid=',row)
-                  print(json.dumps({'loopback_listener':fields[3],'process_names':names}))
+              if len(fields)<4 or fields[3] not in ['127.0.0.1:8792','127.0.0.1:8794','127.0.0.1:55433']:continue
+              for name,pid in re.findall(r'\("([A-Za-z0-9_.-]+)",pid=([0-9]+)',row):
+                  result={'loopback_listener':fields[3],'process_name':name}
+                  try:
+                      cg=open('/proc/'+pid+'/cgroup').read()
+                      result['systemd_units']=sorted(set(re.findall(r'[A-Za-z0-9_.@-]+\.service',cg)))
+                      raw=open('/proc/'+pid+'/environ','rb').read(200000)
+                      env={}
+                      for item in raw.split(b'\0'):
+                          k,sep,v=item.partition(b'=')
+                          if sep and k in [b'DATABASE_URL',b'VPN_SUBSCRIPTION_DATABASE_URL',b'WEB_AUTH_DATABASE_URL',b'WEB_BILLING_DATABASE_URL']:
+                              env[k.decode()]=safe_db(v.decode('utf8','replace'))
+                      result['db_endpoint_metadata']=env
+                      rawcmd=open('/proc/'+pid+'/cmdline','rb').read(200000).decode('utf8','replace').split('\0')
+                      # Extract only numeric forwarding triples or fixed endpoint
+                      # strings, never raw arguments, auth data, token or URL.
+                      result['fixed_forward_targets']=sorted(set(x for a in rawcmd for x in re.findall(r'(?:127\.0\.0\.1:[0-9]{1,5}:)?(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}',a)))[:20]
+                      if name in ['ssh','socat']:
+                          result['numeric_ssh_hosts']=sorted(set(a.split('@')[-1] for a in rawcmd if re.fullmatch(r'(?:[A-Za-z0-9_.-]+@)?(?:[0-9]{1,3}\.){3}[0-9]{1,3}',a)))[:10]
+                  except (OSError,ValueError):result['details']='unavailable'
+                  print(json.dumps(result))
           PY
