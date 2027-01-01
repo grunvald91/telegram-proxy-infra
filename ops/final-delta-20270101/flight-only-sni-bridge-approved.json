@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "source": "ru188",
+  "scope": "flight-profile-only",
+  "action": "apply",
+  "requested_utc": "2027-01-01T17:30:30.478Z",
+  "operator_approved": true,
+  "target_tls_verified": true,
+  "old_writers_stopped": true,
+  "original_sha256": "d983881bcfe846ac6b38ec17678d97d9a5a7c3a0f8172019b3a159784b41c457",
+  "proposed_sha256": "7e87dd573ee38cd7eb877409c1592df2d06f83e5b34345341ed6f316996230ff"
+}
