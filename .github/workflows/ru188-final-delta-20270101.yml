@@ -1,0 +1,52 @@
+name: ru188 final quiesced sealed data delta (manual gate only)
+on:
+  push:
+    branches: [ops/ru188-final-delta-20270101]
+    paths: ['ops/final-delta-20270101/QUIESCED.json']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-final-delta-20270101
+  cancel-in-progress: false
+jobs:
+  final-delta:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify explicit fresh quiesce gate and compile exact code
+        run: |
+          python3 -B - <<'PY'
+          import datetime as d,json
+          from pathlib import Path
+          p=Path("ops/final-delta-20270101")
+          compile((p/"final-delta.py").read_text(),"final-delta","exec")
+          g=json.loads((p/"QUIESCED.json").read_text())
+          assert g["source"]=="ru188" and g["schema_version"]==1 and g["target_ready"] is True and g["operator_approved"] is True and g["no_dual_writers"] is True
+          assert 1<=len(g["stopped_systemd"])+len(g["stopped_docker"])<=100
+          assert -30<=(d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(g["quiesced_at"].replace("Z","+00:00"))).total_seconds()<=900
+          print("EXPLICIT_QUIESCED_GATE_VERIFIED")
+          PY
+      - name: Pinned source writer-stop verification and bounded source-sealed data-only delta
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          connection=(sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST")
+          "${connection[@]}" 'python3 -B -c "import cryptography"'
+          stage="/var/tmp/mneby-final-delta-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          "${connection[@]}" "umask 077; mkdir -m700 -- '$stage'"
+          cleanup() { "${connection[@]}" "rm -rf -- '$stage'" >/dev/null 2>&1 || true; rm -rf -- "$tmp"; }
+          trap cleanup EXIT
+          tar -C ops/final-delta-20270101 -cf - final-delta.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem QUIESCED.json | "${connection[@]}" "umask 077; tar -C '$stage' -xf -"
+          "${connection[@]}" "python3 -E -s -B '$stage/final-delta.py' --source 'ru188' --gate '$stage/QUIESCED.json'"
