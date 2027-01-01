@@ -97,7 +97,7 @@ class ReplacementEnrollment(unittest.TestCase):
             with self.assertRaises(ValueError):stage.stage(t,u,n,app,ssh,handler,'f'*64,install=True)
             self.assertEqual(writes,[])
             result=stage.stage(t,u,n,app,ssh,handler,sha(data[handler]),install=True)
-            self.assertEqual(writes,[app/'replacement-enrollment.py',n/'controller-access.spki','authorized_key'])
+            self.assertEqual(writes,[app/'replacement-enrollment.py',n/'controller-access.spki',n/'replacement-target.json',n/'replacement-trust.json','authorized_key'])
             self.assertFalse(result['db_enrollment_started'])
             self.assertFalse(result['subscriber_publication'])
 

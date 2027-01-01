@@ -71,8 +71,34 @@ def forced_line(trust: dict, key_b64: str) -> bytes:
     return (f'restrict,command="{command}" ssh-ed25519 {key_b64} nodekit-{node}-enrollment\n').encode("ascii")
 
 
+RUNTIME_FILES = ("clean_stage.py", "enrollment_stage.py", "fi_enrollment_ssh.py",
+                 "fi_public_enrollment_stage.py", "install_components.py",
+                 "fi_awg_production_policy.py", "replacement_awg_policy.py",
+                 "replacement_awg_runtime.py")
+
+
+def install_runtime(bundle: Path, app: Path, *, install: bool):
+    """Keep reviewed runtime source in an isolated private import path."""
+    manifest = json.loads(protected_read(bundle / "runtime-manifest.json", 4096),
+                          object_pairs_hook=clean.no_duplicates)
+    if type(manifest) is not dict or set(manifest) != set(RUNTIME_FILES):
+        raise StageError("Incomplete replacement runtime bundle")
+    verified = {}
+    for name in RUNTIME_FILES:
+        data = protected_read(bundle / name, 200000)
+        if (not isinstance(manifest[name], str) or not clean.SHA.fullmatch(manifest[name])
+                or sha(data) != manifest[name]):
+            raise StageError("Replacement runtime source hash mismatch")
+        verified[name] = data
+    protected_dir(app, private=False, create=install)
+    directory = app / "replacement-runtime"
+    protected_dir(directory, create=install)
+    for name, data in verified.items():
+        write_once(directory / name, data, install=install)
+
+
 def stage(target: dict, trust: dict, node: Path, app: Path, ssh_dir: Path,
-          handler_source: Path, handler_sha: str, *, install: bool):
+          handler_source: Path, handler_sha: str, *, install: bool, runtime_bundle: Path | None = None):
     controller, ssh_key = validate_trust(target, trust)
     protected_dir(node.parent)
     protected_dir(node)
@@ -91,10 +117,16 @@ def stage(target: dict, trust: dict, node: Path, app: Path, ssh_dir: Path,
     if not clean.SHA.fullmatch(handler_sha) or sha(handler) != handler_sha:
         raise StageError("Enrollment handler differs from reviewed GitHub source")
     protected_dir(app, private=False, create=install)
+    if runtime_bundle is not None:
+        install_runtime(runtime_bundle, app, install=install)
     # Never modify an existing differing key or handler. The forced-command
     # entry is last, after both durable code and trusted public SPKI exist.
     write_once(app / "replacement-enrollment.py", handler, install=install)
     write_once(node / "controller-access.spki", controller, install=install)
+    # Retain the reviewed public inventory and trust for subsequent runtime
+    # admission; SSH upload directories are ephemeral. Never overwrite pins.
+    for filename, record in (("replacement-target.json", target), ("replacement-trust.json", trust)):
+        write_once(node / filename, (json.dumps(record, sort_keys=True, separators=(",", ":"))+"\n").encode("ascii"), install=install)
     authorized_key(ssh_dir, forced_line(trust, ssh_key), ssh_key, install=install)
     return {"node_id": node.name, "public_enrollment_trust_staged": True,
             "db_enrollment_started": False, "subscriber_publication": False}
@@ -127,7 +159,7 @@ def main():
             clean.validate_private_bundle(a.handler.parent)
             report = stage(target, trust, clean.STATE_ROOT / target["node_id"],
                            Path("/opt/mnebyvpn-nodekit"), Path("/root/.ssh"),
-                           a.handler, a.handler_sha256, install=a.mode == "stage")
+                           a.handler, a.handler_sha256, install=a.mode == "stage", runtime_bundle=a.handler.parent)
             print(json.dumps(report, sort_keys=True))
         return 0
     except (OSError, ValueError, TypeError, UnicodeError, subprocess.SubprocessError):
