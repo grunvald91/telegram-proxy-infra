@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "source": "ru188",
+  "scope": "bandsync-two-locations-only",
+  "action": "apply",
+  "requested_utc": "2027-01-01T17:40:08.020Z",
+  "operator_approved": true,
+  "target_tls_verified": true,
+  "old_writer_stopped": true,
+  "original_sha256": "dbb3ff0b1f07a96a14a290e23265a740584bcae51cb6f9005b72083289ff12d4",
+  "proposed_sha256": "4581a1d1de11da816f762c482a1e6aaef75b92d5cd29154ff603db2259585982"
+}
