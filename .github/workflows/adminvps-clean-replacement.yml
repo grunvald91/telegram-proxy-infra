@@ -13,7 +13,7 @@ name: Clean replacement node (GitHub source only)
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment, material, activation, delivery, dns-candidate, telemt-candidate, telemt-smoke, telemt-api-canary, customer-delivery-stage]
+        options: [stage, enrollment, material, activation, delivery, dns-candidate, xray-candidate, telemt-candidate, telemt-smoke, telemt-api-canary, customer-delivery-stage]
 permissions:
   contents: read
 concurrency:
@@ -55,7 +55,7 @@ jobs:
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_shared_routes.py' -v
   stage:
     needs: offline
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase != 'dns-candidate' && inputs.phase != 'telemt-candidate'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase != 'dns-candidate' && inputs.phase != 'xray-candidate' && inputs.phase != 'telemt-candidate'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: adminvps-clean-recovery
@@ -385,5 +385,30 @@ jobs:
         with:
           name: replacement-private-telemt-runtime-${{ inputs.node_id }}
           path: ${{ runner.temp }}/telemt-runtime/
+          if-no-files-found: error
+          retention-days: 1
+
+  xray-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'xray-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build source-only private Xray bundle, no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          PYTHONPATH=nodekit python3 recovery/adminvps/replacement_xray_bundle.py --target "$target" --output "$RUNNER_TEMP/xray-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-xray-runtime-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/xray-runtime/
           if-no-files-found: error
           retention-days: 1

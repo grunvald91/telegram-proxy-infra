@@ -88,8 +88,12 @@ class CleanStageContract(unittest.TestCase):
         self.assertIn("if: inputs.phase == 'enrollment'", text)
         self.assertIn("REPLACEMENT_ENROLLMENT_TRUST_ONLY=true", text)
         self.assertIn("if: inputs.phase == 'stage'", text)
-        self.assertIn("options: [stage, enrollment, material, activation, delivery, dns-candidate, telemt-smoke, telemt-api-canary, customer-delivery-stage]",text)
+        self.assertIn("options: [stage, enrollment, material, activation, delivery, dns-candidate, xray-candidate, telemt-candidate, telemt-smoke, telemt-api-canary, customer-delivery-stage]",text)
         self.assertIn("inputs.phase == 'activation' && secrets.RECOVERY_AWG_RUNTIME_APPROVAL",text)
+        candidate=text.split("\n  telemt-candidate:",1)[1]
+        self.assertNotIn("secrets.",candidate);self.assertNotIn("ssh ",candidate)
+        self.assertIn("replacement_telemt_bundle.py",candidate)
+        self.assertIn("replacement_xray_bundle.py",candidate)
         self.assertLess(text.index("--mode plan --approval"),text.index("--mode activate --approval"))
         self.assertIn("modes=(check)",text)
         self.assertIn("verify_material_export.py",text)
