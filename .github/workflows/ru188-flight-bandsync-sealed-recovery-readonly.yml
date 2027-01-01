@@ -26,7 +26,7 @@ jobs:
           trap 'rm -rf -- "$tmp"' EXIT
           grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
           test -s "$tmp/known"
-          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' <<'PY'
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=30 -o ConnectionAttempts=2 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' <<'PY'
           import json, os, re, subprocess
           from pathlib import Path
           units = {
@@ -89,6 +89,7 @@ jobs:
             matches.append({'filename':path.name,'bytes':a.st_size,'sha256':h.hexdigest(),'recipient_verified':True})
           if len(matches)!=1:raise RuntimeError('exact one fresh scoped sealed archive required')
           result['sealed_receipt']=matches[0]
-          print(json.dumps(result,sort_keys=True))
+          result['independent_stopped_gate']=all(x['state']=='inactive' and x['mainpid']==0 for x in result['units']) and not result['cwd_processes'] and result['flight_pg_sessions']==0 and not any(x['pids'] for x in result['bandsync_db_holders'])
+          print(json.dumps(result,sort_keys=True),flush=True)
+          if not result['independent_stopped_gate']:raise RuntimeError('scoped stopped gate failed')
           PY
-          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B - --assert-stopped' < ops/final-delta-20270101/flight-bandsync-scoped-gate.py
