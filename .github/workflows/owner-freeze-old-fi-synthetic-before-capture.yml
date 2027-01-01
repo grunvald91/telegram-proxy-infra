@@ -1,0 +1,38 @@
+name: Freeze exact old FI scheduled signed synthetic writer before controller final capture
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/FI-OLD-SYNTHETIC-FREEZE-APPROVED.json']
+permissions: {contents: read, actions: write}
+jobs:
+  freeze:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/FI-OLD-SYNTHETIC-FREEZE-APPROVED.json'))=={"schemaVersion":1,"action":"freeze-exact-old-fi-signed-e2e-schedule-only","operatorApproved":True,"directSyntheticCleaned":True,"noOtherWorkflowChanges":True}
+          PY
+          id=424984215
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id" > "$RUNNER_TEMP/fi-workflow.json"
+          python3 - "$RUNNER_TEMP/fi-workflow.json" <<'PY'
+          import json,sys
+          w=json.load(open(sys.argv[1]));assert w['id']==424984215 and w['path']=='.github/workflows/fi-awg-real-production-external-e2e.yml' and w['state']=='active'
+          PY
+          for status in queued in_progress waiting requested pending; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id/runs?status=$status&per_page=1" --jq .total_count)
+            test "$n" = 0
+          done
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id" --jq .state)" = disabled_manually
+          for status in queued in_progress waiting requested pending; do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$id/runs?status=$status&per_page=1" --jq .total_count)
+            test "$n" = 0
+          done
+          echo 'FI_EXACT_OLD_SYNTHETIC_WRITER_FROZEN original_state=active current_state=disabled_manually active_runs=0'
