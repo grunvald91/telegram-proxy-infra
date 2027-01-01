@@ -1,0 +1,66 @@
+name: Activate exact BY canonical DB alias only after final old reverse fence
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-BY-DB-ALIAS-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-BY-DB-ALIAS-APPROVED.json'))=={"schemaVersion":1,"action":"activate-by-db-alias-after-old-fence","operatorApproved":True,"oldReverseStopped":True,"targetControllerDbReady":True,"canonicalByRoleLoginReady":True,"noDualWriters":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import json,subprocess,pathlib,os,hashlib,socket,struct,time,urllib.parse,shutil
+          d=pathlib.Path('/root/mneby-by-db-loopback-held-20270102');gate=d/'ACTIVATE_AFTER_OLD_FENCE_APPROVED'
+          name='mneby-by-canonical-db-loopback'
+          sources={name+'.socket':'3f811de27df620637522fdc30f009f52285d6a8ce661a37d83e0df708e07eecb',name+'.service':'eb59eb2001d49d95b4e3256c31a7a1775e1ef26033658c1eacfb1b3a29c0c2f4'}
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=20).decode().strip()
+          assert not gate.exists()
+          assert not sh('ss','-H','-ltn','sport = :18865')
+          assert '127.0.0.1:55433' in sh('ss','-H','-ltn','sport = :55433')
+          assert hashlib.sha256(pathlib.Path('/usr/lib/systemd/systemd-socket-proxyd').read_bytes()).hexdigest()=='8f0e88d3642c657769249440b3270df1c2a2c16ce4ddc8eb75329f0e1200951b'
+          def protocol(p):
+              with socket.create_connection(('127.0.0.1',p),timeout=4) as s:
+                  s.settimeout(4);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1) in (b'S',b'N')
+          protocol(55433)
+          targets=[]
+          for n,h in sources.items():
+              s=d/n;assert hashlib.sha256(s.read_bytes()).hexdigest()==h
+              p=pathlib.Path('/etc/systemd/system')/n;assert not p.exists() and not p.is_symlink();targets.append((s,p))
+          try:
+              for s,p in targets:
+                  with p.open('xb') as x:x.write(s.read_bytes())
+                  p.chmod(0o644)
+              gate.touch(mode=0o600)
+              sh('systemctl','daemon-reload');sh('systemctl','enable','--now',name+'.socket')
+              rows=sh('ss','-H','-ltn','sport = :18865').splitlines();assert len(rows)==1 and rows[0].split()[3]=='127.0.0.1:18865'
+              protocol(18865)
+              login=None
+              if shutil.which('psql'):
+                  f=pathlib.Path('/run/credentials/mnebydns-by-de-customer.service/meter-dsn')
+                  u=urllib.parse.urlsplit(f.read_text().strip())
+                  assert u.hostname=='127.0.0.1' and u.port==18865 and u.username=='mnebyvpn_by_de_dns_node' and u.path=='/mnebyvpn_stage'
+                  e=os.environ.copy();e.update({'PGHOST':'127.0.0.1','PGPORT':'18865','PGDATABASE':'mnebyvpn_stage','PGUSER':u.username,'PGPASSWORD':urllib.parse.unquote(u.password),'PGCONNECT_TIMEOUT':'5'})
+                  q=subprocess.run(['psql','-XAt','-v','ON_ERROR_STOP=1','-c','BEGIN READ ONLY; SELECT current_user,current_database(); ROLLBACK;'],env=e,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=10)
+                  assert q.returncode==0 and 'mnebyvpn_by_de_dns_node|mnebyvpn_stage' in q.stdout
+                  login=True
+              print(json.dumps({'by_exact_local_alias_active':True,'postgres_protocol_confirmed':True,'existing_role_login_test':login,'socket_enabled':True,'public_listener':False,'no_customer_rows_read':True}))
+          except BaseException:
+              subprocess.run(['systemctl','disable','--now',name+'.socket'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              subprocess.run(['systemctl','stop',name+'.service'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              gate.unlink(missing_ok=True)
+              for _,p in targets:p.unlink(missing_ok=True)
+              subprocess.run(['systemctl','daemon-reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print('BY_ALIAS_ROLLBACK_OLD_REVERSE_NOT_RESTARTED',flush=True)
+              raise
+          PY
