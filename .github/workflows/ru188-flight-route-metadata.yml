@@ -1,0 +1,29 @@
+name: RU188 exact flight-profile active route metadata only
+on:
+  push:
+    branches: [ops/ru188-final-readonly-inventory-20270101]
+    paths: ['.github/workflows/ru188-flight-route-metadata.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    environment: node-fi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read only sanitized flight-specific active Nginx metadata
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' < ops/final-delta-20270101/flight-route-metadata.py
