@@ -1,0 +1,53 @@
+name: Exact approved DE loopback opaque bridge activation
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-BRIDGE-APPROVED.json']
+permissions:
+  contents: read
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-BRIDGE-APPROVED.json'))=={"schemaVersion":1,"action":"install-held-private-bridge-only","heldConfigSha256":"09e1c2d636290a16e3238aa7bcbfbd7435b1893cd37f50311eb626d2a4407e9b","operatorApproved":True,"noPublicChange":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,hashlib,subprocess,os,json,time,urllib.request,urllib.error
+          d=pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101')
+          src=d/'bridge-final.held.conf';dest=pathlib.Path('/etc/nginx/conf.d/99-bandbook-relay-planeta-private.conf')
+          assert src.is_file() and not src.is_symlink() and hashlib.sha256(src.read_bytes()).hexdigest()=='09e1c2d636290a16e3238aa7bcbfbd7435b1893cd37f50311eb626d2a4407e9b'
+          assert not dest.exists() and not dest.is_symlink()
+          def run(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,timeout=25)
+          def pid(n):return run(['systemctl','show',n,'--property=MainPID','--value']).strip()
+          assert not run(['ss','-H','-ltn','sport = :18802']).strip()
+          old=('mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service')
+          before=tuple(pid(n) for n in old);assert all(int(x)>0 for x in before)
+          os.umask(0o077);tmp=dest.with_name('.'+dest.name+'.tmp');assert not tmp.exists()
+          def http(host,path):
+            r=urllib.request.Request('http://127.0.0.1:18802'+path,headers={'Host':host})
+            try:
+              with urllib.request.urlopen(r,timeout=3) as q:return q.status
+            except urllib.error.HTTPError as e:return e.code
+          try:
+            with tmp.open('xb') as f:f.write(src.read_bytes())
+            tmp.chmod(0o600);os.replace(tmp,dest)
+            run(['nginx','-t']);run(['systemctl','reload','nginx']);time.sleep(1)
+            ports=run(['ss','-H','-ltn','sport = :18802']).decode().splitlines();assert len(ports)==1 and ports[0].split()[3]=='127.0.0.1:18802'
+            assert http('bandbook.site','/_migration-unrelated-deny')==404 and http('wrong.invalid','/_migration-unrelated-deny')==421
+            assert tuple(pid(n) for n in old)==before
+            print(json.dumps({'actual_private_bridge_ready':True,'loopback18802_only':True,'unknown404_wrong_host421':True,'old_node_and_gateway_pids_unchanged':True,'public_routes_changed':False,'no_actual_opaque_request':True}))
+          except BaseException:
+            tmp.unlink(missing_ok=True)
+            if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest()=='09e1c2d636290a16e3238aa7bcbfbd7435b1893cd37f50311eb626d2a4407e9b':
+              dest.unlink();run(['nginx','-t']);run(['systemctl','reload','nginx'])
+            raise
+          PY
