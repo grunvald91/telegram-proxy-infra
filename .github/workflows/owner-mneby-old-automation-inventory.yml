@@ -1,0 +1,36 @@
+name: Inventory exact old-controller automation mutators read-only
+on:
+  push:
+    branches: [ops/mneby-old-automation-freeze-inventory-20270102]
+    paths: ['.github/workflows/owner-mneby-old-automation-inventory.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" > "$RUNNER_TEMP/workflows.json"
+          python3 - "$RUNNER_TEMP/workflows.json" <<'PY'
+          import json,re,sys,pathlib,yaml
+          pages=json.load(open(sys.argv[1]));meta={x['path']:x for p in pages for x in p['workflows']}
+          for p in sorted(pathlib.Path('.github/workflows').glob('*.yml')):
+            text=p.read_text();m=meta.get(str(p))
+            if not m:continue
+            y=yaml.load(text,Loader=yaml.BaseLoader);tr=y.get('on',{})
+            if isinstance(tr,str):tr={tr:{}}
+            if isinstance(tr,list):tr={x:{} for x in tr}
+            auto=sorted(k for k in tr if k not in ('workflow_dispatch','workflow_call'))
+            relevant=bool(re.search(r'mneby|telemt|smart.?dns|nodekit|fi-awg|fi-dns|proxy',p.name,re.I))
+            old=bool(re.search(r'188\.120\.254\.223|89\.125\.90\.101|SERVER188_SSH_PASSWORD|RELAY89_SSH_PASSWORD|controller188|foreign89|ru188|de89',text,re.I))
+            mutate=bool(re.search(r'systemctl\s+(?:restart|stop|start|reload|enable|disable)|docker\s+(?:run|rm|stop|restart)|\bscp\b|\b(?:deploy|activate|cutover|promote|reconcile|repair|apply|release|restore|enable|migrate|publish|issue|revoke|autosync)\b',text,re.I))
+            if relevant and (old or auto) and (mutate or auto):
+              print('WF_METADATA '+json.dumps({'id':m['id'],'path':str(p),'name':m['name'],'state':m['state'],'triggers':sorted(tr),'automatic':auto,'old_target_hint':old,'mutation_hint':mutate},separators=(',',':')))
+          PY
