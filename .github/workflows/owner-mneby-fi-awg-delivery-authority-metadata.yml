@@ -1,0 +1,45 @@
+name: Audit exact FI AWG delivery forced command authority and trust hashes
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-fi-awg-delivery-authority-metadata.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$FI_USER" = root
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'test -f /root/mnebyvpn-controller/fi-known_hosts && test ! -L /root/mnebyvpn-controller/fi-known_hosts && test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = 0:600 && cat /root/mnebyvpn-controller/fi-known_hosts' > "$RUNNER_TEMP/fi-known"
+          python3 - "$RUNNER_TEMP/fi-known" <<'PY'
+          import base64,pathlib,sys
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(data)<512 and data.count(b'\n')==1 and data.endswith(b'\n')
+          name,kind,key=data.decode('ascii').strip().split()
+          assert (name,kind)==('fi.mnebyvpn.site','ssh-ed25519')
+          raw=base64.b64decode(key,validate=True)
+          assert len(raw)==51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          PY
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/fi-known" -o HostKeyAlias=fi.mnebyvpn.site -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@217.11.167.91 'python3 -' <<'PY'
+          import json,pathlib,hashlib,re
+          a=pathlib.Path('/root/.ssh/authorized_keys');f=pathlib.Path('/opt/mnebyvpn-nodekit/fi_awg_delivery_ssh.py')
+          assert a.is_file() and not a.is_symlink() and a.stat().st_uid==0 and a.stat().st_mode&0o077==0
+          data=a.read_bytes()
+          old=[x for x in data.splitlines() if x.endswith(b' nodekit-awg-fi217')]
+          assert len(old)==1
+          assert re.fullmatch(rb'restrict,command="/usr/bin/python3 /opt/mnebyvpn-nodekit/fi_awg_delivery_ssh\.py" ssh-ed25519 [A-Za-z0-9+/=]+ nodekit-awg-fi217',old[0])
+          assert f.is_file() and not f.is_symlink() and f.stat().st_uid==0
+          print(json.dumps({'old_exact_forced_delivery_verified':True,'old_source_restriction_absent':True,'authorized_keys_sha256':hashlib.sha256(data).hexdigest(),'deployed_handler_sha256':hashlib.sha256(f.read_bytes()).hexdigest(),'handler_path':str(f),'no_keys_output':True}))
+          PY
+          printf 'TRUSTED_AWG_DELIVERY_HANDLER_SHA256='
+          sha256sum nodekit/fi_awg_delivery_ssh.py | cut -d' ' -f1
