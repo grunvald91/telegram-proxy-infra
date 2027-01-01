@@ -1,0 +1,25 @@
+name: Compare protected original signer hash only
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-mneby-node-signer-continuity-hash.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          de="$(SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'test -f /etc/mnebyvpn/provisioner.key && test "$(stat -c %a /etc/mnebyvpn/provisioner.key)" = 600 && sha256sum /etc/mnebyvpn/provisioner.key | cut -d" " -f1')"
+          ru="$(SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'test -f /opt/mnebyvpn/bot/provisioner.key && test "$(stat -c %a /opt/mnebyvpn/bot/provisioner.key)" = 600 && sha256sum /opt/mnebyvpn/bot/provisioner.key | cut -d" " -f1')"
+          [[ "$de" =~ ^[0-9a-f]{64}$ && "$ru" =~ ^[0-9a-f]{64}$ ]]
+          test "$de" = "$ru"
+          printf 'SIGNER_CONTINUITY_SHA256=%s MATCH_BOTH_HOSTS=true\n' "$de"
