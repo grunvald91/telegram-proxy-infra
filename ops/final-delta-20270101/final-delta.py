@@ -26,11 +26,22 @@ BASELINES={
 "servgo155":[("/var/lib/docker/volumes/ai-growth-os_company_products/_data","2027-01-01T12:46:51Z","product"),("/var/lib/servgo-owner-mail","2027-01-01T13:05:23Z","mail"),("/var/lib/servgo-photo-cache","2027-01-01T13:05:23Z","media"),("/tmp/servgo-photo-cache","2027-01-01T13:05:23Z","media"),("/opt/booking_bot/webapp/static/media_cache","2027-01-01T13:05:23Z","media"),("/opt/ai_growth_os/current/services/booking_bot/webapp/static/media_cache","2027-01-01T13:05:23Z","media"),("/var/mail","2027-01-01T13:05:23Z","mail"),("/var/vmail","2027-01-01T13:05:23Z","mail"),("/etc/servgo","2027-01-01T13:05:23Z","config"),("/etc/postfix","2027-01-01T13:05:23Z","config"),("/etc/dovecot","2027-01-01T13:05:23Z","config"),("/etc/opendkim","2027-01-01T13:05:23Z","config"),("/opt/ai_growth_os/.env","2027-01-01T13:05:23Z","config"),("/opt/booking_bot/.env","2027-01-01T13:05:23Z","config"),("/opt/ai_growth_os/deploy/servgo_sso.env","2027-01-01T13:05:23Z","config"),("/opt/ai_growth_os/deploy/booking_mcp.env","2027-01-01T13:05:23Z","config"),("/opt/ai_growth_os/deploy/voice_api_key.env","2027-01-01T13:05:23Z","config")],
 "ru188":[("/etc/mnebydns","2027-01-01T12:01:05Z","dns"),("/etc/telemt","2027-01-01T12:01:05Z","config"),("/etc/mnebyvpn","2027-01-01T12:01:05Z","config"),("/etc/wireguard","2027-01-01T12:01:05Z","config"),("/etc/amneziawg","2027-01-01T12:01:05Z","config"),("/etc/nginx","2027-01-01T12:01:05Z","config"),("/etc/letsencrypt","2027-01-01T12:01:05Z","config"),("/var/lib/mnebyvpn","2027-01-01T12:01:05Z","state"),("/var/lib/mnebyvpn-nodekit","2027-01-01T12:01:05Z","state"),("/opt/mnebyvpn/.env","2027-01-01T12:01:05Z","config"),("/opt/mtproto/config.toml","2027-01-01T12:01:05Z","config"),("/opt/mtproto-canary","2027-01-01T12:01:05Z","config")],
 "eunoia157":[("/opt/eunoia/.env.production","2027-01-01T06:28:14Z","config"),("/opt/eunoia/.env","2027-01-01T06:28:14Z","config"),("/opt/eunoia/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/.env","2027-01-01T06:28:14Z","config"),("/var/lib/docker/volumes/eunoia_uploads_data/_data","2027-01-01T06:28:14Z","data"),("/var/lib/docker/volumes/eunoia_qdrant_data/_data","2027-01-01T06:28:14Z","qdrant"),("/var/lib/docker/volumes/eunoia_dkim_keys/_data","2027-01-01T06:28:14Z","config"),("/srv/dsh-agent/state","2027-01-01T12:41:44Z","state"),("/srv/dsh-agent/config","2027-01-01T12:41:44Z","config")]}
+EXTRA_BASELINES={"servgo155":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/id-bot/stats.db","1970-01-01T00:00:00Z","legacy-state"],["/root/mlm_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mlm_bot/.env.production","1970-01-01T00:00:00Z","legacy-config"],["/etc/booking-web-api/mnebyvpn-mail.env","1970-01-01T00:00:00Z","config"],["/etc/servgo-mail-push.env","1970-01-01T00:00:00Z","config"],["/etc/nginx/.htpasswd-growth-studio","1970-01-01T00:00:00Z","config"]],"ru188":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/bandsongbook-sync/.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/etc/flight-bot/airlabs.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/private_cache/discovery.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/flight_bot/data","1970-01-01T00:00:00Z","legacy-state"],["/opt/mishkin-krd-bot/settings.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/mishkin-krd-bot/data/bot.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/wb-ozon-avito-bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mnebyvpn-controller/config/awg-delivery.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-meter.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-publisher.env","1970-01-01T00:00:00Z","config"]],"eunoia157":[["/srv/dsh-agent/.dsh/.env","1970-01-01T00:00:00Z","config"]]}
+for source,extra in EXTRA_BASELINES.items():BASELINES[source]=extra+BASELINES[source]
 CODE_EXT={".sh",".bash",".zsh",".py",".pyc",".js",".mjs",".cjs",".ts",".tsx",".jsx",".php",".rb",".pl",".go",".rs",".c",".h",".cpp",".java",".class",".jar",".dll",".so",".dylib",".exe",".msi",".bat",".cmd",".ps1",".wasm"}
 MAX_HASH_BYTES=4*1024**3
 MAX_DELTA_BYTES=768*1024**2
 MAX_DB_BYTES=512*1024**2
 SAFE_WRITER=re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,100}")
+REQUIRED_SYSTEMD={
+"servgo155":{"bandsongbook-sync.service","booking-bot-relay89.service","booking-bot.service","booking-web-api.service","cityservice_start_bot.service","dovecot.service","id-bot.service","mlm_bot.service","postfix@-.service","servgo-mail-worker.service","servgo-promo-web.service"},
+"ru188":{"bandsongbook-sync.service","dating_bot.service","flight-bot.service","flight-passenger-web.service","mishkin-krd-bot.service","mnebyvpn-awg-delivery.service","mnebyvpn-by-de-dns-meter.service","mnebyvpn-fi-dns-meter.service","mnebyvpn-fi-dns-publisher.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service","wb-ozon-avito-bot.service"},
+"eunoia157":{"dsh-superagent.service"}}
+REQUIRED_DOCKER={
+"servgo155":{"ai-growth-os-api-1","ai-growth-os-telegram-1","ai-growth-os-worker-1","elitlesbot_app","sushef-bot-1"},
+"ru188":{"mnebyvpn-bot-info","mnebyvpn-dns-mtproxy-bonus-worker","mnebyvpn-purchase-notices","mnebyvpn-stage-web","mnebyvpn-vpn-worker","mnebydns-personal-dot","mnebydns-personal-dot-private","mnebydns-personal-dot-private-previous-20261117"},
+"eunoia157":{"eunoia-backend-1","eunoia-mail-1","eunoia-qdrant-1"}}
+
 def parse_time(v):
     require(isinstance(v,str) and v.endswith("Z"),"UTC gate time required")
     return dt.datetime.fromisoformat(v.replace("Z","+00:00"))
@@ -41,6 +52,7 @@ def gate_check(name,path):
     now=dt.datetime.now(dt.timezone.utc);age=(now-parse_time(g["quiesced_at"])).total_seconds()
     require(-30<=age<=900,"stale or future quiesce gate")
     require(isinstance(g["stopped_systemd"],list) and isinstance(g["stopped_docker"],list) and 1<=len(g["stopped_systemd"])+len(g["stopped_docker"])<=100,"explicit stopped writer inventory required")
+    require(REQUIRED_SYSTEMD[name].issubset(set(g["stopped_systemd"])) and REQUIRED_DOCKER[name].issubset(set(g["stopped_docker"])),"full-host final gate omits known active writer")
     for u in g["stopped_systemd"]:
         require(isinstance(u,str) and SAFE_WRITER.fullmatch(u) and u.endswith(".service"),"invalid service name")
         r=subprocess.run(["/usr/bin/systemctl","is-active",u],capture_output=True,text=True,timeout=10)
@@ -49,9 +61,22 @@ def gate_check(name,path):
         require(isinstance(c,str) and SAFE_WRITER.fullmatch(c),"invalid container name")
         require(call(["/usr/bin/docker","inspect","--format","{{.State.Running}}",c]).strip()=="false","listed container writer still active")
     return g
+def extra_mail_mounts(name):
+    if name!="eunoia157":return []
+    result=[]
+    mounts=json.loads(call(["/usr/bin/docker","inspect","--format","{{json .Mounts}}","eunoia-mail-1"]))
+    allowed={"/etc/postfix":"mail-config-reference","/var/spool/postfix":"mail-queue-quarantine"}
+    for m in mounts:
+        if m.get("Destination") not in allowed:continue
+        source=m.get("Source","")
+        require(m.get("Type")=="volume" and m.get("Driver")=="local" and re.fullmatch(r"/var/lib/docker/volumes/[A-Za-z0-9_.-]+/_data",source),"unexpected mail mount")
+        result.append((source,"1970-01-01T00:00:00Z",allowed[m["Destination"]]))
+    return result
+def service_reference_scopes(name):
+    return [("/etc/systemd/system/"+u,"1970-01-01T00:00:00Z","legacy-unit-config-reference") for u in sorted(REQUIRED_SYSTEMD[name])]
 def selected_files(name):
     inventory={};links=[];scopes=[];hash_bytes=0;excluded=0
-    for path,since,kind in BASELINES[name]:
+    for path,since,kind in BASELINES[name]+extra_mail_mounts(name)+service_reference_scopes(name):
         root=Path(path);cut=parse_time(since).timestamp()
         if not root.exists() or root.is_symlink():
             scopes.append({"path":path,"baseline":since,"kind":kind,"present":False});continue
