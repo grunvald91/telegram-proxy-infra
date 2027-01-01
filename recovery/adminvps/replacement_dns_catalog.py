@@ -93,7 +93,7 @@ tls://.:8853 {{
     nginx=nginx.replace(oldpid,"/run/mnebyvpn-"+node+"-sni-canary.pid").replace("$fi_upstream","$replacement_upstream")
     require("listen 127.0.0.1:14443;" in nginx and "default \"\";" in nginx and
             "listen 0.0.0.0" not in nginx,"Candidate SNI must stay loopback and default deny")
-    contents={"catalog.json":shared.canonical_json(catalog),"Corefile":core.encode("ascii"),
+    contents={"review.json":shared.canonical_json(review),"catalog.json":shared.canonical_json(catalog),"Corefile":core.encode("ascii"),
               "nginx.conf":nginx.encode("ascii")}
     manifest={"schema_version":1,"node_id":node,"stage_hostname":target["stage_hostname"],
               "catalog_sha256":review["catalog_sha256"],"source_repository":review["source_repository"],

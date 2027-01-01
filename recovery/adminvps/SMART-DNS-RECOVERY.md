@@ -55,3 +55,14 @@ authenticated private tunnel and controller worker must exist before runtime
 activation; it is not installed or started by this module. The signed private
 release must independently bind the descriptor digest. No public DNS listener,
 customer data export or production change is made here.
+
+The `dns-candidate` workflow also produces a source-only private runtime
+bundle and two exact, inactive systemd units. The entrypoint regenerates
+Corefile and SNI configuration from the reviewed catalog, compares every
+artifact byte, verifies the signed private release and enrolled keypair,
+certificate, current signed snapshot/highwater and pinned meter descriptor
+before starting the localhost TLS server. No public listener is created.
+Install only from a separately reviewed bundle checksum on the new node;
+snapshot publication, the dedicated authenticated controller forwarding,
+certificate/key transfer and public activation remain explicit operator
+steps. The controller Unix frame handler is available in app PR #310.

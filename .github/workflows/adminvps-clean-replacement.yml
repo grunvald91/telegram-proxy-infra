@@ -353,9 +353,12 @@ jobs:
             *) exit 2 ;;
           esac
           python3 recovery/adminvps/replacement_dns_catalog.py --target "$target" --review "$review" --source-checkout "$checkout" --output "$RUNNER_TEMP/dns-candidate"
+          python3 recovery/adminvps/replacement_dns_bundle.py --target "$target" --output "$RUNNER_TEMP/dns-runtime"
       - uses: actions/upload-artifact@v4
         with:
           name: replacement-private-dns-candidate-${{ inputs.node_id }}
-          path: ${{ runner.temp }}/dns-candidate/
+          path: |
+            ${{ runner.temp }}/dns-candidate/
+            ${{ runner.temp }}/dns-runtime/
           if-no-files-found: error
           retention-days: 1
