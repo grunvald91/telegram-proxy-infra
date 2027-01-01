@@ -1,0 +1,79 @@
+name: MNEBYVPN owner migration notice 2027-01-01
+on:
+  push:
+    branches: [ops/notice-migration-20270101]
+    paths: [.github/workflows/mnebyvpn-owner-notice-send-20270101.yml]
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-owner-migration-notice-20270101
+  cancel-in-progress: false
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send owner-authorized single service notice
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || { sudo apt-get -qq update; sudo apt-get -qq install sshpass; }
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o ConnectTimeout=20 root@188.120.254.223 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          dir=/var/lib/mnebyvpn-owner-notices
+          install -d -m 700 "$dir"
+          exec 9>"$dir/migration-20270101.lock"
+          flock -n 9 || { echo 'NOTICE_LOCKED'; exit 2; }
+          marker="$dir/migration-20270101.started"
+          test ! -e "$marker" || { echo 'NOTICE_ALREADY_STARTED_NO_RETRY'; exit 2; }
+          # Claim the one-shot campaign before contacting any recipient so interrupted
+          # jobs cannot repeat messages even when Telegram delivery is ambiguous.
+          date -u +%FT%TZ > "$marker"
+          sync "$marker"
+          docker exec -i mnebyvpn-purchase-notices node --input-type=module <<'JS'
+          import {Pool} from 'pg';
+          import {setTimeout as wait} from 'node:timers/promises';
+          const token=process.env.TELEGRAM_TOKEN_BOT;
+          const pool=new Pool({connectionString:process.env.DATABASE_URL,max:1,connectionTimeoutMillis:5000});
+          const stats={audited:0,attempted:0,sent:0,blocked:0,rejected:0,uncertain:0};
+          async function call(method,data){
+            const r=await fetch('https://api.telegram.org/bot'+token+'/'+method,{
+              method:'POST',headers:{'content-type':'application/json'},
+              body:JSON.stringify(data),signal:AbortSignal.timeout(15000)
+            });
+            return {status:r.status,payload:await r.json()};
+          }
+          try {
+            if(process.env.MNEBYVPN_ENV!=='production' || !token || !process.env.DATABASE_URL) throw Error();
+            const me=await call('getMe',{});
+            if(me.status!==200 || !me.payload.ok || !me.payload.result?.is_bot ||
+               me.payload.result.username.toLowerCase()!=='mnebyvpn_bot') throw Error();
+            const r=await pool.query("SELECT DISTINCT telegram_user_id::text AS chat_id FROM accounts WHERE telegram_user_id > 0 ORDER BY 1");
+            const ids=r.rows.map(row=>row.chat_id);
+            stats.audited=ids.length;
+            if(ids.length!==5 || new Set(ids).size!==ids.length || ids.some(id=>!/^[1-9][0-9]{0,18}$/.test(id))) throw Error();
+            const message='⚠️ Важное уведомление MNEBYVPN\n\nВ течение ближайших двух дней возможны кратковременные перебои в работе VPN, Smart DNS и Telegram Proxy в связи с переносом сервисов на новые серверы. Постараемся свести перерывы к минимуму. Спасибо за понимание!';
+            for(const id of ids){
+              stats.attempted++;
+              try{
+                const res=await call('sendMessage',{chat_id:id,text:message});
+                if(res.status===200 && res.payload.ok===true && res.payload.result?.message_id) stats.sent++;
+                else if(res.status===403 && res.payload.ok===false) stats.blocked++;
+                else if(res.status>=400 && res.status<500 && res.payload.ok===false) stats.rejected++;
+                else stats.uncertain++;
+                if(res.status===429) await wait(Math.min(60000,Math.max(1000,(Number(res.payload.parameters?.retry_after)||1)*1000)));
+              } catch {stats.uncertain++;}
+              await wait(1100);
+            }
+            console.log('verified_bot=@mnebyvpn_bot');
+            console.log('NOTICE_RESULT '+JSON.stringify(stats));
+            if(stats.sent+stats.blocked+stats.rejected+stats.uncertain!==stats.audited) process.exitCode=1;
+          } catch {console.log('NOTICE_ABORTED '+JSON.stringify(stats));process.exitCode=1;}
+          finally {await pool.end();}
+          JS
+          date -u +%FT%TZ > "$dir/migration-20270101.finished"
+          REMOTE
