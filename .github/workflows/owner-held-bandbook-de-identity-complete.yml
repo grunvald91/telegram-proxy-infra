@@ -1,0 +1,30 @@
+name: Complete held DE separate relay configuration, no activation
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/planeta-public.json']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          rel=ops/held-bandbook-relay
+          python3 - "$rel" <<'PY'
+          import json,base64,sys,pathlib
+          p=pathlib.Path(sys.argv[1]);g=json.loads((p/'planeta-public.json').read_text())
+          assert g['side']=='planeta' and g['held'] is True and g['activation'] is False
+          for name,k in [('planeta.public.pem','public_exchange_b64'),('planeta.ca.pem','public_ca_b64')]:
+              b=base64.b64decode(g[k],validate=True)
+              assert len(b)<16384 and b.startswith(b'-----BEGIN ')
+              (p/name).write_bytes(b)
+          PY
+          tar -C "$rel" -cf - prepare-bandbook-relay-held-identity.py render-bandbook-frp-held.py de-node-private-rpc-reviewed.py bandbook-relay-synthetic-fixtures.py verify-bandbook-relay-synthetic.py planeta.public.pem planeta.ca.pem |           sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'set -eu; umask 077; d=/root/planeta-de-bandbook-relay-held-20270101; test -d "$d"; tar -C "$d" -xf -; python3 "$d/prepare-bandbook-relay-held-identity.py" --side de --complete --peer-pub "$d/planeta.public.pem" --peer-ca "$d/planeta.ca.pem" --renderer "$d/render-bandbook-frp-held.py"'
