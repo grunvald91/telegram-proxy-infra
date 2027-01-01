@@ -161,6 +161,7 @@ async def charge_one_question(
     resolver: Resolver | None,
     chargeable: Callable[[bytes], bool] | None = None,
     meter_policy: Callable[[str], Awaitable[str | None]] | None = None,
+    hostname_digest_fn: Callable[[str], str] = hostname_digest,
 ) -> bytes:
     """Refuse unauthorized/over-quota queries BEFORE opening any upstream.
 
@@ -172,7 +173,7 @@ async def charge_one_question(
     if authorizer is None or meter is None or resolver is None:
         raise MeteredDnsError("Missing required query authorization or meter")
     try:
-        token_sha256 = hostname_digest(hostname)
+        token_sha256 = hostname_digest_fn(hostname)
     except ValueError as exc:
         raise MeteredDnsError("Unsupported FI DNS hostname") from exc
     mode = None
@@ -261,6 +262,7 @@ async def serve_one_tls_stream(
     meter: QueryMeter | None, resolver: Resolver | None,
     chargeable: Callable[[bytes], bool] | None = None,
     meter_policy: Callable[[str], Awaitable[str | None]] | None = None,
+    hostname_digest_fn: Callable[[str], str] = hostname_digest,
 ) -> None:
     """Sequential RFC7858 two-byte framed questions on an authenticated TLS stream.
 
@@ -283,6 +285,7 @@ async def serve_one_tls_stream(
             answer = await charge_one_question(
                 hostname, request, authorizer=authorizer,
                 meter=meter, resolver=resolver, chargeable=chargeable, meter_policy=meter_policy,
+                hostname_digest_fn=hostname_digest_fn,
             )
             writer.write(struct.pack("!H", len(answer)) + answer)
             await asyncio.wait_for(writer.drain(), timeout=WRITE_TIMEOUT_SECONDS)
@@ -301,9 +304,9 @@ async def serve_one_tls_stream(
 class LoopbackTlsResolver:
     """Verified FI CoreDNS origin; never routes plaintext outside localhost."""
 
-    def __init__(self, tls_hostname: str, port: int = 8853):
+    def __init__(self, tls_hostname: str, port: int = 8853, *, hostname_digest_fn=hostname_digest):
         # Same regional certificate as the client; require genuine FI SAN.
-        hostname_digest(tls_hostname)
+        hostname_digest_fn(tls_hostname)
         if not isinstance(port, int) or not 1024 <= port <= 65535:
             raise MeteredDnsError("Unapproved origin port")
         self.hostname = tls_hostname

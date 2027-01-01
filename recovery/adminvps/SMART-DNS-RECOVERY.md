@@ -22,3 +22,22 @@ A reviewed, complete normalized data-only JSON `{"exact":[...],"families":[...]}
 Prepare a separately reviewed `targets/<node>.dns-review.json` exactly: `schema_version:1`, `node_id`, `stage_hostname`, `source_repository` (one of the two owner GitHub repos), `source_commit` (exact reviewed 40-char SHA), `source_path` (normalized file under `data/*.json`), `catalog_sha256` (SHA256 of the canonical sorted compact JSON followed by LF, identical to shared policy sync canonical encoding), `approved_complete_catalog:true`, `subscriber_publication_allowed:false`. Source must be an ancestor of the trusted checkout; no working-tree or arbitrary local file is accepted. If the catalog is added to app repo after the pinned source commit, the app source lock and reviewed checkout must also be updated deliberately; an infra data-only commit in approved main is simpler.
 
 Dispatch manual `dns-candidate` phase (requires no SSH or host credentials). It reads the exact Git object, verifies the complete catalog/hash/route grammar and target, and derives both loopback CoreDNS and default-deny loopback SNI candidate from the same route set, preserving A/AAAA/CNAME/HTTPS/SVCB handling and substituting the new reviewed node IP only in the generated synthetic A answer. The artifact has exact hashes and no executable or key material. It cannot be deployed publicly or considered a working personal DoT service. Real fresh wildcard TLS, generic signed node/country snapshot and metering controller integration, guarded SNI destination-IP enforcement, and external TLS/DNS/HTTPS/billing/revocation are remaining gates. Nothing from a compromised server is introduced.
+
+### Country-bound private per-user runtime
+
+The replacement snapshot verifier now uses the existing signed snapshot
+transcript with the actual replacement node/country; reuses strict bounds,
+signature, freshness and durable high-water fencing. Legacy bearer identity
+stays unchanged: FI uses label.fi.mnebyvpn.site with country digest, DE uses
+label.dns.mnebyvpn.site with legacy SHA256 label digest. A separate signed
+private runtime review binds the exact node/controller, catalog, fresh wildcard
+certificate and meter transport, and a local disable marker closes access.
+The private true-TLS-SNI runtime binds only 127.0.0.1, checks that review and
+certificate, then reuses the existing per-question authorization, trial/paid
+accounting and answer verification with an explicit country digest callback;
+the original FI default remains unchanged. Offline fixtures verify both
+countries, real Ed25519 signatures, expiry/gate closure and per-question meter
+digest. Remaining: authenticated generic controller meter transport on the real
+replacement, fresh TLS and private origin service wiring, guarded public
+ingress and actual Android/HTTPS/DNS/billing/revoke E2E. No public service or
+subscriber credentials have been activated.
