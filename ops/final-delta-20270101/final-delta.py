@@ -27,6 +27,7 @@ BASELINES={
 "ru188":[("/etc/mnebydns","2027-01-01T12:01:05Z","dns"),("/etc/telemt","2027-01-01T12:01:05Z","config"),("/etc/mnebyvpn","2027-01-01T12:01:05Z","config"),("/etc/wireguard","2027-01-01T12:01:05Z","config"),("/etc/amneziawg","2027-01-01T12:01:05Z","config"),("/etc/nginx","2027-01-01T12:01:05Z","config"),("/etc/letsencrypt","2027-01-01T12:01:05Z","config"),("/var/lib/mnebyvpn","2027-01-01T12:01:05Z","state"),("/var/lib/mnebyvpn-nodekit","2027-01-01T12:01:05Z","state"),("/opt/mnebyvpn/.env","2027-01-01T12:01:05Z","config"),("/opt/mtproto/config.toml","2027-01-01T12:01:05Z","config"),("/opt/mtproto-canary","2027-01-01T12:01:05Z","config")],
 "eunoia157":[("/opt/eunoia/.env.production","2027-01-01T06:28:14Z","config"),("/opt/eunoia/.env","2027-01-01T06:28:14Z","config"),("/opt/eunoia/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/data","2027-01-01T06:28:14Z","data"),("/opt/eunoia/psiholog-v-karmane/.env","2027-01-01T06:28:14Z","config"),("/var/lib/docker/volumes/eunoia_uploads_data/_data","2027-01-01T06:28:14Z","data"),("/var/lib/docker/volumes/eunoia_qdrant_data/_data","2027-01-01T06:28:14Z","qdrant"),("/var/lib/docker/volumes/eunoia_dkim_keys/_data","2027-01-01T06:28:14Z","config"),("/srv/dsh-agent/state","2027-01-01T12:41:44Z","state"),("/srv/dsh-agent/config","2027-01-01T12:41:44Z","config")]}
 EXTRA_BASELINES={"servgo155":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/id-bot/stats.db","1970-01-01T00:00:00Z","legacy-state"],["/root/mlm_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mlm_bot/.env.production","1970-01-01T00:00:00Z","legacy-config"],["/etc/booking-web-api/mnebyvpn-mail.env","1970-01-01T00:00:00Z","config"],["/etc/servgo-mail-push.env","1970-01-01T00:00:00Z","config"],["/etc/nginx/.htpasswd-growth-studio","1970-01-01T00:00:00Z","config"]],"ru188":[["/opt/bandsongbook-sync/sync.db","1970-01-01T00:00:00Z","legacy-state"],["/opt/bandsongbook-sync/.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/etc/flight-bot/airlabs.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/flight_bot/private_cache/discovery.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/flight_bot/data","1970-01-01T00:00:00Z","legacy-state"],["/opt/mishkin-krd-bot/settings.env","1970-01-01T00:00:00Z","legacy-config"],["/opt/mishkin-krd-bot/data/bot.sqlite3","1970-01-01T00:00:00Z","legacy-state"],["/opt/wb-ozon-avito-bot/.env","1970-01-01T00:00:00Z","legacy-config"],["/root/mnebyvpn-controller/config/awg-delivery.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-meter.env","1970-01-01T00:00:00Z","config"],["/root/mnebyvpn-controller/config/fi-dns-publisher.env","1970-01-01T00:00:00Z","config"]],"eunoia157":[["/srv/dsh-agent/.dsh/.env","1970-01-01T00:00:00Z","config"]]}
+EXTRA_BASELINES["ru188"].extend([["/etc/flight-bot-profile.key","1970-01-01T00:00:00Z","legacy-config"],["/opt/mnebyvpn/bot/provisioner.key","1970-01-01T00:00:00Z","config"]])
 for source,extra in EXTRA_BASELINES.items():BASELINES[source]=extra+BASELINES[source]
 CODE_EXT={".sh",".bash",".zsh",".py",".pyc",".js",".mjs",".cjs",".ts",".tsx",".jsx",".php",".rb",".pl",".go",".rs",".c",".h",".cpp",".java",".class",".jar",".dll",".so",".dylib",".exe",".msi",".bat",".cmd",".ps1",".wasm"}
 MAX_HASH_BYTES=4*1024**3
@@ -35,7 +36,7 @@ MAX_DB_BYTES=512*1024**2
 SAFE_WRITER=re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,100}")
 REQUIRED_SYSTEMD={
 "servgo155":{"bandsongbook-sync.service","booking-bot-relay89.service","booking-bot.service","booking-web-api.service","cityservice_start_bot.service","dovecot.service","id-bot.service","mlm_bot.service","postfix@-.service","servgo-mail-worker.service","servgo-promo-web.service"},
-"ru188":{"bandsongbook-sync.service","dating_bot.service","flight-bot.service","flight-passenger-web.service","mishkin-krd-bot.service","mnebyvpn-awg-delivery.service","mnebyvpn-by-de-dns-meter.service","mnebyvpn-fi-dns-meter.service","mnebyvpn-fi-dns-publisher.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service","wb-ozon-avito-bot.service"},
+"ru188":{"bandsongbook-sync.service","dating_bot.service","flight-bot.service","flight-passenger-web.service","mnebyvpn-awg-delivery.service","mnebyvpn-by-de-dns-meter.service","mnebyvpn-fi-dns-meter.service","mnebyvpn-fi-dns-publisher.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service","wb-ozon-avito-bot.service"},
 "eunoia157":{"dsh-superagent.service"}}
 REQUIRED_DOCKER={
 "servgo155":{"ai-growth-os-api-1","ai-growth-os-telegram-1","ai-growth-os-worker-1","elitlesbot_app","sushef-bot-1"},
@@ -60,6 +61,9 @@ def gate_check(name,path):
     for c in g["stopped_docker"]:
         require(isinstance(c,str) and SAFE_WRITER.fullmatch(c),"invalid container name")
         require(call(["/usr/bin/docker","inspect","--format","{{.State.Running}}",c]).strip()=="false","listed container writer still active")
+    if name=="ru188":
+        r=subprocess.run(["/usr/bin/systemctl","is-active","mishkin-krd-bot.service"],capture_output=True,text=True,timeout=10)
+        require(r.stdout.strip() in {"inactive","unknown"},"retired Mishkin service unexpectedly active")
     return g
 def extra_mail_mounts(name):
     if name!="eunoia157":return []
