@@ -1,0 +1,46 @@
+name: Audit active issued link transport dependencies by aggregate only
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-active-link-routes-aggregate.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@188.120.254.223 'python3 -' <<'PY'
+          import json,re,subprocess
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,text=True).strip()
+          ins=json.loads(sh('docker','inspect','mnebyvpn-stage-postgres'))[0]
+          env=dict(x.split('=',1) for x in ins['Config']['Env'] if '=' in x)
+          user=env.get('POSTGRES_USER','postgres'); db=env.get('POSTGRES_DB','mnebyvpn_stage')
+          assert re.fullmatch(r'[A-Za-z0-9_]+',user) and re.fullmatch(r'[A-Za-z0-9_]+',db)
+          def query(label,sql):
+              cmd=['docker','exec','mnebyvpn-stage-postgres','psql','-X','-v','ON_ERROR_STOP=1','-U',user,'-d',db,'-At','-c','BEGIN READ ONLY; '+sql+'; COMMIT;']
+              r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=20)
+              if r.returncode:print(json.dumps({'query':label,'metadata_query_failed':True}));return
+              rows=[json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+              print(json.dumps({'query':label,'aggregate':rows,'no_ids_or_tokens':True}))
+          query('link_counts',"""SELECT json_build_object('links',count(*),'account_count',count(distinct e.account_id),'entitlement_count',count(distinct e.id)) FROM vpn_subscription_links l JOIN entitlements e ON e.id=l.entitlement_id JOIN provisioning_state p ON p.entitlement_id=e.id AND p.adapter='vpn' AND p.applied_revision=e.revision WHERE l.revoked_at IS NULL AND e.product='vpn' AND e.state='ACTIVE' AND e.expires_at>now()""")
+          query('additional_nodes',"""SELECT json_build_object('endpoint_kind',CASE WHEN n.endpoint_host ~ '^188\\.120\\.254\\.223$' THEN 'old_ru_literal' WHEN n.endpoint_host IN ('cdn.servgo.ru','fi.mnebyvpn.site','de.mnebyvpn.site','mnebyvpn.site','mnebvpn.site') THEN n.endpoint_host ELSE 'other_domain_or_literal' END,'port',n.endpoint_port,'node_state',n.state,'active_link_entitlements',count(distinct e.id)) FROM vpn_additional_nodes n LEFT JOIN vpn_additional_node_receipts r ON r.node_id=n.node_id LEFT JOIN entitlements e ON e.id=r.entitlement_id AND e.product='vpn' AND e.state='ACTIVE' AND e.expires_at>now() AND EXISTS(SELECT 1 FROM vpn_subscription_links l WHERE l.entitlement_id=e.id AND l.revoked_at IS NULL) GROUP BY 1,n.endpoint_host,n.endpoint_port,n.state""".replace(' GROUP BY 1,n.endpoint_host,n.endpoint_port,n.state',' GROUP BY n.endpoint_host,n.endpoint_port,n.state'))
+          query('awg_pools',"""SELECT json_build_object('endpoint_kind',CASE WHEN p.endpoint_host='188.120.254.223' THEN 'old_ru_literal' WHEN p.endpoint_host IN ('fi.mnebyvpn.site','de.mnebyvpn.site') THEN p.endpoint_host ELSE 'other_domain_or_literal' END,'port',p.listen_port,'pool_state',p.state,'applied_active_entitlements',count(distinct e.id) FILTER(WHERE a.state='applied' AND a.expires_at>now())) FROM vpn_awg_node_pools p LEFT JOIN vpn_awg_peer_allocations a ON a.node_id=p.node_id LEFT JOIN entitlements e ON e.id=a.entitlement_id AND e.product='vpn' AND e.state='ACTIVE' AND e.expires_at>now() GROUP BY p.endpoint_host,p.listen_port,p.state""")
+          query('dns_credentials',"""SELECT json_build_object('entitlement_state',state,'count',count(*)) FROM entitlements WHERE product='smart_dns' GROUP BY state""")
+          query('telemt_bonus',"""SELECT json_build_object('credential_state',t.state,'active_entitlement',e.state='ACTIVE' AND e.expires_at>now(),'count',count(*)) FROM dns_mtproxy_bonus_credentials t JOIN entitlements e ON e.id=t.entitlement_id GROUP BY t.state,e.state='ACTIVE' AND e.expires_at>now()""")
+          query('regional_tables',"""SELECT json_build_object('table',table_name,'columns',array_agg(column_name ORDER BY ordinal_position)) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('owner_dns_links','regional_dns_credentials','fi_dns_credentials','vpn_awg_device_requests') GROUP BY table_name""")
+          for p in ['mnebyvpn-bot-info','mnebyvpn-dns-mtproxy-bonus-worker','mnebyvpn-vpn-worker']:
+              d=json.loads(sh('docker','inspect',p))[0]
+              e=dict(x.split('=',1) for x in d['Config']['Env'] if '=' in x)
+              meta={}
+              for k,v in e.items():
+                  if ('HOST' in k or 'PORT' in k or 'PUBLIC_BASE' in k) and any(t in k for t in ('MT_PROXY','MTPROXY','TELEMT','SMART_DNS','DNS','VPN')) and len(v)<120:
+                      if re.fullmatch(r'\d{1,5}',v):meta[k]=v
+                      elif re.fullmatch(r'[a-zA-Z0-9.-]+',v):meta[k]=v if v in ('188.120.254.223','89.125.90.101','cdn.servgo.ru','fi.mnebyvpn.site','de.mnebyvpn.site','mnebyvpn.site','mnebvpn.site','127.0.0.1') else 'other-host-redacted'
+              print(json.dumps({'container':p,'approved_advertised_endpoint_metadata':meta}))
+          PY
