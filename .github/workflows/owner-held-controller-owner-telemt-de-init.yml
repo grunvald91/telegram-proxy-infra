@@ -1,0 +1,22 @@
+name: Stage exact controller owner Telemt DE proxy with encrypted separate fresh key
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-controller-owner-telemt-de-init.yml']
+permissions: {contents: read}
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 -m py_compile ops/held-bandbook-relay/extend-controller-owner-telemt-held.py
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          d=/root/planeta-de-frp-production-held-20270101
+          printf '%s' 'LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUE0RytuMTJkcWJLRjJlV3IwMlBGdgpDTXdhMlZSK0ZCdVJZS3JtWXZOeG4xUGdhVUlic1hiWGp2TTBjNkhvbFJiTW9tL2RBYlpJUnZuc08rajhLVEw2ClR3a1hkNkovZXBhK3dmKzgrL1BFbXpRYXN3Ym5VVWUxekxNRXZnQ25qZG15bTB3M3Q3UzNZR01xVThlY3pXd0oKTXZGOEJBQjZTV2RhZU5lM3B4YXFLUHgrd0RYdjZreTNsU2h6KzlNRC9zNzU5Z2NKL2FTYndEZm1ZendvQXI2YQo2bnd4c1l0WVpnWmNFd2VtRFBTUzIxL3FicWsvMll0MmhCNkNNcWJaM3dsbmR3WWw3ZWJCeVFVd0Jxc2tsWENICm5GYWVTNDJNRExLWTgwZ1Y4dHZENmF3dGxEc0xJQlM1ZVpsdG1saStOQnpBbGVla05iL241ZWxjdDVYUFdEUloKUVFJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==' | base64 -d | sshpass -e ssh "${opts[@]}" root@89.125.90.101 "umask 077; set -C; cat >$d/owner-telemt-planeta-public.pem"
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 "python3 - $d --side de --mode de-init --peer-public $d/owner-telemt-planeta-public.pem" < ops/held-bandbook-relay/extend-controller-owner-telemt-held.py
