@@ -1,0 +1,59 @@
+name: DE89 current subscription gateway metadata read-only
+on:
+  push:
+    branches: [ops/planeta-de-subscription-route-readonly-20270101]
+    paths: ['.github/workflows/owner-de89-subscription-route-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned read-only DE89 route and listener metadata
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import json,re,subprocess
+          p=subprocess.run(['nginx','-T'],capture_output=True,text=True,timeout=10)
+          assert p.returncode==0
+          found=[];filename='';rows=p.stdout.splitlines()
+          patterns={'/sub':'/sub/','/install':'/install/','/vpn-install.js':'/vpn-install.js','/mnebyvpn-telegram/webhook':'/mnebyvpn-telegram/webhook'}
+          for i,line in enumerate(rows):
+              if line.startswith('# configuration file '):filename=line.removeprefix('# configuration file ').removesuffix(':')
+              if not re.fullmatch(r'/etc/nginx/[A-Za-z0-9_./-]{1,250}',filename):continue
+              if not re.match(r'^\s*location\s+',line):continue
+              for label,needle in patterns.items():
+                  if needle not in line:continue
+                  route=None
+                  for nxt in rows[i:min(i+45,len(rows))]:
+                      if nxt!=line and (re.match(r'^\s*location\s+',nxt) or nxt.startswith('# configuration file ')):break
+                      match=re.match(r'^\s*proxy_pass\s+(https?://(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5})(?:/[^\s;]*)?\s*;',nxt)
+                      if match:
+                          route=match.group(1);break
+                      if re.match(r'^\s*proxy_pass\s+',nxt):
+                          route='non_literal_or_sensitive_omitted';break
+                  found.append({'file':filename,'location':label,'upstream':route})
+          print(json.dumps({'routes':found,'nginx_syntax_ok':True,'no_changes':True}))
+          p=subprocess.run(['ss','-H','-ltn'],capture_output=True,text=True,timeout=8)
+          ports={8443,8792,8794,18794}
+          listeners=[]
+          for row in p.stdout.splitlines():
+              parts=row.split()
+              if len(parts)<4:continue
+              local=parts[3]
+              if re.fullmatch(r'(?:[0-9.]+|\[::\]|\*):[0-9]+',local) and int(local.rsplit(':',1)[1]) in ports:listeners.append(local)
+          print(json.dumps({'selected_listeners':listeners,'no_changes':True}))
+          PY
