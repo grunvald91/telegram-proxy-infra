@@ -1,0 +1,138 @@
+name: Clean replacement node (GitHub source only)
+"on":
+  pull_request:
+    paths: ['recovery/adminvps/**', 'nodekit/**', '.github/workflows/adminvps-clean-replacement.yml']
+  workflow_dispatch:
+    inputs:
+      node_id:
+        description: Approved replacement node ID (committed recovery/adminvps/targets JSON)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: clean-replacement-${{ inputs.node_id || github.ref }}
+  cancel-in-progress: false
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          persist-credentials: false
+      - name: Verify pinned GitHub source manifest
+        run: |
+          set -Eeuo pipefail
+          python3 recovery/adminvps/verify_sources.py --lock recovery/adminvps/source-lock.json --infra . --app app-source > "$RUNNER_TEMP/recovery-source-manifest.json"
+          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print("VERIFIED_GITHUB_SOURCE_PATHS="+str(sum(len(v) for p in x["files"].values() for v in p.values())))' "$RUNNER_TEMP/recovery-source-manifest.json"
+      - name: Verify clean-stage contract and build latest FI customer runtime from Git
+        run: |
+          set -Eeuo pipefail
+          python3 -m unittest discover -s recovery/adminvps/tests -v
+          python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
+          PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_dns_customer_policy.py' -v
+  stage:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: adminvps-clean-recovery
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.4'
+          check-latest: false
+      - name: Verify reviewed replacement identity before contacting target
+        env:
+          SSH_KEY: ${{ secrets.RECOVERY_SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RECOVERY_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --mode plan >/dev/null
+          python3 - "$target" <<'PY'
+          import json,os,pathlib,sys
+          obj=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert obj['node_id']==os.environ['NODE_ID']
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              print('TARGET_IP='+obj['ssh_ipv4'],file=f)
+              print('TARGET_FP='+obj['host_key_fingerprint'],file=f)
+          PY
+          TARGET_IP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh_ipv4"])' "$target")
+          TARGET_FP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host_key_fingerprint"])' "$target")
+          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/recovery-key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/recovery-known-hosts"
+          # Only one exact address plus plain Ed25519 key, independently compared
+          # with provider-console fingerprint recorded in the reviewed inventory.
+          [[ $(wc -l < "$RUNNER_TEMP/recovery-known-hosts") -eq 1 ]]
+          read -r host algorithm key trailing < "$RUNNER_TEMP/recovery-known-hosts"
+          [[ "$host" == "$TARGET_IP" && "$algorithm" == ssh-ed25519 && "$key" =~ ^[A-Za-z0-9+/]+=*$ && -z "${trailing:-}" ]]
+          [[ $(ssh-keygen -lf "$RUNNER_TEMP/recovery-known-hosts" -E sha256 | awk '{print $2}') == "$TARGET_FP" ]]
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/recovery-key" >/dev/null
+      - name: Build exactly the reviewed upstream AWG versions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/recovery-build" "$RUNNER_TEMP/recovery-bundle"
+          cd "$RUNNER_TEMP/recovery-build"
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-go.git userspace
+          git -C userspace checkout -q --detach 08fe3d33bbb116be09a6183d02609311b8b0c9e8
+          [[ $(git -C userspace rev-parse HEAD) == 08fe3d33bbb116be09a6183d02609311b8b0c9e8 ]]
+          (cd userspace && GOTOOLCHAIN=local go build -trimpath -o "$RUNNER_TEMP/recovery-bundle/amneziawg-go" .)
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-tools.git tools
+          git -C tools checkout -q --detach ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+          [[ $(git -C tools rev-parse HEAD) == ee0f0a9aa34ff0a0da4b3433b9512781cfe02843 ]]
+          make -s -C tools/src
+          install -m 0755 tools/src/wg "$RUNNER_TEMP/recovery-bundle/awg"
+          install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/recovery-bundle/awg-quick"
+      - name: Send verified GitHub sources only to the new pinned node
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-bundle"
+          python3 - "$bundle" <<'PY'
+          import hashlib,json,pathlib,shutil,sys
+          sys.path.insert(0,'recovery/adminvps')
+          import clean_stage as c
+          dest=pathlib.Path(sys.argv[1]); manifest={}
+          for name in c.STAGE_FILES:
+              source=pathlib.Path('nodekit')/name
+              assert source.is_file() and not source.is_symlink()
+              shutil.copyfile(source,dest/name)
+          for name in c.STAGE_FILES+c.AWG_NAMES:
+              manifest[name]=c.sha(dest/name)
+          (dest/'manifest.json').write_text(json.dumps(manifest,sort_keys=True))
+          shutil.copyfile('recovery/adminvps/clean_stage.py',dest/'clean_stage.py')
+          PY
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          [[ $(ssh "${opts[@]}" "root@$TARGET_IP" 'uname -m') == x86_64 ]]
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-stage.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-stage\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/clean_stage.py' --target '$remote/target.json' --bundle '$remote' --manifest '$remote/manifest.json' --mode stage"
+          echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
+          echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - name: Remove ephemeral runner credentials
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/recovery-key" "$RUNNER_TEMP/recovery-known-hosts"

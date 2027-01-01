@@ -1,6 +1,6 @@
 # AdminVPS: clean rebuild after root access (17 December 2026)
 
-**Draft. Not an install approval. Neither server is changed by these files.** Reviewed source: `248ea44984b75bf2c01c593d1ff84ae50d9f1cf9`. Recover Finland first; do not touch Germany until Finland is externally verified and Arthur switches. Rebuild on a free replacement if offered; otherwise on the existing VPS only after an off-host evidence copy and a full rehearsal. The 72-hour FI provider snapshot is evidence, not a clean backup.
+**Draft. Not an install approval. Neither server is changed by these files.** See [current history and migration gates (2027-01-01)](HISTORY-20270101.md). The new `adminvps-clean-replacement.yml` can stage components on a separately reviewed clean VPS, without enrollment or publication; production adapters and external E2E remain required. Reviewed source: `248ea44984b75bf2c01c593d1ff84ae50d9f1cf9`. Recover Finland first; do not touch Germany until Finland is externally verified and Arthur switches. Rebuild on a free replacement if offered; otherwise on the existing VPS only after an off-host evidence copy and a full rehearsal. The 72-hour FI provider snapshot is evidence, not a clean backup.
 
 ## Acceptance criteria before technical design
 - VPN: owner can connect, existing subscribers can reconnect without repurchase, and an isolated test proves fresh issuance. Keep subscription identifiers, expiries, limits, and revocations. Prefer preserving the subscription URL; document exactly what users must refresh if protocol keys rotate.
