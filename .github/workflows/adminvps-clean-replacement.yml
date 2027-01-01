@@ -32,6 +32,9 @@ jobs:
           ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
           path: app-source
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
       - name: Verify pinned GitHub source manifest
         run: |
           set -Eeuo pipefail
@@ -41,6 +44,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 -m unittest discover -s recovery/adminvps/tests -v
+          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
