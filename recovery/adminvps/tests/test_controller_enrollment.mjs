@@ -18,7 +18,7 @@ const kp=()=>generateKeyPairSync('ed25519');
 function fixture(country='fi'){
   const node=kp(),controller=kp();const pub=k=>k.publicKey.export({type:'spki',format:'der'});
   const nodeId='rebuild-'+country+'-abc123',host=nodeId+'.mnebyvpn.site';
-  const target={schema_version:1,country,node_id:nodeId,ssh_ipv4:'8.8.4.4',stage_hostname:host,host_key_fingerprint:hostFingerprint,approved_for_staging:true,subscriber_publication_allowed:false};
+  const target={schema_version:1,country,node_id:nodeId,ssh_ipv4:'8.8.4.4',stage_hostname:host,host_key_fingerprint:hostFingerprint,awg_pool:'10.73.93.0/24',approved_for_staging:true,subscriber_publication_allowed:false};
   const trust={schema_version:1,node_id:nodeId,stage_hostname:host,node_public_sha256:digest(pub(node)),controller_public_spki:pub(controller).toString('base64'),controller_public_sha256:digest(pub(controller)),enrollment_ssh_public:'ssh-ed25519 '+sshKey.toString('base64'),enrollment_ssh_sha256:digest(sshKey),approved_for_enrollment_stage:true,subscriber_publication_allowed:false};
   const binding=targetTrust(target,trust);
   const config={nodeSpkiFile:'/node',knownHostsFile:'/known',sshIdentityFile:'/key'};

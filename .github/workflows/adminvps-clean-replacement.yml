@@ -78,7 +78,7 @@ jobs:
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
           [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
-          python3 recovery/adminvps/clean_stage.py --target "$target" --mode plan >/dev/null
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
           if [[ "$RECOVERY_PHASE" == enrollment ]]; then
             PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
           fi

@@ -32,7 +32,7 @@ class RecoveryError(ValueError):
 
 
 def validate_target(obj: dict) -> dict:
-    fields = {"schema_version", "country", "node_id", "ssh_ipv4", "stage_hostname", "host_key_fingerprint", "approved_for_staging", "subscriber_publication_allowed"}
+    fields = {"schema_version", "country", "node_id", "ssh_ipv4", "stage_hostname", "host_key_fingerprint", "awg_pool", "approved_for_staging", "subscriber_publication_allowed"}
     if type(obj) is not dict or set(obj) != fields or type(obj["schema_version"]) is not int or obj["schema_version"] != 1:
         raise RecoveryError("Unexpected target schema")
     node = obj["node_id"]
@@ -46,6 +46,12 @@ def validate_target(obj: dict) -> dict:
     addr = ipaddress.IPv4Address(ip)
     if str(addr) != ip or not addr.is_global or ip in PROTECTED:
         raise RecoveryError("Old production or nonpublic IP forbidden")
+    pool=obj["awg_pool"]
+    if not isinstance(pool,str):
+        raise RecoveryError("Reviewed replacement AWG pool required")
+    net=ipaddress.IPv4Network(pool, strict=True)
+    if str(net)!=pool or net.prefixlen!=24 or not net.subnet_of(ipaddress.IPv4Network("10.73.0.0/16")) or net.overlaps(ipaddress.IPv4Network("10.73.91.0/24")):
+        raise RecoveryError("Replacement AWG pool overlaps legacy or is outside reviewed range")
     fingerprint = obj["host_key_fingerprint"]
     if not isinstance(fingerprint, str) or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
         raise RecoveryError("Independently supplied Ed25519 host key fingerprint required")
@@ -58,6 +64,26 @@ def read_target(path: Path) -> dict:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
         raise RecoveryError("Invalid reviewed target file")
     return validate_target(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates))
+
+
+def validate_inventory(directory: Path, selected: Path):
+    if directory.is_symlink() or not directory.is_dir() or selected.parent.resolve() != directory.resolve():
+        raise RecoveryError("Selected target must belong to the reviewed inventory")
+    seen = {field: set() for field in ("node_id", "ssh_ipv4", "awg_pool", "stage_hostname", "host_key_fingerprint")}
+    found = False
+    for path in sorted(directory.glob("*.json")):
+        if path.name.endswith(".enrollment.json"):
+            continue
+        target = read_target(path)
+        if path.name != target["node_id"] + ".json":
+            raise RecoveryError("Target filename does not match node ID")
+        found |= path == selected
+        for field, values in seen.items():
+            if target[field] in values:
+                raise RecoveryError("Duplicate reviewed target " + field)
+            values.add(target[field])
+    if not found:
+        raise RecoveryError("Selected target missing from reviewed inventory")
 
 
 def no_duplicates(pairs):
@@ -104,7 +130,7 @@ def steps(target: dict, bundle: Path, spec_path: Path, hashes: dict) -> list[lis
     return [
         call("provision_node.py", "--source-dir", str(bundle), "--spec", str(spec_path)),
         call("amneziawg_artifacts.py", *base, "--bundle", str(bundle), *awg),
-        call("amneziawg_stage.py", *base, *awg),
+        call("amneziawg_stage.py", *base, *awg, "--replacement-pool", target["awg_pool"]),
         call("awg_lifecycle.py", *base, "--mode", "install"),
         call("install_awg_watchdog.py", *base),
         call("dns_proxy_stage.py", *base, "--external-ipv4", ip, "--dns-host", host),
@@ -150,6 +176,7 @@ def execute(target: dict, bundle: Path, manifest: dict, *, runner=subprocess.run
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--target", required=True, type=Path)
+    ap.add_argument("--inventory", type=Path)
     ap.add_argument("--bundle", type=Path)
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--mode", choices=("plan", "stage"), default="plan")
@@ -157,6 +184,8 @@ def main():
     try:
         target = read_target(args.target)
         if args.mode == "plan":
+            if args.inventory is not None:
+                validate_inventory(args.inventory, args.target)
             print(json.dumps(spec(target), sort_keys=True))
         else:
             if args.bundle is None or args.manifest is None:

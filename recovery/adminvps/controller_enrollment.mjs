@@ -22,7 +22,7 @@ for(const address of ['89.125.90.101','188.120.254.223','217.11.167.91']) banned
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const die=()=>{throw Error('Replacement enrollment contract rejected');};
 const exact=(obj,fields)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&Object.keys(obj).sort().join(',')===fields.slice().sort().join(',');
-const stageFields=['schema_version','country','node_id','ssh_ipv4','stage_hostname','host_key_fingerprint','approved_for_staging','subscriber_publication_allowed'];
+const stageFields=['schema_version','country','node_id','ssh_ipv4','stage_hostname','host_key_fingerprint','awg_pool','approved_for_staging','subscriber_publication_allowed'];
 const trustFields=['schema_version','node_id','stage_hostname','node_public_sha256','controller_public_spki','controller_public_sha256','enrollment_ssh_public','enrollment_ssh_sha256','approved_for_enrollment_stage','subscriber_publication_allowed'];
 const b64canonical=(value)=>{if(typeof value!=='string'||!/^[A-Za-z0-9+/]+={0,2}$/.test(value))die();const raw=Buffer.from(value,'base64');if(raw.toString('base64')!==value)die();return raw;};
 
@@ -30,6 +30,7 @@ export function targetTrust(t,u){
   if(!exact(t,stageFields)||!exact(u,trustFields)||t.schema_version!==1||u.schema_version!==1||
      !NODE.test(t.node_id)||t.country!==t.node_id.split('-')[1]||t.stage_hostname!==t.node_id+'.mnebyvpn.site'||
      !isIPv4(t.ssh_ipv4)||banned.check(t.ssh_ipv4,'ipv4')||!FP.test(t.host_key_fingerprint)||
+     typeof t.awg_pool!=='string'||!/^10\.73\.(?:0|[1-9][0-9]{0,2})\.0\/24$/.test(t.awg_pool)||Number(t.awg_pool.split('.')[2])>255||Number(t.awg_pool.split('.')[2])===91||
      t.approved_for_staging!==true||t.subscriber_publication_allowed!==false||u.node_id!==t.node_id||u.stage_hostname!==t.stage_hostname||
      u.approved_for_enrollment_stage!==true||u.subscriber_publication_allowed!==false||
      ![u.node_public_sha256,u.controller_public_sha256,u.enrollment_ssh_sha256].every(x=>typeof x==='string'&&SHA.test(x))||

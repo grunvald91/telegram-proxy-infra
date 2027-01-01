@@ -34,7 +34,7 @@ def sha(v):
 
 def target(country="fi"):
     node="rebuild-"+country+"-abc123"
-    return dict(schema_version=1,country=country,node_id=node,ssh_ipv4="8.8.4.4",stage_hostname=node+".mnebyvpn.site",host_key_fingerprint="SHA256:"+"a"*43,approved_for_staging=True,subscriber_publication_allowed=False)
+    return dict(schema_version=1,country=country,node_id=node,ssh_ipv4="8.8.4.4",stage_hostname=node+".mnebyvpn.site",host_key_fingerprint="SHA256:"+"a"*43,awg_pool="10.73.93.0/24",approved_for_staging=True,subscriber_publication_allowed=False)
 
 
 def trust(t, *, controller=spki(b"c"*32), node=spki(b"n"*32), ssh=sshraw(b"s"*32)):

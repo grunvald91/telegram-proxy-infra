@@ -13,13 +13,30 @@ c=importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
 
 class CleanStageContract(unittest.TestCase):
     def target(self, **kwargs):
-        return dict(schema_version=1,country="fi",node_id="rebuild-fi-test01",ssh_ipv4="8.8.4.4",stage_hostname="rebuild-fi-test01.mnebyvpn.site",host_key_fingerprint="SHA256:"+"a"*43,approved_for_staging=True,subscriber_publication_allowed=False)|kwargs
+        return dict(schema_version=1,country="fi",node_id="rebuild-fi-test01",ssh_ipv4="8.8.4.4",stage_hostname="rebuild-fi-test01.mnebyvpn.site",host_key_fingerprint="SHA256:"+"a"*43,awg_pool="10.73.93.0/24",approved_for_staging=True,subscriber_publication_allowed=False)|kwargs
 
     def test_reject_old_nonglobal_and_live_host(self):
         for ip in (*c.PROTECTED,"127.0.0.1","10.0.0.1","192.0.2.1"):
             with self.subTest(ip=ip),self.assertRaises(ValueError): c.validate_target(self.target(ssh_ipv4=ip))
         for values in ({"stage_hostname":"fi.mnebyvpn.site"},{"country":"de"},{"subscriber_publication_allowed":True},{"approved_for_staging":False},{"host_key_fingerprint":"accept-new"},{"node_id":"fi-test-01"},{"password":"oops"}):
             with self.subTest(values=values),self.assertRaises(ValueError): c.validate_target(self.target(**values))
+
+    def test_pool_and_inventory(self):
+        for pool in ("10.73.91.0/24", "10.73.93.1/24", "10.73.93.0/25", "10.74.93.0/24", None):
+            with self.subTest(pool=pool), self.assertRaises(ValueError):
+                c.validate_target(self.target(awg_pool=pool))
+        with tempfile.TemporaryDirectory() as d:
+            directory=Path(d)
+            a=directory/"rebuild-fi-test01.json"
+            b=directory/"rebuild-de-test02.json"
+            a.write_text(json.dumps(self.target()))
+            c.validate_inventory(directory,a)
+            other=self.target(country="de",node_id="rebuild-de-test02",stage_hostname="rebuild-de-test02.mnebyvpn.site",ssh_ipv4="1.1.1.1",host_key_fingerprint="SHA256:"+"b"*43)
+            b.write_text(json.dumps(other))
+            with self.assertRaisesRegex(ValueError,"awg_pool"):
+                c.validate_inventory(directory,a)
+            b.write_text(json.dumps(other | {"awg_pool":"10.73.94.0/24"}))
+            c.validate_inventory(directory,a)
 
     def test_duplicate_json_refused(self):
         with self.assertRaises(ValueError): json.loads('{"a": 1, "a":2}',object_pairs_hook=c.no_duplicates)
