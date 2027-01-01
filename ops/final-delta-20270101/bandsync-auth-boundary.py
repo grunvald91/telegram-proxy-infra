@@ -40,9 +40,11 @@ matches=[r for r in selected if r.get("names")]
 globalrefs=[r["global_reference"] for r in selected if "global_reference" in r]
 unit="bandsongbook-sync.service"
 pid=subprocess.run(["/usr/bin/systemctl","show","-p","MainPID","--value",unit],capture_output=True,text=True,timeout=10).stdout.strip()
-keys=[]
+keys=[];mode=None
 if pid.isdigit() and int(pid)>1:
  for item in (Path("/proc")/pid/"environ").read_bytes().split(b"\0"):
   k=item.partition(b"=")[0].decode("ascii","ignore")
+  if k=="SYNC_AUTH_MODE":
+   v=item.partition(b"=")[2].decode("ascii","ignore");mode=v if re.fullmatch(r"[A-Za-z0-9_-]{1,40}",v) else "non_enum_not_printed"
   if re.fullmatch(r"[A-Z][A-Z0-9_]{0,100}",k) and re.search(r"(?:AUTH|TOKEN|SECRET|TLS|SYNC|SIGN|GROUP|KEY|PROXY)",k):keys.append(k)
-print(json.dumps({"source":"ru188","bandsync_auth_metadata_only":True,"server_matches":matches,"global_directive_references":globalrefs,"auth_relevant_env_key_names":sorted(set(keys)),"no_values_printed":True},sort_keys=True))
+print(json.dumps({"source":"ru188","bandsync_auth_metadata_only":True,"server_matches":matches,"global_directive_references":globalrefs,"auth_relevant_env_key_names":sorted(set(keys)),"nonsecret_sync_auth_mode":mode,"no_values_printed":True},sort_keys=True))

@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Inspect only access control directives and env key names
+      - name: Inspect only access control metadata and exact nonsecret auth mode enum
         shell: bash
         env:
           SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
