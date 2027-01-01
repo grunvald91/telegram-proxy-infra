@@ -72,7 +72,7 @@ def validate_inventory(directory: Path, selected: Path):
     seen = {field: set() for field in ("node_id", "ssh_ipv4", "awg_pool", "stage_hostname", "host_key_fingerprint")}
     found = False
     for path in sorted(directory.glob("*.json")):
-        if path.name.endswith((".enrollment.json",".awg-delivery.json",".awg-customer.json",".dns-review.json")):
+        if path.name.endswith((".enrollment.json",".awg-delivery.json",".awg-customer.json",".dns-review.json",".snapshot-delivery.json")):
             continue
         target = read_target(path)
         if path.name != target["node_id"] + ".json":
