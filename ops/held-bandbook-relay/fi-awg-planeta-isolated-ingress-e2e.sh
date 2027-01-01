@@ -5,6 +5,7 @@ umask 077
 test "$FI_USER" = root
 test -n "$FI_PASSWORD"
 test -n "$RU_PASSWORD"
+test "${PLANETA_FI_TEST_APPROVED:-}" = yes
 ext="$RUNNER_TEMP/awgbin"
 test -x "$ext/awg"
 test -x "$ext/awg-quick"
