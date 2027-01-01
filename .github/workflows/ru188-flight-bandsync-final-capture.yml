@@ -1,0 +1,46 @@
+name: RU188 isolated Flight/BandSync final freeze and encrypted capture (authorization required)
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['ops/final-delta-20270101/flight-bandsync-freeze-authorized.json']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-flight-bandsync-final-capture
+  cancel-in-progress: false
+jobs:
+  capture:
+    environment: node-fi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact trusted encryption and offline fixtures before source freeze
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:ops/final-delta-20270101/mnebyvpn_seal.py)" = b4ae523fc3fc0d0515c518d933800016caebf274
+          test "$(git rev-parse HEAD:ops/final-delta-20270101/mnebyvpn-recovery-public.pem)" = e90025779edb2e9ce0a7ab44b8da9cafdf0d3c3c
+          cd ops/final-delta-20270101
+          python3 test-flight-bandsync-final.py
+      - name: Explicitly authorized exact three-unit stop and data-only sealed source capture
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          mkdir -m 700 "$tmp/payload"
+          for f in flight-bandsync-final.py flight-bandsync-scoped-gate.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem; do
+            install -m 600 "ops/final-delta-20270101/$f" "$tmp/payload/$f"
+          done
+          install -m 600 ops/final-delta-20270101/flight-bandsync-freeze-authorized.json "$tmp/payload/authorization.json"
+          tar -C "$tmp/payload" -cf "$tmp/payload.tar" flight-bandsync-final.py flight-bandsync-scoped-gate.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem authorization.json
+          # Only these reviewed scripts and explicit nonsecret authorization are transported.
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'set -eu; umask 077; d=$(mktemp -d /var/tmp/flight-bandsync-trusted.XXXXXX); trap '''rm -rf -- "$d"''' EXIT; tar -xf - -C "$d"; python3 -E -s -B "$d/flight-bandsync-final.py" --authorization "$d/authorization.json"' < "$tmp/payload.tar"
