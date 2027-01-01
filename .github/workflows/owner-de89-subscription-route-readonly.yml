@@ -56,4 +56,31 @@ jobs:
               local=parts[3]
               if re.fullmatch(r'(?:[0-9.]+|\[::\]|\*):[0-9]+',local) and int(local.rsplit(':',1)[1]) in ports:listeners.append(local)
           print(json.dumps({'selected_listeners':listeners,'no_changes':True}))
+          import urllib.parse
+          p=subprocess.run(['docker','ps','--format','{{.Names}}'],capture_output=True,text=True,timeout=8)
+          deps=[]
+          for name in p.stdout.splitlines():
+              if not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}',name) or 'mnebyvpn' not in name:continue
+              d=subprocess.run(['docker','inspect',name],capture_output=True,text=True,timeout=8)
+              if d.returncode:continue
+              obj=json.loads(d.stdout)[0]
+              conf=obj.get('Config',{});host=obj.get('HostConfig',{})
+              env={}
+              for item in conf.get('Env',[]):
+                  key,sep,val=item.partition('=')
+                  if key in ['DATABASE_URL','VPN_SUBSCRIPTION_DATABASE_URL','WEB_AUTH_DATABASE_URL','WEB_BILLING_DATABASE_URL'] and sep:
+                      try:
+                          u=urllib.parse.urlsplit(val)
+                          if u.scheme in ['postgres','postgresql'] and u.hostname and re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}',u.hostname) and re.fullmatch(r'/[A-Za-z0-9_-]{1,80}',u.path):
+                              env[key]={'host':u.hostname,'port':u.port or 5432,'database':u.path[1:]}
+                          else:env[key]={'configured':bool(val),'endpoint':'omitted'}
+                      except ValueError:env[key]={'configured':bool(val),'endpoint':'omitted'}
+              if env:deps.append({'container':name,'network_mode':host.get('NetworkMode',''),'db_route_metadata':env})
+          print(json.dumps({'db_dependencies':deps,'no_values_or_secrets_printed':True}))
+          p=subprocess.run(['ss','-H','-ltnp'],capture_output=True,text=True,timeout=8)
+          for row in p.stdout.splitlines():
+              fields=row.split()
+              if len(fields)>3 and fields[3] in ['127.0.0.1:8792','127.0.0.1:8794','127.0.0.1:55433']:
+                  names=re.findall(r'\(\("([A-Za-z0-9_.-]+)",pid=',row)
+                  print(json.dumps({'loopback_listener':fields[3],'process_names':names}))
           PY
