@@ -1,0 +1,63 @@
+name: Start exact private controller FRPS and guard only after target held gate
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-CONTROLLER-FRPS-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-CONTROLLER-FRPS-APPROVED.json'))=={"schemaVersion":1,"action":"start-controller-server-guard-only","operatorApproved":True,"targetHeldVerified":True,"noCustomerSwitch":True,"oldTunnelPreserved":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,subprocess,hashlib,os,json,time
+          d=pathlib.Path('/root/planeta-de-frp-production-held-20270101')
+          marker=d/'ACTIVATE_SERVER_APPROVED'
+          names={'mneby-controller-frp-de-guard.service':'22a563df55d734f58c436ee5d21029bd7142bb75b2cc51cd51b9d4800d187b95','mneby-controller-frp-de-server.service':'0a34d19ed2e6542a8b41ec302ae9de51a7b0c136c4f29a2293256f0dbdb24bfd'}
+          preserve=['mnebyvpn-web-relocated-tunnel.service','mnebyvpn-vpn-provisioner.service','bandbook-frp-production-de-client.service','bandbook-frp-production-de-server.service']
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=20).decode().strip()
+          assert not any(d.glob('ACTIVATE_*')) and not sh('ss','-H','-ltn','sport = :41907')
+          assert subprocess.run(['nft','list','table','inet','mneby_frp_production'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0
+          before=[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+          assert all(sh('systemctl','is-active',n)=='active' for n in preserve)
+          paths=[]
+          for n,h in names.items():
+              src=d/n;p=pathlib.Path('/etc/systemd/system')/n;assert not p.exists() and not p.is_symlink() and hashlib.sha256(src.read_bytes()).hexdigest()==h
+              paths.append((src,p))
+          try:
+              for src,p in paths:
+                  with p.open('xb') as x:x.write(src.read_bytes())
+                  p.chmod(0o644)
+              marker.touch(mode=0o600);sh('systemctl','daemon-reload');sh('systemctl','enable','--now',*names)
+              assert all(sh('systemctl','is-active',n)=='active' and sh('systemctl','is-enabled',n)=='enabled' for n in names)
+              guard=sh('nft','list','table','inet','mneby_frp_production')
+              assert '62.173.154.194 tcp dport 41907 accept' in guard and 'tcp dport 41907 drop' in guard
+              assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+              assert not (d/'ACTIVATE_FINAL_APPROVED').exists()
+              print(json.dumps({'controller_frps_guard_active_persistent':True,'exact_planeta_source_only':True,'old_tunnel_node_relay_unchanged':True,'final_visitors_not_started':True,'no_customer_switch':True}))
+          except BaseException:
+              subprocess.run(['systemctl','disable','--now',*names],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              marker.unlink(missing_ok=True)
+              for _,p in paths:p.unlink(missing_ok=True)
+              subprocess.run(['systemctl','daemon-reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              raise
+          PY
+      - name: Outside runner cannot access new control port
+        run: |
+          python3 - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(('89.125.90.101',41907),3):raise SystemExit('unexpected public control')
+          except OSError:pass
+          print('OUTSIDE_CONTROLLER_CONTROL_DENIED')
+          PY
