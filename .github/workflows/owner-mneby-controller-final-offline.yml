@@ -14,3 +14,12 @@ jobs:
       - run: |
           python3 -m py_compile ops/final-delta-20270101/mneby-controller-scoped-final.py
           python3 ops/final-delta-20270101/mneby-controller-scoped-final.py --selftest
+      - run: |
+          python3 - <<'PY'
+          import pathlib,subprocess,textwrap
+          for name in ('owner-mneby-controller-final-capture.yml','owner-mneby-controller-final-transfer.yml'):
+              p=pathlib.Path('.github/workflows')/name
+              shell=textwrap.dedent(p.read_text().split('        run: |\n',1)[1])
+              subprocess.run(['bash','-n'],input=shell,text=True,check=True)
+          print('INACTIVE_CAPTURE_AND_TRANSFER_SHELL_SYNTAX_PASS')
+          PY
