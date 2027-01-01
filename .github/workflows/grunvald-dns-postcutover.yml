@@ -1,0 +1,26 @@
+name: Verify authorized Cloudflare A record, DNS only
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/grunvald-dns-postcutover.yml']
+permissions:
+  contents: read
+jobs:
+  dns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read-only exact authoritative and recursive DNS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for server in roxy.ns.cloudflare.com titan.ns.cloudflare.com; do
+            echo "AUTH $server"
+            for type in A AAAA CNAME; do dig +time=4 +tries=2 @"$server" grunvald.qzz.io "$type" +norecurse +noall +comments +answer; done
+            value=$(dig +time=4 +tries=2 @"$server" grunvald.qzz.io A +norecurse +short)
+            test "$value" = '62.173.154.194'
+          done
+          for server in 1.1.1.1 8.8.8.8 9.9.9.9; do
+            echo "RECURSIVE $server"
+            dig +time=4 +tries=2 @"$server" grunvald.qzz.io A +noall +answer
+          done
