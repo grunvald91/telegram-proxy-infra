@@ -4,8 +4,8 @@ import concurrent.futures as cf,json,re,subprocess
 ZONES={
 "servgo.ru":["servgo.ru","www.servgo.ru","*.servgo.ru","migration-probe-20270101f73a.servgo.ru","mail.servgo.ru","growth.servgo.ru","promo.servgo.ru","gid.servgo.ru","sto.servgo.ru","smena.servgo.ru","tech.servgo.ru","cdn.servgo.ru","tg.servgo.ru","relay.servgo.ru"],
 "eunoia.fun":["eunoia.fun","www.eunoia.fun","*.eunoia.fun","migration-probe-20270101f73a.eunoia.fun","tg.eunoia.fun"],
-"spokoino.site":["spokoino.site","www.spokoino.site"],
-"bandbook.site":["bandbook.site","www.bandbook.site","flight-profile.bandbook.site"],
+"spokoino.site":["spokoino.site","www.spokoino.site","*.spokoino.site","migration-probe-20270101f73a.spokoino.site"],
+"bandbook.site":["bandbook.site","www.bandbook.site","*.bandbook.site","flight-profile.bandbook.site"],
 "grunvald.qzz.io":["grunvald.qzz.io"],
 "elitles-sochi.ru":["redesign.elitles-sochi.ru","elitles-sochi.ru","www.elitles-sochi.ru"]}
 def dig(args):
