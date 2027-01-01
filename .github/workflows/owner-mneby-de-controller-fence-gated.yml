@@ -1,0 +1,74 @@
+name: Fence exact DE callback routes and stop old DE web only after root final capture gate
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['ops/held-bandbook-relay/DE-CONTROLLER-FENCE-APPROVED.json']
+permissions: {contents: read}
+jobs:
+  fence:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          assert json.load(open('ops/held-bandbook-relay/DE-CONTROLLER-FENCE-APPROVED.json'))=={"schemaVersion":1,"action":"fence-de-callbacks-stop-old-web-for-final-capture","operatorApproved":True,"targetHeldReady":True,"oldSourceWriterFreezeCoordinated":True,"retryable503Only":True,"noDnsChange":True}
+          PY
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,hashlib,os,re,json,subprocess,time
+          d=pathlib.Path('/root/mneby-de-callback-fence-held-20270102')
+          gate=d/'FENCE_ACTIVE'
+          assert not gate.exists()
+          cfgs={
+            'mnebyvpn-telegram-8443.conf':('aa87dbb6a0c92b335f4b9128f5c62a563843d2e3b57fb3c72c41fba1ca37c9d9','4b4c7abb4387093b6a905086c411f058266179e6fff0c5035b933f70a2d9710e','cdn.servgo.ru',8443,'89.125.90.101'),
+            'mnebyvpn-relocated.conf':('46fe8d56c1909353c37a9eec6c0e3f9925e4a69f4a11e290293388fe92082cf1','e0f3affc7277bc0b943aaffb89527f5dbac21367c6a5584caac262ae8eb6c49b','mnebyvpn.site',18449,'127.0.0.1')}
+          web='mnebyvpn-web-relocated.service'
+          preserve=['mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service','bandbook-frp-production-de-client.service','bandbook-frp-production-de-server.service']
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=25).decode().strip()
+          assert sh('systemctl','is-active',web)=='active'
+          assert all(sh('systemctl','is-active',n)=='active' for n in preserve)
+          before=[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+          rows=[]
+          for n,(oldsha,newsha,host,port,ip) in cfgs.items():
+              p=pathlib.Path('/etc/nginx/sites-available')/n;old=p.read_bytes()
+              new=(d/(n+'.held')).read_bytes()
+              assert old==(d/(n+'.original')).read_bytes()
+              assert hashlib.sha256(old).hexdigest()==oldsha and hashlib.sha256(new).hexdigest()==newsha
+              locs=[m.group(1).strip().split() for m in re.finditer(rb'^\s*location\s+([^\n{]+)\s*{',old,re.M) if b'telegram' in m.group(1).lower() and (b'webhook' in m.group(1).lower() or b'callback' in m.group(1).lower())]
+              assert len(locs)==1 and locs[0][0]==b'=' and re.fullmatch(rb'/[A-Za-z0-9._/-]+',locs[0][-1])
+              rows.append((p,old,new,p.stat(),host,port,ip,[locs[0][-1].decode(),'/webhooks/yookassa','/webhooks/prodamus']))
+          def put(p,data,st):
+              t=p.with_name('.'+p.name+'.fence-tmp');assert not t.exists()
+              fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+              with os.fdopen(fd,'wb') as f:f.write(data);os.fsync(f.fileno())
+              os.chown(t,st.st_uid,st.st_gid);os.chmod(t,st.st_mode&0o777)
+              os.replace(t,p)
+          def code(host,port,ip,path):
+              r=subprocess.run(['curl','--noproxy','*','--silent','--max-time','5','--output','/dev/null','--write-out','%{http_code}','--request','POST','--data','','--resolve',f'{host}:{port}:{ip}',f'https://{host}:{port}{path}'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=7)
+              return r.stdout.strip() if r.returncode==0 else 'transport_error'
+          try:
+              for p,old,new,st,*_ in rows:put(p,new,st)
+              sh('nginx','-t');sh('systemctl','reload','nginx')
+              # No protected URI is logged. Exact synthetic empty POST only.
+              for attempt in range(10):
+                  time.sleep(1)
+                  codes=[code(host,port,ip,path) for _,_,_,_,host,port,ip,paths in rows for path in paths]
+                  if codes==['503']*6:break
+              else:raise RuntimeError('exact callbacks did not fence')
+              sh('systemctl','stop',web)
+              assert sh('systemctl','show',web,'-p','MainPID','--value')=='0'
+              assert not sh('ss','-H','-ltn','sport = :8792')
+              assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
+              gate.touch(mode=0o600)
+              print(json.dumps({'exact_callbacks_retryable503':6,'old_de_web_stopped':True,'old_node_tunnel_private_relay_unchanged':True,'no_dns_change':True,'ready_for_coordinated_source_capture':True}))
+          except BaseException:
+              for p,old,new,st,*_ in rows:put(p,old,st)
+              sh('nginx','-t');sh('systemctl','reload','nginx');sh('systemctl','start',web)
+              print('DE_CALLBACK_FENCE_ROLLBACK_OLD_WEB_RESTORED',flush=True)
+              raise
+          PY
