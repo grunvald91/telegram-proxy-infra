@@ -1,0 +1,35 @@
+name: Scoped MNEBY current worker role and boolean flags only
+on:
+  push:
+    branches: [ops/planeta-mneby-current-role-metadata-20270102]
+    paths: ['.github/workflows/owner-mneby-current-worker-flags.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess,re,urllib.parse
+          def out(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,text=True)
+          names=("mnebyvpn-stage-web","mnebyvpn-bot-info","mnebyvpn-purchase-notices","mnebyvpn-vpn-worker","mnebyvpn-dns-mtproxy-bonus-worker","mnebydns-personal-dot","mnebydns-personal-dot-private","mnebydns-personal-dot-private-previous-20261117")
+          flags=("MNEBYVPN_PROVISIONING_WORKER","MNEBYVPN_NODE_WORKER","MNEBYDNS_SMART_DNS_WORKER","VPN_EXPIRY_REMINDERS_ENABLED","VPN_PURCHASE_NOTIFICATIONS_ENABLED","MNEBYVPN_PURCHASE_NOTICE_WORKER","DNS_MT_PROXY_BONUS_WORKER","DNS_MT_PROXY_OWNER_ONLY","BOT_PUBLIC_INFO_ONLY","MNEBYVPN_OWNER_TRADE_NOTICES_ENABLED","MNEBYVPN_OFFLINE_SALES_ENABLED","MNEBYVPN_OFFLINE_DNS_ISSUE_ENABLED","MNEBYVPN_OFFLINE_MTPROXY_ISSUE_ENABLED","MNEBYDNS_PERSONAL_DOT_ENABLED","MNEBYDNS_REGIONAL_DOT_ENABLED","MNEBYDNS_BY_CUSTOMER_ISSUANCE_ENABLED","MNEBYDNS_OWNER_SMART_DNS_LINKS_ENABLED","MNEBYVPN_ACCOUNT_LINKING_ENABLED","MNEBYDNS_DOT_POOL_ENABLED","MNEBYDNS_OWNER_LINKS_ENABLED","WEB_CHECKOUT_ENABLED","WEB_TRIAL_ENABLED","WEB_PRODAMUS_WEBHOOK_ENABLED","WEB_PAYMENT_PROVIDER_TESTED")
+          records=[]
+          for n in names:
+            j=json.loads(out(['docker','inspect',n]))[0];e=dict(x.split('=',1) for x in j['Config']['Env'])
+            roles={}
+            for k in ('DATABASE_URL','WEB_AUTH_DATABASE_URL','WEB_BILLING_DATABASE_URL','VPN_SUBSCRIPTION_DATABASE_URL'):
+              if k in e:
+                u=urllib.parse.urlsplit(e[k]).username or ''
+                if re.fullmatch(r'mnebyvpn_[a-z0-9_]+',u):roles[k]=u
+            f={k:('enabled' if e[k] in ('yes','1','true','enabled') else 'disabled' if e[k] in ('no','0','false','disabled') else 'present_other') for k in flags if k in e}
+            records.append({'container':n,'running':j['State']['Running'],'role_names_only':roles,'flags':f})
+          print('WORKER_METADATA '+json.dumps(records))
+          PY
