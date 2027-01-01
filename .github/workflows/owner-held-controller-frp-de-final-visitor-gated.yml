@@ -25,7 +25,9 @@ jobs:
           marker=d/'ACTIVATE_FINAL_APPROVED';old='mnebyvpn-web-relocated-tunnel.service';name='mneby-controller-frp-de-final.service'
           preserve=['mnebyvpn-vpn-provisioner.service','bandbook-frp-production-de-client.service','bandbook-frp-production-de-server.service','mneby-controller-frp-de-server.service','mneby-controller-frp-de-guard.service']
           def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,timeout=25).decode().strip()
+          temp='mneby-controller-frp-de-owner-private.service'
           assert (d/'ACTIVATE_SERVER_APPROVED').exists() and not marker.exists()
+          assert (d/'ACTIVATE_OWNER_PRIVATE_APPROVED').exists() and sh('systemctl','is-active',temp)=='active'
           assert pathlib.Path('/root/mneby-de-callback-fence-held-20270102/FENCE_ACTIVE').exists()
           assert sh('systemctl','show','mnebyvpn-web-relocated.service','-p','MainPID','--value')=='0'
           assert sh('systemctl','is-active',old)=='active'
@@ -37,6 +39,7 @@ jobs:
           for p in ports:assert '127.0.0.1:'+str(p) in sh('ss','-H','-ltn','sport = :'+str(p))
           with target.open('xb') as x:x.write(src.read_bytes());target.chmod(0o644)
           try:
+              sh('systemctl','stop',temp)
               sh('systemctl','stop',old)
               for i in range(10):
                   if all(not sh('ss','-H','-ltn','sport = :'+str(p)) for p in ports):break
@@ -58,11 +61,12 @@ jobs:
                   raise RuntimeError('unauth profile accepted')
               except urllib.error.HTTPError as e:assert e.code==401
               assert before==[sh('systemctl','show',n,'-p','MainPID','--value') for n in preserve]
-              print(json.dumps({'de_private_visitors_switched':True,'exact_loopback_ports':ports,'postgres_protocol_confirmed':True,'cabinet_and_worker_ready200':True,'unauth_profile401':True,'old_tunnel_stopped':True,'de_web_remains_fenced':True,'old_node_and_other_relay_unchanged':True}))
+              print(json.dumps({'de_private_visitors_switched':True,'exact_loopback_ports':ports,'postgres_protocol_confirmed':True,'cabinet_and_worker_ready200':True,'unauth_profile401':True,'old_tunnel_stopped':True,'temporary_owner_client_stopped':True,'de_web_remains_fenced':True,'old_node_and_other_relay_unchanged':True}))
           except BaseException:
               subprocess.run(['systemctl','disable','--now',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
               marker.unlink(missing_ok=True);target.unlink(missing_ok=True)
               subprocess.run(['systemctl','daemon-reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-              print('DE_VISITOR_SWITCH_FAILED_NEW_STOPPED_OLD_RESTART_HELD_FOR_COORDINATED_ROLLBACK',flush=True)
+              subprocess.run(['systemctl','start',temp],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print('DE_VISITOR_SWITCH_FAILED_NEW_STOPPED_OWNER_PRIVATE_RESTORED_OLD_RESTART_HELD_FOR_COORDINATED_ROLLBACK',flush=True)
               raise
           PY
