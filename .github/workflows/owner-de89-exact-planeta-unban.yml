@@ -1,0 +1,46 @@
+name: Remove only accidental Planeta sshd ban
+on:
+  push:
+    branches: [ops/planeta-subscription-transport-canary-20270101]
+    paths: ['.github/workflows/owner-de89-exact-planeta-unban.yml']
+permissions:
+  contents: read
+jobs:
+  unban:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE exact one-IP unban only when active
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,re,json
+          source='62.173.154.194'
+          def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=10,check=True)
+          before=run(['fail2ban-client','get','sshd','banip']).stdout.split()
+          if source not in before:raise SystemExit('exact ban no longer present; no action taken')
+          try:
+              with open('/var/log/fail2ban.log') as f:
+                  events=[line for line in f if source in line and '[sshd]' in line]
+              found=[x for x in events if ' Found ' in x]
+              banned=[x for x in events if ' Ban ' in x]
+              latest=re.match(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}',banned[-1]).group(0) if banned else None
+              print(json.dumps({'exact_source_found_events':len(found),'exact_source_ban_events':len(banned),'latest_ban_local_time':latest}))
+          except (OSError,AttributeError):print(json.dumps({'reason_log':'unavailable'}))
+          run(['fail2ban-client','set','sshd','unbanip',source])
+          after=run(['fail2ban-client','get','sshd','banip']).stdout.split()
+          assert source not in after
+          assert set(before)-{source}==set(after),'other ban set changed during verification'
+          print(json.dumps({'exact_planeta_ban_cleared':True,'other_bans_unchanged':True,'no_firewall_or_whitelist_change':True}))
+          PY
