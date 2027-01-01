@@ -1,0 +1,36 @@
+name: Stage exact BY canonical DB loopback socket relay without activation
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-mneby-by-db-loopback-relay.yml']
+permissions: {contents: read}
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import json,subprocess,pathlib,os,hashlib
+          d=pathlib.Path('/root/mneby-by-db-loopback-held-20270102')
+          assert not d.exists()
+          binary=pathlib.Path('/usr/lib/systemd/systemd-socket-proxyd')
+          assert binary.is_file() and os.access(binary,os.X_OK)
+          print(json.dumps({'systemd_socket_proxyd_path':str(binary),'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest()}))
+          old=subprocess.check_output(['ss','-H','-ltnp','sport = :18865'],text=True).strip()
+          assert '127.0.0.1:18865' in old and '"sshd"' in old
+          name='mneby-by-canonical-db-loopback'
+          gate=d/'ACTIVATE_AFTER_OLD_FENCE_APPROVED'
+          os.umask(0o077);d.mkdir(mode=0o700)
+          (d/(name+'.socket')).write_text('[Unit]\nDescription=Private BY DNS canonical DB alias after old reverse fence\nConditionPathExists='+str(gate)+'\n[Socket]\nListenStream=127.0.0.1:18865\nAccept=no\nService='+name+'.service\n[Install]\nWantedBy=sockets.target\n')
+          (d/(name+'.service')).write_text('[Unit]\nDescription=Connect private BY metering alias to exact controller DB visitor\n[Service]\nExecStart='+str(binary)+' 127.0.0.1:55433\nDynamicUser=yes\nNoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nCapabilityBoundingSet=\nRestrictAddressFamilies=AF_INET AF_UNIX\nIPAddressDeny=any\nIPAddressAllow=127.0.0.0/8\nStandardOutput=null\nStandardError=null\n')
+          subprocess.check_output(['systemd-analyze','verify',str(d/(name+'.socket')),str(d/(name+'.service'))],stderr=subprocess.DEVNULL,timeout=30)
+          assert not gate.exists()
+          assert all(not (pathlib.Path('/etc/systemd/system')/(name+x)).exists() for x in ('.socket','.service'))
+          print(json.dumps({'exact_BY_alias_held':True,'listen':'127.0.0.1:18865','upstream':'127.0.0.1:55433','old_sshd_listener_preserved':True,'activated':False,'held_socket_sha256':hashlib.sha256((d/(name+'.socket')).read_bytes()).hexdigest(),'held_service_sha256':hashlib.sha256((d/(name+'.service')).read_bytes()).hexdigest()}))
+          PY
