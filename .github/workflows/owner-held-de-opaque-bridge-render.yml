@@ -1,0 +1,39 @@
+name: Render held exact DE bridge from protected RU data only
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-de-opaque-bridge-render.yml']
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'set -eu; umask 077; d=/root/planeta-de-bandbook-relay-held-20270101; test -d "$d"; test ! -e "$d/render-de-opaque-bridge-held.py"; cat > "$d/render-de-opaque-bridge-held.py"' < ops/held-bandbook-relay/render-de-opaque-bridge-held.py
+          # Only one exact literal protected value streams RU->DE in-memory;
+          # no URI/file contents, credentials, or digest emitted to runner logs.
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 -' <<'PY' | SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 /root/planeta-de-bandbook-relay-held-20270101/render-de-opaque-bridge-held.py'
+          import pathlib,re,hashlib
+          p=pathlib.Path('/etc/nginx/sites-enabled/bandbook');raw=p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() in {'4581a1d1de11da816f762c482a1e6aaef75b92d5cd29154ff603db2259585982','dbb3ff0b1f07a96a14a290e23265a740584bcae51cb6f9005b72083289ff12d4'}
+          s=raw.decode();pos=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s));a=[]
+          for i,m in enumerate(pos):
+            b=s[m.end():pos[i+1].start() if i+1<len(pos) else len(s)]
+            if re.search(r'proxy_pass\s+http://tproxy_ru_over_wireguard\s*;',b):a.append((m.group(1).strip(),b))
+          assert len(a)==1
+          m=re.fullmatch(r'\^~\s+(/[A-Za-z0-9_./-]{8,300})',a[0][0]);assert m
+          uri=m[1];assert len(uri)==18 and uri.endswith('/') and '..' not in uri.split('/')
+          b=a[0][1]
+          for required in ('proxy_http_version 1.1;','proxy_set_header Host $host;','proxy_set_header X-Forwarded-For $remote_addr;','proxy_set_header Upgrade $http_upgrade;','proxy_set_header Connection $tproxy_ru_connection_upgrade;','proxy_buffering off;','proxy_read_timeout 90s;','proxy_send_timeout 90s;'):
+            assert ' '.join(required.split()) in ' '.join(b.split())
+          print(uri)
+          PY
