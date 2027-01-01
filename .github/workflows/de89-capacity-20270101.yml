@@ -1,0 +1,57 @@
+name: DE89 capacity and workloads (read-only)
+on:
+  push:
+    branches: [ops/vps-readonly-inventory-20270101]
+    paths: ['.github/workflows/de89-capacity-20270101.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read only capacity and service metadata
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          sudo apt-get install -y -qq --no-install-recommends sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o ConnectTimeout=20 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no -o PubkeyAuthentication=no root@89.125.90.101 'bash -s' <<'REMOTE'
+          set -u
+          echo '=== DE89 CAPACITY ==='
+          date -u +%FT%TZ
+          nproc
+          uptime
+          free -m
+          df -h -x tmpfs -x devtmpfs -x overlay
+          echo '=== RESOURCE PRESSURE ==='
+          cat /proc/pressure/memory /proc/pressure/cpu 2>/dev/null || true
+          vmstat 1 5
+          echo '=== RUNNING SERVICES ==='
+          systemctl list-units --type=service --state=running --no-legend --no-pager | awk '{print $1}'
+          echo '=== TOP RAM PROCESSES ==='
+          ps -eo comm,rss,pcpu --sort=-rss | head -21
+          echo '=== CONTAINERS ==='
+          if command -v docker >/dev/null; then
+            timeout 15 docker ps --format '{{.Names}} | {{.Image}}' || true
+            timeout 20 docker stats --no-stream --format '{{.Name}} | CPU {{.CPUPerc}} | RAM {{.MemUsage}}' || true
+          fi
+          echo '=== DISK COMPONENTS ==='
+          timeout 30 nice -n 19 du -xsh /var/lib/docker /var/lib/postgresql /var/log /var/backups /opt /srv /var/www /root /home 2>/dev/null || true
+          echo '=== WEBSITE CONFIG NAMES ==='
+          if [ -d /etc/nginx/sites-enabled ]; then ls -1 /etc/nginx/sites-enabled; fi
+          echo '=== NETWORK TOTALS ==='
+          if command -v vnstat >/dev/null; then vnstat -m 2>/dev/null || true; fi
+          iface="$(ip -4 route show default | awk 'NR==1 {print $5}')"
+          if [ -n "$iface" ] && [ -d "/sys/class/net/$iface/statistics" ]; then
+            printf 'RX bytes: '; cat "/sys/class/net/$iface/statistics/rx_bytes"
+            printf 'TX bytes: '; cat "/sys/class/net/$iface/statistics/tx_bytes"
+          fi
+          echo DE89_READONLY_AUDIT_COMPLETE
+          REMOTE
