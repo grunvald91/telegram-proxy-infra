@@ -3,7 +3,7 @@
 No MNEBY, VPN, relay, DNS, other DB, or old application code scope.
 Production CLI requires a fresh explicit authorization marker and exact gate.
 """
-import argparse, datetime as dt, hashlib, io, json, os, re, sqlite3, stat, subprocess, sys, tarfile, tempfile
+import argparse, contextlib, datetime as dt, hashlib, io, json, os, re, sqlite3, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 SOURCE="ru188-flight-bandsync"
@@ -52,7 +52,7 @@ def hash_file(p):
     return h.hexdigest()
 def snapshot(p,out):
     require(p.is_file() and not p.is_symlink(),"missing SQLite")
-    with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=30) as src,sqlite3.connect(out) as db:
+    with contextlib.closing(sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=30)) as src,contextlib.closing(sqlite3.connect(out)) as db:
         src.backup(db)
         require(db.execute("PRAGMA integrity_check").fetchall()==[("ok",)],"SQLite integrity")
     return out
@@ -87,7 +87,7 @@ def inventory(root,work):
                 require(len(entries)<=MAX_FILES and hash_bytes<=MAX_HASH,"bounded flight data exceeded")
     # Authoritative BandSync references derived from the consistent SQLite snapshot.
     db=snapshots["opt/bandsongbook-sync/sync.db"]
-    with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as c:
+    with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
         refs=c.execute("SELECT object_key,size_bytes,content_hash FROM audio_objects ORDER BY object_key").fetchall()
         counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("groups","group_members","audio_objects","group_audio_hash","pending_audio_uploads")}
     require(len(refs)<=MAX_FILES,"audio count bound")
