@@ -55,7 +55,6 @@ Match User mneby-planeta-tg-relay
     PermitTTY no
     PermitTunnel no
     GatewayPorts no
-    PermitUserEnvironment no
     MaxSessions 0
     ForceCommand /bin/false
 Match all
