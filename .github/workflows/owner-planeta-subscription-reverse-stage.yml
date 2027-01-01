@@ -36,7 +36,7 @@ jobs:
           useradd --system --create-home --home-dir "$home" --shell /usr/sbin/nologin "$u"
           mkdir -m 700 "$home/.ssh"
           exp="$(date -u -d '+20 minutes' +%Y%m%d%H%M%SZ)"
-          printf '%s\n' "from=\"62.173.154.194\",expiry-time=\"$exp\",restrict,port-forwarding,permitlisten=\"127.0.0.1:25433\",permitlisten=\"127.0.0.1:28793\",permitlisten=\"127.0.0.1:28794\",command=\"/bin/false\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAuFhIo3VwYyDbR9kdzq35MBgX11hxxx+kX+YSc7d/41 planeta-subscription-reverse-canary" > "$home/.ssh/authorized_keys"
+          printf '%s\n' "from=\"62.173.154.194\",expiry-time=\"$exp\",restrict,port-forwarding,permitlisten=\"127.0.0.1:25433\",permitlisten=\"127.0.0.1:28793\",permitlisten=\"127.0.0.1:28794\",command=\"/bin/false\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHyhxlrZ8PzQtLWdGGKohj5a8Wo1iiLcj5riPgy/dxgW planeta-subscription-positive-retry" > "$home/.ssh/authorized_keys"
           chown -R "$u:$u" "$home/.ssh"
           chmod 600 "$home/.ssh/authorized_keys"
           cat > "$conf" <<'CONF'
