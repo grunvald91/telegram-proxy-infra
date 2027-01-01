@@ -1,0 +1,38 @@
+name: Verify actual private DE BandBook decoy reverse route
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-bandbook-de-final-reverse-proof.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import hashlib,json,urllib.request,urllib.error,subprocess,time
+          def req(path,host="bandbook.site",method="GET"):
+              r=urllib.request.Request("http://127.0.0.1:13002"+path, headers={"Host":host},method=method)
+              try:
+                  with urllib.request.urlopen(r,timeout=5) as x:return x.status,hashlib.sha256(x.read()).hexdigest()
+              except urllib.error.HTTPError as x:return x.code,None
+          expected="1738fedb46eb8435d62bdc87deeed55fcb9b5cde98703790d40c6423e461a68c"
+          for i in range(3):
+              status,digest=req("/")
+              assert status==200 and digest==expected
+              assert req("/sync/pull")[0]==404
+              assert req("/audio/file/fixture")[0]==404
+              assert req("/","not-approved.invalid")[0]==421
+              assert req("/",method="POST")[0]==405
+              print(json.dumps({"round":i+1,"actual_static_root200":True,"digest":digest,"private_paths404":True,"wrong_host421":True,"post405":True}),flush=True)
+              time.sleep(2)
+          assert hashlib.sha256(open("/etc/nginx/conf.d/tproxy-web-ru-bridge.conf","rb").read()).hexdigest()=="566ecf094a912e093095213b3ee00ce5bbfb9403b612a7c6642d155e34fbcdea"
+          print("DE_REVERSE_ACTUAL_PASS old_decoy_unchanged=true")
+          PY
