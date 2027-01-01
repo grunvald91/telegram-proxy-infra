@@ -1,0 +1,41 @@
+name: Held exact old Flight-only SNI bridge (authorization required)
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['ops/final-delta-20270101/flight-only-sni-bridge-approved.json']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-flight-only-sni-bridge
+  cancel-in-progress: false
+jobs:
+  bridge:
+    environment: node-fi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify offline guard fixtures before authorized source action
+        run: python3 -B ops/final-delta-20270101/test-flight-only-sni-bridge.py
+      - name: Pinned exact Flight-only SNI change; no other route or source app changes
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          action=$(python3 -B -c 'import json; g=json.load(open("ops/final-delta-20270101/flight-only-sni-bridge-approved.json")); assert g["action"] in ("apply","rollback"); print(g["action"])')
+          mkdir -m 700 "$tmp/payload"
+          install -m 600 ops/final-delta-20270101/flight-only-sni-bridge.py "$tmp/payload/bridge.py"
+          install -m 600 ops/final-delta-20270101/flight-only-sni-bridge-approved.json "$tmp/payload/approval.json"
+          tar -C "$tmp/payload" -cf "$tmp/payload.tar" bridge.py approval.json
+          # Action literal is limited to apply/rollback; source validates fresh exact marker.
+          remote='set -eu; umask 077; d=$(mktemp -d /var/tmp/flight-only-sni.XXXXXX); trap "rm -rf -- \"$d\"" EXIT; tar -xf - -C "$d"; python3 -E -s -B "$d/bridge.py" --approval "$d/approval.json" --mode '
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=45 -o ConnectionAttempts=2 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" "$remote$action" < "$tmp/payload.tar"
