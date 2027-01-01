@@ -1,0 +1,49 @@
+name: Temporarily freeze exact racing automatic old controller mutators
+on:
+  push:
+    branches: [ops/mneby-old-automation-freeze-inventory-20270102]
+    paths: ['.github/workflows/owner-freeze-exact-live-automatic-mutators.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  freeze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Exact three automatic mutators only, wait for zero active jobs
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = grunvald91/telegram-proxy-infra
+          declare -A expected=([451548447]='.github/workflows/shared-dns-policy-autosync.yml' [413140688]='.github/workflows/mnebydns-owner-domain-reconcile-20261110.yml' [409708372]='.github/workflows/mnebyvpn-main-auto-bot.yml')
+          ids=(451548447 413140688 409708372)
+          prefix="repos/$GITHUB_REPOSITORY/actions/workflows"
+          running() {
+            local id="$1" sum=0 n
+            for status in in_progress queued waiting pending requested; do
+              n="$(gh api "$prefix/$id/runs?status=$status&per_page=100" --jq .total_count)"
+              sum=$((sum+n))
+            done
+            printf '%s\n' "$sum"
+          }
+          for id in "${ids[@]}"; do
+            test "$(gh api "$prefix/$id" --jq .path)" = "${expected[$id]}"
+            test "$(gh api "$prefix/$id" --jq .state)" = active
+            echo "ORIGINAL_ACTIVE_ID=$id"
+          done
+          # Freeze new triggers first; do not cancel already running old jobs.
+          for id in "${ids[@]}"; do
+            gh api --method PUT "$prefix/$id/disable" >/dev/null
+            test "$(gh api "$prefix/$id" --jq .state)" = disabled_manually
+            echo "DISABLED_ID=$id"
+          done
+          for i in $(seq 1 36); do
+            total=0
+            for id in "${ids[@]}"; do n="$(running "$id")"; total=$((total+n)); done
+            if test "$total" = 0; then echo EXACT_THREE_AUTO_MUTATORS_FROZEN_ZERO_ACTIVE; exit 0; fi
+            sleep 10
+          done
+          echo ACTIVE_OLD_MUTATOR_REMAINS_DO_NOT_SOURCE_FREEZE
+          exit 2
