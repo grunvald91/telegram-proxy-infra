@@ -18,3 +18,14 @@ occurred. Before real activation, the separate private admin API transport,
 entitlement lifecycle/expiry and revocation, public TLS endpoint and route,
 and new-node external synthetic-client tests must be independently verified.
 Do not reuse a compromised host's secrets, configuration or access map.
+
+The isolated controller synthetic exercise is implemented separately in
+`controller_telemt_canary.mjs` against the existing pinned app
+`packages/web/src/telegram-proxy-provisioning.ts` TelemtAdministrator ABI.
+It refuses a pre-existing random identity, verifies exact expiry and runtime
+activation, and always attempts and confirms revocation after any creation
+attempt, including a timeout. Its output never includes credentials.
+The upstream 3.5.17 Config Params reference confirms the administrative API
+requires a loopback listener, exact Authorization header, and read_only=false
+for this mutation test. Still pending: a fresh writable private config and
+transport in a separate bounded canary unit; no public activation.
