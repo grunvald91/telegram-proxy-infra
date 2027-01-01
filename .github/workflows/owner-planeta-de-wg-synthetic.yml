@@ -25,7 +25,7 @@ jobs:
             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
             root@89.125.90.101 'python3 -' <<'PY'
-          import socket,socketserver,select,threading,subprocess,urllib.request,urllib.error,json,concurrent.futures
+          import socket,socketserver,select,threading,subprocess,urllib.request,urllib.error,json,concurrent.futures,struct
           ports=(25433,28793,28794)
           def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=12)
           hand=run(['wg','show','mnb-canary','latest-handshakes']).stdout.split()
@@ -53,10 +53,43 @@ jobs:
               for port in ports:
                   server=Server(('127.0.0.1',port),Handler);servers.append(server)
                   threading.Thread(target=server.serve_forever,args=(.1,),daemon=True).start()
-              p=run(['psql','-X','-v','ON_ERROR_STOP=1','-At','-h','127.0.0.1','-p','25433','-U','canary_ro','-d','canary_db','-c','SELECT marker FROM transport_fixture;'])
-              assert p.returncode==0 and p.stdout.strip()=='PLANETA_WG_SYNTHETIC_20270101'
-              p=run(['psql','-X','-v','ON_ERROR_STOP=1','-At','-h','127.0.0.1','-p','25433','-U','canary_ro','-d','canary_db','-c',"INSERT INTO transport_fixture VALUES ('MUTATION_MUST_FAIL');"])
-              assert p.returncode!=0
+              def read_exact(s,n):
+                  b=b''
+                  while len(b)<n:
+                      part=s.recv(n-len(b))
+                      if not part:raise EOFError()
+                      b+=part
+                  return b
+              def receive(s):
+                  kind=read_exact(s,1);length=struct.unpack('!I',read_exact(s,4))[0]
+                  assert 4<=length<=65536
+                  return kind,read_exact(s,length-4)
+              def send(s,kind,body):s.sendall(kind+struct.pack('!I',len(body)+4)+body)
+              def query(s,sql):
+                  send(s,b'Q',sql.encode()+b'\x00');rows=[];errors=[]
+                  while True:
+                      kind,body=receive(s)
+                      if kind==b'D':
+                          assert struct.unpack('!H',body[:2])[0]==1
+                          n=struct.unpack('!I',body[2:6])[0];assert n==len(body)-6
+                          rows.append(body[6:].decode())
+                      if kind==b'E':
+                          errors.extend(x[1:].decode() for x in body.split(b'\x00') if x.startswith(b'C'))
+                      if kind==b'Z':return rows,errors
+              with socket.create_connection(('127.0.0.1',25433),4) as pg:
+                  pg.settimeout(8)
+                  startup=struct.pack('!I',196608)+b'user\x00canary_ro\x00database\x00canary_db\x00\x00'
+                  pg.sendall(struct.pack('!I',len(startup)+4)+startup)
+                  while True:
+                      kind,body=receive(pg)
+                      if kind==b'R':assert struct.unpack('!I',body[:4])[0]==0
+                      if kind==b'E':raise RuntimeError('synthetic PG startup denied')
+                      if kind==b'Z':break
+                  rows,errors=query(pg,'SELECT marker FROM transport_fixture;')
+                  assert rows==['PLANETA_WG_SYNTHETIC_20270101'] and not errors
+                  rows,errors=query(pg,"INSERT INTO transport_fixture VALUES ('MUTATION_MUST_FAIL');")
+                  assert not rows and '42501' in errors
+                  send(pg,b'X',b'')
               print(json.dumps({'pg_read_fixture':True,'pg_write_denied':True}))
               for port in (28793,28794):
                   with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/healthz',timeout=6) as r:
