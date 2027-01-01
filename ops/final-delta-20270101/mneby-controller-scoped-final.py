@@ -14,10 +14,13 @@ DOCKER={"mnebyvpn-bot-info","mnebyvpn-purchase-notices","mnebyvpn-vpn-worker","m
 PRESERVE={"mnebyvpn-fi-awg-ingress.service","mnebyvpn-fi-dns-reverse.service","mnebyvpn-owner-telemt-tunnel.service","mneby-awg-tg-relay.service"}
 POLICY="/etc/mnebydns/personal-dot/policy-shared-e0c7e4e3f57f39cf1108a16f0ea333cfc4b165bcf4490263d62e3026712eb970.json"
 POLICY_SHA="e0c7e4e3f57f39cf1108a16f0ea333cfc4b165bcf4490263d62e3026712eb970"
+LEGACY_POLICY="/etc/mnebydns/personal-dot/policy-derived-from-de89-20261115.json"
+LEGACY_SHA="bd32adfe3059f652d5b07ef6787ec257c41a5de0a2fb66ed42a723d0b4a7246a"
+DNS_DATA={POLICY,LEGACY_POLICY,"/etc/mnebydns/personal-dot/fullchain.pem","/etc/mnebydns/personal-dot/privkey.pem"}
 FILES={
 "/opt/mnebyvpn/bot/web.env","/opt/mnebyvpn/bot/worker.env","/opt/mnebyvpn/bot/purchase-notices-cutover.env","/opt/mnebyvpn/bot/provisioner.key",
 "/opt/mnebyvpn/public/web.env","/opt/mnebyvpn/public/auth-db.env","/opt/mnebyvpn/public/billing-db.env","/opt/mnebyvpn/public/subscription-db.env","/opt/mnebyvpn/public/prodamus.env","/opt/mnebyvpn/public/yookassa.env",
-"/opt/mnebyvpn/staging/postgres.env","/opt/mnebyvpn/staging/web.env","/root/mnebyvpn-controller/config/awg-delivery.env","/root/mnebyvpn-controller/config/fi-dns-meter.env","/root/mnebyvpn-controller/config/fi-dns-publisher.env","/root/mnebyvpn-controller/config/fi-enrollment.env","/etc/mnebyvpn-owner-mtproxy/worker.env",POLICY}
+"/opt/mnebyvpn/staging/postgres.env","/opt/mnebyvpn/staging/web.env","/root/mnebyvpn-controller/config/awg-delivery.env","/root/mnebyvpn-controller/config/fi-dns-meter.env","/root/mnebyvpn-controller/config/fi-dns-publisher.env","/root/mnebyvpn-controller/config/fi-enrollment.env","/etc/mnebyvpn-owner-mtproxy/worker.env"}|DNS_DATA
 DBS=("mnebyvpn_public","mnebyvpn_stage")
 def require(ok,msg): old.require(ok,msg)
 def sql(db,q):
@@ -42,7 +45,7 @@ def check_gate(path):
     return g
 def safe_file(p):
     p=Path(p);s=p.lstat()
-    require(p.is_absolute() and p.resolve()==p and stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_size<=1024**2 and not s.st_mode&0o022 and not s.st_mode&0o111,"unsafe exact member")
+    require(p.is_absolute() and p.resolve()==p and stat.S_ISREG(s.st_mode) and (s.st_uid==0 or (str(p) in DNS_DATA and s.st_uid==1001)) and s.st_size<=1024**2 and not s.st_mode&0o022 and not s.st_mode&0o111,"unsafe exact member")
     require(not p.read_bytes()[:4] in (b"\x7fELF",b"MZ\x90\x00",b"\x00asm") and not p.read_bytes().startswith(b"#!"),"executable rejected")
     return p
 def inspect_runtime(work,manifest):
@@ -66,7 +69,9 @@ def inspect_runtime(work,manifest):
                 require(x.startswith(prefix) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",x[len(prefix):]),"unexpected DNS material path")
                 p=Path("/etc/mnebydns/personal-dot")/x[len(prefix):]
                 if k.endswith("POLICY_FILE"):
-                    require(str(p)==POLICY and old.hash_file(p)==POLICY_SHA,"live policy changed: review")
+                    expected=LEGACY_POLICY if c.endswith("previous-20261117") else POLICY
+                    expected_sha=LEGACY_SHA if expected==LEGACY_POLICY else POLICY_SHA
+                    require(str(p)==expected and old.hash_file(p)==expected_sha,"live policy changed: review")
                 else:cert_paths.add(str(p))
     p=work/"runtime-env.json";p.write_text(json.dumps(records,sort_keys=True));os.chmod(p,0o600)
     manifest["runtime_env_containers"]=len(records)
@@ -96,7 +101,7 @@ def capture(gate,here):
         for x in sorted(FILES|certs):
             p=Path(x)
             if not p.exists():
-                require(x not in certs and x!=POLICY,"required path missing")
+                require(x not in DNS_DATA and x not in certs and x!="/opt/mnebyvpn/bot/provisioner.key","required path missing")
                 manifest["missing_optional"].append(x);continue
             members.append((safe_file(p),"rootfs/"+x.lstrip("/")))
         # Dedicated known key filename candidates: capture only exact regular key suffix
