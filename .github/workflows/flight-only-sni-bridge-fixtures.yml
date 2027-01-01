@@ -1,0 +1,21 @@
+name: Flight-only SNI bridge offline guards
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/flight-only-sni-bridge-fixtures.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact Flight-only byte replacement and authorization fixtures; no SSH
+        run: |
+          set -euo pipefail
+          cd ops/final-delta-20270101
+          python3 -B test-flight-only-sni-bridge.py -v
+          sha256sum flight-only-sni-bridge.py
