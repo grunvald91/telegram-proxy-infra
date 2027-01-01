@@ -26,7 +26,9 @@ jobs:
           before=run(['systemctl','show',old,'--property=MainPID','--value']).strip();assert int(before)>0
           # Never remove guard if a separately activated final FRP is present.
           assert not yes(['systemctl','is-active','--quiet','mneby-frp-held-visitor-final.service'])
-          if (t/'cleanup.sh').is_file():run(['/bin/sh',str(t/'cleanup.sh')])
+          if (t/'cleanup.sh').is_file():
+              (t/'rekey-once').unlink(missing_ok=True)
+              run(['/bin/sh',str(t/'cleanup.sh')])
           else:
               assert not yes(['systemctl','is-active','--quiet','mneby-frp-alt-rehearsal-server.service'])
               assert not yes(['nft','list','table','inet','mneby_frp_production'])
