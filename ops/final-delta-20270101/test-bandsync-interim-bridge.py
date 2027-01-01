@@ -7,7 +7,7 @@ RAW=("server {\n  location /opaque-fixture { proxy_pass http://synthetic; }"+blo
 class Tests(unittest.TestCase):
  def setUp(self):
   self.old,self.blocks=bridge.OLD,bridge.BLOCKS
-  bridge.OLD=bridge.digest(RAW);bridge.BLOCKS={n:bridge.digest(block(n).encode()) for n in ("sync","audio")}
+  bridge.OLD=bridge.digest(RAW);bridge.BLOCKS={n:bridge.digest(block(n).lstrip('\n').encode()) for n in ("sync","audio")}
  def tearDown(self):bridge.OLD,bridge.BLOCKS=self.old,self.blocks
  def test_scope(self):
   out=bridge.propose(RAW)
