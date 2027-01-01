@@ -1,0 +1,63 @@
+name: Compare protected BandBook relay location identity without printing URI
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-bandbook-opaque-route-match.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 -' > "$RUNNER_TEMP/ru.opaque" <<'PY'
+          import pathlib,re,json,hashlib
+          s=pathlib.Path('/etc/nginx/sites-enabled/bandbook').read_text()
+          pos=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s))
+          choices=[]
+          for i,m in enumerate(pos):
+            b=s[m.end():pos[i+1].start() if i+1<len(pos) else len(s)]
+            if re.search(r'proxy_pass\s+http://tproxy_ru_over_wireguard\s*;',b):choices.append(m.group(1).strip())
+          assert len(choices)==1
+          m=re.fullmatch(r'(?:(=|\^~)\s+)?(/[^\s]+)',choices[0]);assert m
+          uri=m[2];print(json.dumps({'digest':hashlib.sha256(uri.encode()).hexdigest(),'length':len(uri),'modifier':m[1] or 'prefix','safe_ascii_segments':bool(re.fullmatch(r'/[A-Za-z0-9_./-]{8,300}',uri)),'ends_slash':uri.endswith('/')}))
+          PY
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 -' > "$RUNNER_TEMP/de.opaque" <<'PY'
+          import re,hashlib,json,subprocess
+          s=subprocess.check_output(['nginx','-T'],stderr=subprocess.DEVNULL,text=True)
+          # enclosing server block via balanced braces; configuration only, no values printed
+          servers=[]
+          for m in re.finditer(r'\bserver\s*\{',s):
+            depth=1;i=m.end()
+            while i<len(s) and depth:
+              if s[i]=='{':depth+=1
+              elif s[i]=='}':depth-=1
+              i+=1
+            if re.search(r'listen\s+10\.66\.77\.1:8082\s*;',s[m.end():i-1]):servers.append(s[m.end():i-1])
+          assert len(servers)==1
+          s=servers[0];pos=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s));choices=[]
+          for i,m in enumerate(pos):
+            b=s[m.end():pos[i+1].start() if i+1<len(pos) else len(s)]
+            if re.search(r'proxy_pass\s+http://127\.0\.0\.1:8084(?:/)?\s*;',b):choices.append(m.group(1).strip())
+          data=[]
+          for c in choices:
+            m=re.fullmatch(r'(?:(=|\^~)\s+)?(/[^\s]+)',c)
+            if m:data.append({'digest':hashlib.sha256(m[2].encode()).hexdigest(),'length':len(m[2]),'modifier':m[1] or 'prefix'})
+          print(json.dumps({'locations':data,'relay_bridge_scope_count':len(choices)}))
+          PY
+          python3 - "$RUNNER_TEMP/ru.opaque" "$RUNNER_TEMP/de.opaque" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]));d=json.load(open(sys.argv[2]))
+          matches=[x for x in d['locations'] if x['digest']==r['digest']]
+          print(json.dumps({'ru_literal_location':True,'ru_path_length':r['length'],'ru_modifier':r['modifier'],'safe_ascii_segments':r['safe_ascii_segments'],'ends_slash':r['ends_slash'],'same_literal_de_path':bool(matches),'de_relay_bridge_scope_count':d['relay_bridge_scope_count'],'no_uri_or_digest_printed':True}))
+          PY
+          rm -f -- "$RUNNER_TEMP/ru.opaque" "$RUNNER_TEMP/de.opaque"
