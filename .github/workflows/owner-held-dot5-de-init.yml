@@ -1,0 +1,21 @@
+name: Stage exact DE DOT5 private configs with fresh separate keys
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-dot5-de-init.yml']
+permissions: {contents: read}
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          d=/root/planeta-de-bandbook-relay-held-20270101
+          printf '%s' 'LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUF1UkZQWDVWb2NmVWdEWHlOVHVSZgpteXNQYy9oWlZlRDg3NUJyTnBDVW5WZVRZWkNxRW54Y3NiSSt6RjRDVlhEb0NhTzNoWUhjakRaRGlYVGt4anIxCjhoeWQ0VFlMa2g4bElzSVdGYi85bXJ3TUNTa2ZzQ3lPK3UxTkh2Wi9ZMXM4S0lKL0NGempTQ1FIZUljTy9VK2YKcUNxSDQwaFhEcGVLRkdKc1YrVzMra1lRUWFiY3QwbEpwNlZPTHJkbFFWK1hhQ01vZEVUQ0QyQmRqUGovRFFzeAo1OSs3ejhHMGxHNDJiVDVOMFo2bkpHNmVaNHBsRWVtdFY5OXBoWGVQUk1lSkd5Mjd1U2REMFZWNSs5SHA0bFo0Cit5QW55Vy9hVUViREsrWDRIL1hmUWhMa0FtaHk0NmNvZmNyMzRldkFNRzRpTi9SSExwQ1pHbDlYZ0NSSmV5RjAKTndJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==' | base64 -d | sshpass -e ssh "${opts[@]}" root@89.125.90.101 "umask 077; set -C; cat >$d/dot5-planeta-public.pem"
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 "python3 - $d --side de --mode de-init --peer-public $d/dot5-planeta-public.pem" < ops/held-bandbook-relay/extend-dot5-frp-held.py
