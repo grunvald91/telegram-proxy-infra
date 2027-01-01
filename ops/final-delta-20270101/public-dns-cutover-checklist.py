@@ -7,6 +7,7 @@ ZONES={
 "spokoino.site":["spokoino.site","www.spokoino.site","*.spokoino.site","migration-probe-20270101f73a.spokoino.site"],
 "bandbook.site":["bandbook.site","www.bandbook.site","*.bandbook.site","flight-profile.bandbook.site"],
 "grunvald.qzz.io":["grunvald.qzz.io"],
+"mnebyvpn.site":["fi.mnebyvpn.site","dns.mnebyvpn.site"],
 "elitles-sochi.ru":["redesign.elitles-sochi.ru","elitles-sochi.ru","www.elitles-sochi.ru"]}
 def dig(args):
     try:
@@ -18,7 +19,7 @@ def ns(zone):
     return sorted(set(x.rstrip(".") for x in out.splitlines() if re.fullmatch(r"[a-zA-Z0-9_.-]+\.",x)))
 def query(item):
     zone,host,server,typ=item
-    s=dig(["@"+server,host,typ,"+norecurse","+noall","+comments","+answer","+authority"])
+    s=dig(["@"+server,host,typ,"+recurse" if server in ("1.1.1.1","8.8.8.8","9.9.9.9") else "+norecurse","+noall","+comments","+answer","+authority"])
     st=re.search(r"status: ([A-Z]+)",s);flag=re.search(r"flags: ([^;]+);",s);aa=bool(flag and "aa" in flag.group(1).split())
     records=[];soa=[]
     for line in s.splitlines():
@@ -49,4 +50,8 @@ def main():
                 normalized.setdefault(key,{}).setdefault(canonical,[]).append(r["ns"])
             out={typ:[{"ns":nss,**json.loads(k)} for k,nss in variants.items()] for typ,variants in normalized.items()}
             print("DNS_RECORD "+json.dumps({"host":host,"answers":out},sort_keys=True))
+    cache_hosts=["servgo.ru","www.servgo.ru","mail.servgo.ru","growth.servgo.ru","eunoia.fun","www.eunoia.fun","spokoino.site","www.spokoino.site","flight-profile.bandbook.site","bandbook.site","cdn.servgo.ru","relay.servgo.ru","fi.mnebyvpn.site","dns.mnebyvpn.site","grunvald.qzz.io"]
+    cache_items=[("recursive",host,server,"A") for host in cache_hosts for server in ("1.1.1.1","8.8.8.8","9.9.9.9")]
+    with cf.ThreadPoolExecutor(max_workers=12) as pool:
+        for result in pool.map(query,cache_items):print("DNS_RECURSIVE "+json.dumps(result,sort_keys=True))
 if __name__=="__main__":main()
