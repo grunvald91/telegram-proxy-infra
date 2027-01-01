@@ -1,0 +1,16 @@
+name: BandSync interim bridge offline scope fixtures
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/bandsync-interim-bridge-fixtures.yml']
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B ops/final-delta-20270101/test-bandsync-interim-bridge.py
