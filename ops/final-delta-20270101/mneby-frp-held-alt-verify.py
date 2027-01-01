@@ -72,7 +72,7 @@ def pg_round(password,negative):
    rows,errors=query("INSERT INTO planeta_profile_hold.marker VALUES(20270102);");assert not rows and any(e in errors for e in ('25006','42501'))
    assert query('SELECT count(*) FROM planeta_profile_hold.marker;')==(['1'],[])
   send(pg,b'X',b'')
-def http(port,path,method='GET',body=None,headers=None):
+def http_round(port,path,method='GET',body=None,headers=None):
  c=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
  try:
   c.request(method,path,body=body,headers={'Connection':'close',**(headers or {})})
@@ -90,14 +90,15 @@ def main():
  assert int(oldpid)>0 and all(int(x)>0 for x in ids) and initial
  for i in range(3):
   pg_round(d['p'],i==0)
-  code,data=http(28793,'/healthz');assert code==200 and data.get('ownerTradeNoticesEnabled') is False
-  assert http(28793,'/readyz')[0]==200
-  assert http(28793,'/webhooks/telegram','POST',b'{}',{'Content-Type':'application/json'})[0]==401
-  code,data=http(28794,'/readyz');assert code==200 and data.get('mode')=='profile-read-only'
-  assert http(28794,'/profile','POST',b'{}')[0]==401
+  print(json.dumps({'round':i+1,'pg_wire_scram_marker_and_readonly_pass':True}),flush=True)
+  code,data=http_round(28793,'/healthz');assert code==200 and data.get('ownerTradeNoticesEnabled') is False
+  assert http_round(28793,'/readyz')[0]==200
+  assert http_round(28793,'/webhooks/telegram','POST',b'{}',{'Content-Type':'application/json'})[0]==401
+  code,data=http_round(28794,'/readyz');assert code==200 and data.get('mode')=='profile-read-only'
+  assert http_round(28794,'/profile','POST',b'{}')[0]==401
   body=b'{"entitlementId":"00000000-0000-4000-8000-0123456789ab"}'
-  assert http(28794,'/profile','POST',body,{'Authorization':'Bearer '+d['b'],'Content-Type':'application/json'})==(200,{'profile':None})
-  assert http(28794,'/guest-trial','POST',b'{}',{'Authorization':'Bearer '+d['b']})[0]==503
+  assert http_round(28794,'/profile','POST',body,{'Authorization':'Bearer '+d['b'],'Content-Type':'application/json'})==(200,{'profile':None})
+  assert http_round(28794,'/guest-trial','POST',b'{}',{'Authorization':'Bearer '+d['b']})[0]==503
   assert tuple(pid(x) for x in units)==ids and initial & links() and pid(old)==oldpid
   print(json.dumps({'round':i+1,'synthetic_pg_marker':True,'readonly_default':True,'cabinet_ready':True,'cabinet_unauth401':True,'profile_readonly_ready':True,'profile_unauth401':True,'profile_synthetic_unknown200':True,'guest_write503':True,'same_frp_processes':True,'same_planeta_tcp_session':True,'old_tunnel_unchanged':True}),flush=True)
   if i<2:time.sleep(5)
