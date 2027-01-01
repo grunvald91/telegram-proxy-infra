@@ -39,3 +39,18 @@ jobs:
           # Action literal is limited to apply/rollback; source validates fresh exact marker.
           remote='set -eu; umask 077; d=$(mktemp -d /var/tmp/flight-only-sni.XXXXXX); trap "rm -rf -- \"$d\"" EXIT; tar -xf - -C "$d"; python3 -E -s -B "$d/bridge.py" --approval "$d/approval.json" --mode '
           sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=45 -o ConnectionAttempts=2 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" "$remote$action" < "$tmp/payload.tar"
+
+      - name: Independent cached old external HTTPS verification
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          action=$(python3 -B -c 'import json; print(json.load(open("ops/final-delta-20270101/flight-only-sni-bridge-approved.json"))["action"])')
+          if [ "$action" != apply ]; then exit 0; fi
+          for ip in 62.173.154.194 188.120.254.223; do
+            opts=(--noproxy '*' --resolve "flight-profile.bandbook.site:443:$ip" --fail --silent --show-error --connect-timeout 15 --max-time 25)
+            curl "${opts[@]}" https://flight-profile.bandbook.site/health | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"status":"ok"}'
+            curl "${opts[@]}" -o /dev/null https://flight-profile.bandbook.site/privacy
+            curl "${opts[@]}" -o /dev/null https://flight-profile.bandbook.site/assets/app.js
+            echo "EXTERNAL_TLS_FLIGHT_HEALTH_PRIVACY_JS_PASS ip=$ip"
+          done
