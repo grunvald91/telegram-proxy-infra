@@ -27,6 +27,7 @@ import replacement_awg_service as service
 import replacement_awg_units as units
 import replacement_awg_egress as egress
 import awg_peer_grants as common
+import replacement_awg_synthetic_profile as profile
 
 APP=Path("/opt/mnebyvpn-nodekit/replacement-runtime")
 MAX_COMMAND=4096
@@ -106,6 +107,10 @@ def handle(node,data,*,run=Path("/run"),now=None,runner=subprocess.run):
     policy=verify_runtime(node,runner=runner)
     if data==PREFLIGHT:
         return {"node_id":node.name,"synthetic_channel":True,"active":True,"published":False}
+    require(isinstance(data,bytes) and 0<len(data)<=MAX_COMMAND and data.endswith(b"\n") and data.count(b"\n")==1,"One bounded frame required")
+    request=json.loads(data,object_pairs_hook=no_duplicates)
+    if type(request) is dict and set(request)==profile.REQ:
+        return profile.export(node,request,target,trust,record,policy,now=now,runner=runner)
     command=checked_command(data,node,record,policy,time.time() if now is None else now)
     # The actual service rechecks signed runtime, signature, revision/expiry,
     # live peers and watchdog under its own ledger lock.

@@ -2,7 +2,7 @@
  * No production entitlement allocation, billing mutation, or publication. */
 import {createHash,createPrivateKey,createPublicKey,randomBytes,sign,verify} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {lstatSync} from 'node:fs';
+import {lstatSync,openSync,writeFileSync,fsyncSync,closeSync,constants} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {targetTrust,checkedKnownHost,sshArgs,protectedRead,rootPath} from './controller_enrollment.mjs';
@@ -34,6 +34,8 @@ export function deliveryBinding(cfg,nodePublic){
   if(client.length!==32||!client.some(x=>x!==0)||sha(client)!==d.synthetic_peer_sha256)fail();
   return {bind,key,address:cfg.target.awg_pool.replace(/0\/24$/,'253'),deliveryHash:d.delivery_ssh_sha256};
 }
+export function profileRequestPayload(c){return Buffer.from(JSON.stringify(['MNEBYVPN_REPLACEMENT_AWG_SYNTHETIC_PROFILE_REQUEST_V1',1,c.nodeId,c.entitlementId,c.peerSha256,c.issuedAt,c.nonce]),'utf8');}
+export function profileResponsePayload(m){return Buffer.from(JSON.stringify(['MNEBYVPN_REPLACEMENT_AWG_SYNTHETIC_PROFILE_V1',1,m.nodeId,m.requestSha256,m.entitlementId,m.peerSha256,m.clientIpv4,m.hostname,m.port,m.serverPublicKey,m.headerKey,m.runtimeApprovalSha256]),'utf8');}
 export function commandPayload(c){return Buffer.from(JSON.stringify(['MNEBYVPN_AWG_LEASE_V1',c.nodeId,c.op,c.entitlementId,c.revision,c.peerPublicKey,c.clientIpv4,c.expiresAt,c.issuedAt,c.nonce]),'utf8');}
 export function receiptPayload(r){return Buffer.from(JSON.stringify(['MNEBYVPN_AWG_APPLIED_V1',r.nodeId,r.op,r.entitlementId,r.revision,r.commandSha256,r.appliedAt,r.nonce]),'utf8');}
 function response(out){
@@ -52,9 +54,9 @@ export function verifyReceipt(raw,cmd,nodeKey,now){
      !verify(null,receiptPayload(ack),nodeKey,sig(ack.signature)))fail();
   return ack;
 }
-export async function deliver(cfg,nodePublic,signingKey,db,mode,revision,{read=protectedRead,runner=spawnSync,now=()=>new Date()}={}){
+export async function deliver(cfg,nodePublic,signingKey,db,mode,revision,{read=protectedRead,runner=spawnSync,now=()=>new Date(),evidence=false}={}){
   const {bind,key,address,deliveryHash}=deliveryBinding(cfg,nodePublic);
-  if(!['grant','revoke'].includes(mode)||!Number.isSafeInteger(revision)||revision<1||revision>1000000000||
+  if(!['grant','revoke','profile'].includes(mode)||!Number.isSafeInteger(revision)||revision<1||revision>1000000000||
      signingKey.type!=='private'||signingKey.asymmetricKeyType!=='ed25519'||
      !createPublicKey(signingKey).export({format:'der',type:'spki'}).equals(bind.controllerPublic))fail();
   checkedKnownHost(read(cfg.knownHostsFile,4096).toString('ascii'),bind);
@@ -80,15 +82,26 @@ export async function deliver(cfg,nodePublic,signingKey,db,mode,revision,{read=p
   const pre=response(send(PREFLIGHT));
   if(pre.node_id!==bind.nodeId||pre.active!==true||pre.synthetic_channel!==true||pre.published!==false)fail();
   const current=now();
+  if(mode==='profile'){
+    const req={schemaVersion:1,nodeId:bind.nodeId,entitlementId:cfg.delivery.synthetic_entitlement_id,peerSha256:cfg.delivery.synthetic_peer_sha256,issuedAt:current.toISOString(),nonce:randomBytes(32).toString('hex')};
+    req.signature=sign(null,profileRequestPayload(req),signingKey).toString('base64url');
+    const material=response(send(JSON.stringify(req)+'\n'));
+    if(!exact(material,['schemaVersion','nodeId','requestSha256','entitlementId','peerSha256','clientIpv4','hostname','port','serverPublicKey','headerKey','runtimeApprovalSha256','signature'])||
+       material.schemaVersion!==1||material.nodeId!==bind.nodeId||material.requestSha256!==sha(profileRequestPayload(req))||
+       material.entitlementId!==req.entitlementId||material.peerSha256!==req.peerSha256||material.clientIpv4!==address||material.hostname!==bind.host||material.port!==51821||
+       !SHA.test(material.runtimeApprovalSha256)||b64(material.serverPublicKey).length!==32||b64(material.headerKey).length!==32||
+       !verify(null,profileResponsePayload(material),key,sig(material.signature)))fail();
+    return {nodeId:bind.nodeId,synthetic:true,op:mode,published:false,protectedProfile:material};
+  }
   const c={nodeId:bind.nodeId,op:mode,entitlementId:cfg.delivery.synthetic_entitlement_id,revision,
     peerPublicKey:cfg.clientPublicKey,clientIpv4:address,expiresAt:mode==='grant'?new Date(current.getTime()+120000).toISOString():null,
     issuedAt:current.toISOString(),nonce:randomBytes(32).toString('hex')};
   c.signature=sign(null,commandPayload(c),signingKey).toString('base64url');
-  verifyReceipt(send(JSON.stringify(c)+'\n'),c,key,now());
-  return {nodeId:bind.nodeId,synthetic:true,op:mode,verifiedReceipt:true,published:false};
+  const ack=verifyReceipt(send(JSON.stringify(c)+'\n'),c,key,now());
+  return {nodeId:bind.nodeId,synthetic:true,op:mode,verifiedReceipt:true,published:false,...(evidence?{protectedEvidence:{command:c,receipt:ack}}:{})};
 }
 async function main(){
-  if(process.argv.length!==5||process.getuid?.()!==0||process.env.MNEBYVPN_ENV!=='production'||process.env.MNEBYVPN_REPLACEMENT_AWG_CANARY!=='enabled'||
+  if((process.argv[3]==='profile'?process.argv.length!==6:![5,6].includes(process.argv.length))||process.getuid?.()!==0||process.env.MNEBYVPN_ENV!=='production'||process.env.MNEBYVPN_REPLACEMENT_AWG_CANARY!=='enabled'||
      !/^postgres(?:ql)?:\/\//.test(process.env.DATABASE_URL||'')||!/^[1-9]\d{0,9}$/.test(process.argv[4]))fail();
   const cfg=JSON.parse(protectedRead(process.argv[2],16384)),ref='8547c6eacd5d161e0830f9346da0c2af7f889311';
   if(!exact(cfg,['target','trust','delivery','nodeSpkiFile','knownHostsFile','sshIdentityFile','controllerSigningKeyFile','clientPublicKey','applicationRelease','applicationCommit'])||
@@ -103,7 +116,17 @@ async function main(){
   const raw=protectedRead(cfg.controllerSigningKeyFile,8192);
   let key;try{key=createPrivateKey(raw);}catch{key=createPrivateKey({key:raw,format:'der',type:'pkcs8'});}finally{raw.fill(0);}
   const db=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1});
-  try{console.log(JSON.stringify(await deliver(cfg,protectedRead(cfg.nodeSpkiFile,100),key,db,process.argv[3],Number(process.argv[4]))));}
+  try{
+    const result=await deliver(cfg,protectedRead(cfg.nodeSpkiFile,100),key,db,process.argv[3],Number(process.argv[4]),{evidence:process.argv.length===6});
+    if(result.protectedProfile||result.protectedEvidence){
+      const out=process.argv[5];if(typeof out!=='string'||!out.startsWith('/')||resolve(out)!==out)fail();
+      for(let p=dirname(out);;p=dirname(p)){const st=lstatSync(p);if(!st.isDirectory()||st.isSymbolicLink()||st.uid!==0||(st.mode&0o022)!==0)fail();if(p==='/')break;}
+      const parent=lstatSync(dirname(out));if(parent.mode&0o077)fail();
+      const fd=openSync(out,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+      try{writeFileSync(fd,JSON.stringify(result.protectedProfile||result.protectedEvidence)+'\n');fsyncSync(fd);}finally{closeSync(fd);}
+      console.log(JSON.stringify({nodeId:result.nodeId,synthetic:true,op:result.op,protectedOutputWritten:true,published:false}));
+    }else console.log(JSON.stringify(result));
+  }
   finally{await db.end();}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

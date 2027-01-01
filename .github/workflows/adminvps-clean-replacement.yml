@@ -214,7 +214,7 @@ jobs:
           umask 077
           bundle="$RUNNER_TEMP/recovery-enrollment"
           mkdir -m 0700 "$bundle"
-          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants,replacement_awg_service,replacement_awg_egress,replacement_awg_guard,replacement_awg_units,replacement_awg_activation,replacement_awg_delivery,replacement_awg_customer_delivery}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants,replacement_awg_service,replacement_awg_egress,replacement_awg_guard,replacement_awg_units,replacement_awg_activation,replacement_awg_delivery,replacement_awg_customer_delivery,replacement_awg_synthetic_profile}.py "$bundle/"
           cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage,install_components,fi_awg_production_policy,awg_lifecycle,awg_peer_grants}.py "$bundle/"
           PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
           import hashlib,json,pathlib,sys

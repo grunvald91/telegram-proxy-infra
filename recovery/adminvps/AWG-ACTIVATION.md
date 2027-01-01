@@ -50,3 +50,39 @@ revalidate the command. A local root-only disable marker blocks new grants
 while allowing authenticated revokes. Signed receipt and node identity are
 checked; customer publication remains false. No actual customer transport,
 release signing, VPS change, or new-host external client has been executed.
+
+### Independent external client and proof contract
+
+The separately authorized synthetic SSH handler now accepts an exact fresh
+controller-signed profile request bound to the reviewed synthetic UUID and
+client public-key digest. It rechecks active runtime/egress and signed
+approval, returns only the fixed synthetic address, public server key,
+shared header protection key and signed approval digest over that restricted
+SSH channel. The header key is a runtime secret: the controller CLI
+`profile 1 /root/private-new-node/profile.json` writes it once with mode
+0600 in a protected directory; never print, upload to GitHub or reuse it
+outside the reviewed new node. Controller `grant 1 <protected-file>` and
+`revoke 2 <protected-file>` optionally retain the signed command and matching
+receipt only in protected local test files. No server private key is exported.
+
+`replacement_awg_external_client.py` verifies the signed profile, controller
+approval and independently pinned node keys, derives and checks the exact
+synthetic client public key, and renders a fixed disposable interface
+`awgreplcanary0` with only two /32 routes (gateway and independent HTTPS
+echo), no default route. The explicit `probe` mode is for a disposable
+external runner only: require the exact new stage hostname DNS resolution,
+pinned AWG binaries, fresh handshake, bidirectional encrypted bytes, ping,
+TLS-verified HTTPS and precisely the reviewed new egress IP. It removes
+the disposable interface in a finally block and signs the probe result
+with a distinct protected runner key. No probing is performed in PR CI.
+Always issue signed revoke in a finally/cleanup step after the test attempt.
+
+`verify_replacement_awg_external_proof.py` re-verifies both signed lease
+commands and node receipts, exact synthetic successor revoke, signed
+independent runner probe, time within the lease, approved runtime, peer
+and public endpoint, and generates the proof digest without any DB write.
+Independent operator review and explicit pool admission are still required;
+do not fabricate this digest or promote a public endpoint solely from an
+offline test. No actual new VPS, probe, grant or revoke has been performed
+here. This direct stage proof is not a test of the future Russian/Belarus
+relay ingress; that needs a separate reviewed route proof.

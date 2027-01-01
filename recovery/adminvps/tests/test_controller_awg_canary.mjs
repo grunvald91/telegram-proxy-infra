@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,createHash,sign,verify,randomUUID} from 'node:crypto';
-import {deliveryBinding,commandPayload,receiptPayload,deliver} from '../controller_awg_canary.mjs';
+import {deliveryBinding,commandPayload,receiptPayload,profileRequestPayload,profileResponsePayload,deliver} from '../controller_awg_canary.mjs';
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const spki=k=>k.export({type:'spki',format:'der'});
 const blob=k=>Buffer.concat([Buffer.from('0000000b7373682d6564323535313900000020','hex'),spki(k).subarray(12)]);
@@ -32,6 +32,14 @@ function fixture(region='fi'){
     transport.push(opt.input);
     if(opt.input.startsWith('MNEBYVPN_'))return{status:0,stdout:JSON.stringify({node_id,active:true,synthetic_channel:true,published:false})+'\n'};
     const c=JSON.parse(opt.input);
+    if(c.schemaVersion===1&&c.peerSha256){
+      assert(verify(null,profileRequestPayload(c),controller.publicKey,Buffer.from(c.signature,'base64url')));
+      const m={schemaVersion:1,nodeId:node_id,requestSha256:sha(profileRequestPayload(c)),entitlementId:c.entitlementId,peerSha256:c.peerSha256,clientIpv4:'10.73.93.253',
+        hostname:stage_hostname,port:51821,serverPublicKey:Buffer.alloc(32,2).toString('base64'),headerKey:Buffer.alloc(32,3).toString('base64'),runtimeApprovalSha256:'a'.repeat(64)};
+      m.signature=sign(null,profileResponsePayload(m),node.privateKey).toString('base64url');
+      if(failReceipt)m.peerSha256='b'.repeat(64);
+      return{status:0,stdout:JSON.stringify(m)+'\n'};
+    }
     assert(verify(null,commandPayload(c),controller.publicKey,Buffer.from(c.signature,'base64url')));
     assert.equal(c.entitlementId,record.synthetic_entitlement_id);assert.equal(c.clientIpv4,'10.73.93.253');
     const receipt={nodeId:c.nodeId,op:c.op,entitlementId:c.entitlementId,revision:c.revision,
@@ -61,4 +69,14 @@ test('reject existing entitlement, wrong delivery key and altered receipt',async
   assert.equal(f.transport.length,0);
   f.failReceipt();
   await assert.rejects(deliver(f.cfg,f.nodePublic,f.controller.privateKey,f.db,'grant',1,{read:f.read,runner:f.runner,now:f.now}));
+});
+
+test('signed profile material is restricted to reviewed synthetic identity',async()=>{
+  const f=fixture();
+  const result=await deliver(f.cfg,f.nodePublic,f.controller.privateKey,f.db,'profile',1,{read:f.read,runner:f.runner,now:f.now});
+  assert.equal(result.published,false);assert.equal(result.protectedProfile.peerSha256,f.cfg.delivery.synthetic_peer_sha256);
+  assert.equal(result.protectedProfile.clientIpv4,'10.73.93.253');
+  assert.ok(!('serverPrivateKey' in result.protectedProfile));
+  f.failReceipt();
+  await assert.rejects(deliver(f.cfg,f.nodePublic,f.controller.privateKey,f.db,'profile',1,{read:f.read,runner:f.runner,now:f.now}));
 });
