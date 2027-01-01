@@ -44,6 +44,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 -m unittest discover -s recovery/adminvps/tests -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_awg_peer_grants.py' -v
           node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
@@ -159,8 +160,8 @@ jobs:
           umask 077
           bundle="$RUNNER_TEMP/recovery-enrollment"
           mkdir -m 0700 "$bundle"
-          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime}.py "$bundle/"
-          cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage,install_components,fi_awg_production_policy}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants}.py "$bundle/"
+          cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage,install_components,fi_awg_production_policy,awg_lifecycle,awg_peer_grants}.py "$bundle/"
           PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
           import hashlib,json,pathlib,sys
           from enrollment_stage import RUNTIME_FILES
