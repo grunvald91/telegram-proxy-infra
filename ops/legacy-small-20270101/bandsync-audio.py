@@ -191,33 +191,39 @@ def backup(name,here):
     require(public_fp(serialization.load_pem_public_key((here/"mnebyvpn-recovery-public.pem").read_bytes()))==KEY_FP,"wrong recovery key")
     root=Path("/opt/bandsongbook-sync/audio_objects")
     require(root.is_dir() and not root.is_symlink(),"authoritative audio root missing")
-    paths=[];size=0
-    for folder,dirs,files in os.walk(root,followlinks=False):
-        base=Path(folder)
-        for d in dirs:require(not (base/d).is_symlink(),"symlink directory in audio root")
-        for n in files:
-            p=base/n;st=p.lstat()
-            require(stat.S_ISREG(st.st_mode) and not st.st_mode&0o111 and p.suffix.lower() not in CODE_EXT,"nondata audio tree entry")
-            with p.open("rb") as f:magic=f.read(16)
-            require(not magic.startswith((b"\x7fELF",b"MZ",b"#!",b"\x00asm")),"unexpected executable in audio root")
-            size+=st.st_size;require(size<=1536*1024**2 and len(paths)<10000,"audio source exceeds explicit bound")
-            paths.append(p)
-    require(paths,"audio root empty")
+    paths=[];size=0;expected={}
+    dbpath=Path("/opt/bandsongbook-sync/sync.db")
+    require(dbpath.is_file() and not dbpath.is_symlink(),"missing authoritative index")
+    with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=30) as db:
+        rows=db.execute("SELECT object_key,size_bytes,content_hash FROM audio_objects ORDER BY object_key").fetchall()
+    require(1<=len(rows)<=10000,"object count bound")
+    for key,bytes_,sha in rows:
+        rel=Path(key)
+        require(isinstance(key,str) and not rel.is_absolute() and ".." not in rel.parts and re.fullmatch(r"[A-Za-z0-9_./-]{1,300}",key) and re.fullmatch(r"[0-9a-f]{64}",sha),"unsafe object reference")
+        p=root/rel;require(p.resolve()==p and p.is_file() and not p.is_symlink(),"object missing or symlink")
+        st=p.lstat();require(stat.S_ISREG(st.st_mode) and not st.st_mode&0o111 and p.suffix.lower() not in CODE_EXT and st.st_size==bytes_,"object size/type mismatch")
+        with p.open("rb") as f:magic=f.read(16)
+        require(not magic.startswith((b"\x7fELF",b"MZ",b"#!",b"\x00asm")),"unexpected executable object")
+        size+=st.st_size;require(size<=1536*1024**2 and p not in expected,"object size bound or duplicate")
+        expected[p]=sha;paths.append(p)
+    require(paths,"no referenced audio")
     print(json.dumps({"source":"ru188","audio_inventory_files":len(paths),"audio_plaintext_bytes":size,"no_content_output":True},sort_keys=True),flush=True)
     base=Path("/var/backups/mnebyvpn-sealed");base.mkdir(mode=0o700,exist_ok=True)
     st=base.lstat();require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o077,"unsafe backup directory")
     stamp=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ");output=base/(name+"-legacy-small-"+stamp+".tar.gz.mnebak")
-    manifest={"format":3,"source":name,"created_utc":stamp,"scope":"authoritative BandSync local audio data only; no old code; no source stop","entries":[],"runtime_config_reference_only":True,"final_delta_required":True}
+    manifest={"format":3,"source":name,"created_utc":stamp,"scope":"authoritative BandSync exact SQLite-referenced local audio objects only; no old code; no source stop","entries":[],"runtime_config_reference_only":True,"final_delta_required":True}
     proc=subprocess.Popen([sys.executable,str(here/"mnebyvpn_seal.py"),"encrypt","--public-key",str(here/"mnebyvpn-recovery-public.pem"),"--output",str(output)],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     try:
         with tarfile.open(fileobj=proc.stdin,mode="w|gz",dereference=False) as tar:
-            for p in sorted(paths):archive_one(tar,p,"rootfs/"+str(p).lstrip("/"),manifest)
+            for p in sorted(paths):
+                archive_one(tar,p,"rootfs/"+str(p).lstrip("/"),manifest)
+                require(manifest["entries"][-1]["sha256"]==expected[p],"object content hash mismatch")
             raw=json.dumps(manifest,sort_keys=True).encode();info=tarfile.TarInfo("MANIFEST.json");info.size=len(raw);info.mode=0o600;tar.addfile(info,io.BytesIO(raw))
         proc.stdin.close();require(proc.wait(timeout=300)==0,"encryption failed")
     except BaseException:
         if proc.poll() is None:proc.kill();proc.wait()
         output.unlink(missing_ok=True);raise
-    print(json.dumps({"backup_filename":output.name,"ciphertext_sha256":hash_file(output),"ciphertext_bytes":output.stat().st_size,"recipient_fingerprint":KEY_FP,"audio_file_entries":len(paths),"audio_plaintext_bytes":size,"ciphertext_only":True,"no_source_stop":True},sort_keys=True),flush=True)
+    print(json.dumps({"backup_filename":output.name,"ciphertext_sha256":hash_file(output),"ciphertext_bytes":output.stat().st_size,"recipient_fingerprint":KEY_FP,"audio_file_entries":len(paths),"index_size_hash_match":True,"audio_plaintext_bytes":size,"ciphertext_only":True,"no_source_stop":True},sort_keys=True),flush=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument("--source",choices=("ru188",),required=True);a=p.parse_args()
     try:backup(a.source,Path(__file__).resolve().parent);return 0
