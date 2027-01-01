@@ -9,11 +9,11 @@ name: Clean replacement node (GitHub source only)
         required: true
         type: string
       phase:
-        description: Stage, enroll, export, activate peerless AWG, or stage restricted synthetic delivery
+        description: Stage, enroll, export, activate AWG, synthetic delivery, private DNS or Telemt smoke
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment, material, activation, delivery, dns-candidate]
+        options: [stage, enrollment, material, activation, delivery, dns-candidate, telemt-smoke]
 permissions:
   contents: read
 concurrency:
@@ -78,10 +78,10 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
-          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery || "$RECOVERY_PHASE" == telemt-smoke ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
           python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
-          if [[ "$RECOVERY_PHASE" != stage ]]; then
+          if [[ "$RECOVERY_PHASE" != stage && "$RECOVERY_PHASE" != telemt-smoke ]]; then
             PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
           fi
           python3 - "$target" <<'PY'
@@ -166,6 +166,26 @@ jobs:
           PYCODE
           echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - name: Run bounded replacement Telemt loopback smoke only
+        if: inputs.phase == 'telemt-smoke'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-telemt-smoke"
+          mkdir -m 0700 "$bundle"
+          cp nodekit/{telemt_stage,install_components,nodekit}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,replacement_telemt_smoke}.py "$bundle/"
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          digest=$(PYTHONPATH=nodekit python3 -c 'import hashlib; from telemt_stage import download; print(hashlib.sha256(download("x86_64")).hexdigest())')
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          [[ $(ssh "${opts[@]}" "root@$TARGET_IP" 'uname -m') == x86_64 ]]
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-telemt.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-telemt\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/replacement_telemt_smoke.py' --target '$remote/target.json' --binary-sha256 '$digest'"
       - name: Install or check reviewed trust, then perform only the selected signed phase
         if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation' || inputs.phase == 'delivery'
         env:
