@@ -58,3 +58,15 @@ raw secrets in a manifest and never include secret values in Actions logs.
 No backup was decrypted, restored, written or fetched from any old host
 during this preparation. A current authenticated encrypted backup and an
 independent recovery rehearsal are still prerequisites to production migration.
+
+`verify_protected_backup.py` is the implemented offline preflight for the
+signed manifest and an immutable, non-armored age v1 ciphertext. It verifies
+an independently pinned Ed25519 signer, strict schema, UTC capture time,
+exact trusted app/infra commits, expected recipient fingerprint and minimum
+migration level, then streams the ciphertext SHA-256 and exact size from a
+protected same-inode file. It rejects symlinks, unsafe permissions and
+tampering. The result explicitly distinguishes ciphertext verification from
+decryption and restore: both remain false. Tests use only a synthetic opaque
+fixture, not any real customer archive. Actual decryption and isolated
+PostgreSQL restore remain blocked until the authorized existing encrypted
+archive and independent recovery key are located.
