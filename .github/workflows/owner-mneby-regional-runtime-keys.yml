@@ -1,0 +1,60 @@
+name: Audit exact regional runtime keys and safe DNS endpoint metadata
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-regional-runtime-keys.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess,re,pathlib,urllib.parse
+          def sh(*x):return subprocess.check_output(x,stderr=subprocess.DEVNULL,text=True).strip()
+          units=['mnebyvpn-by-de-dns-meter.service','mnebyvpn-fi-dns-meter.service','mnebyvpn-fi-dns-publisher.service','mnebyvpn-awg-delivery.service']
+          def envpid(pid):
+              d={}
+              for x in pathlib.Path('/proc/'+str(pid)+'/environ').read_bytes().split(b'\0'):
+                  if b'=' not in x:continue
+                  k,v=x.split(b'=',1)
+                  try:d[k.decode()]=v.decode()
+                  except UnicodeError:continue
+              return d
+          for n in units:
+              rootpid=int(sh('systemctl','show',n,'-p','MainPID','--value'))
+              group=sh('systemctl','show',n,'-p','ControlGroup','--value')
+              pids=set([rootpid])
+              procs=pathlib.Path('/sys/fs/cgroup'+group+'/cgroup.procs')
+              if procs.is_file():pids.update(int(x) for x in procs.read_text().split())
+              rows=[]
+              for pid in pids:
+                  try:
+                      env=envpid(pid);cn=pathlib.Path('/proc/'+str(pid)+'/comm').read_text().strip();cmd=pathlib.Path('/proc/'+str(pid)+'/cmdline').read_bytes().split(b'\0')
+                  except OSError:continue
+                  entry=[]
+                  for a in cmd:
+                      try:t=a.decode()
+                      except UnicodeError:continue
+                      if re.fullmatch(r'(?:/root/mnebyvpn-controller/|/opt/mnebyvpn/|apps/service/src/)[A-Za-z0-9._/-]+\.(?:ts|js|py|sh|mjs)',t):entry.append(t)
+                  keys=[k for k in env if re.fullmatch('[A-Z][A-Z0-9_]*',k)]
+                  paths={k:v for k,v in env.items() if k.endswith(('_FILE','_PATH')) and v.startswith('/') and re.fullmatch('/[A-Za-z0-9._/-]+',v) and pathlib.Path(v).is_file() and v.startswith(('/root/mnebyvpn-controller/','/etc/mnebyvpn/','/opt/mnebyvpn/'))}
+                  rows.append({'process':cn,'approved_entrypoint':entry,'keys':sorted(keys),'approved_file_refs':paths})
+              print(json.dumps({'unit':n,'processes':rows,'no_values':True}))
+          for name in ['mnebyvpn-vpn-worker','mnebydns-personal-dot','mnebydns-personal-dot-private','mnebydns-personal-dot-private-previous-20261117']:
+              d=json.loads(sh('docker','inspect',name))[0]
+              e=dict(x.split('=',1) for x in d['Config']['Env'] if '=' in x)
+              meta={}
+              for k,v in e.items():
+                  if k in ('MNEBYDNS_PERSONAL_MAPPED_DOT_SERVERNAME','MNEBYDNS_PERSONAL_DIRECT_DOT_SERVERNAME','MNEBYDNS_PERSONAL_MAPPED_DOT_TLS_SERVER_NAME','MNEBYDNS_PERSONAL_DIRECT_DOT_TLS_SERVER_NAME') and re.fullmatch(r'[A-Za-z0-9.-]+',v):meta[k]=v
+                  if 'HEALTH' in k and isinstance(v,str) and v.startswith('http://'):
+                      u=urllib.parse.urlsplit(v)
+                      if u.hostname in ('127.0.0.1','localhost','10.66.77.2') and u.port in (8855,8857,8859) and u.path in ('/healthz','/readyz','/'):meta[k]=v.split('?')[0]
+              print(json.dumps({'container':name,'approved_endpoint_metadata':meta,'env_keys':sorted(e.keys())}))
+          PY
