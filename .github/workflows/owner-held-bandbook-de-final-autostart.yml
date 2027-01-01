@@ -1,0 +1,39 @@
+name: Enable already-running reviewed private DE relay units without restart
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-held-bandbook-de-final-autostart.yml']
+permissions: {contents: read}
+jobs:
+  enable:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import hashlib,pathlib,subprocess,json,urllib.request
+          names=['bandbook-frp-production-de-guard.service','bandbook-frp-production-de-server.service','bandbook-frp-production-de-client.service']
+          old=['mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service']
+          def run(*a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,timeout=15).decode().strip()
+          assert pathlib.Path('/root/planeta-de-bandbook-relay-held-20270101/ACTIVATE_FINAL_PRIVATE_APPROVED').exists()
+          assert not pathlib.Path('/etc/mnebyvpn/planeta-private-rpc-apply-approved.json').exists()
+          assert hashlib.sha256(pathlib.Path('/etc/nginx/conf.d/tproxy-web-ru-bridge.conf').read_bytes()).hexdigest()=="566ecf094a912e093095213b3ee00ce5bbfb9403b612a7c6642d155e34fbcdea"
+          assert all(run('systemctl','is-active',n)=='active' for n in names+old)
+          before=[run('systemctl','show',n,'-p','MainPID','--value') for n in names+old]
+          def check():
+              r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:13002/',headers={'Host':'bandbook.site'}),timeout=5)
+              assert r.status==200 and hashlib.sha256(r.read()).hexdigest()=="1738fedb46eb8435d62bdc87deeed55fcb9b5cde98703790d40c6423e461a68c"
+          check()
+          guard=run('nft','list','table','inet','bandbook_frp_held')
+          assert '62.173.154.194 tcp dport 41908 accept' in guard and 'tcp dport 41908 drop' in guard
+          run('systemctl','enable',*names)
+          assert all(run('systemctl','is-enabled',n)=='enabled' for n in names)
+          assert before==[run('systemctl','show',n,'-p','MainPID','--value') for n in names+old]
+          check()
+          print(json.dumps({'exact_three_autostart_enabled':True,'same_processes':True,'source_guard_unchanged':True,'actual_reverse_digest_match':True,'old_decoy_unchanged':True,'writer_gate_absent':True}))
+          PY
