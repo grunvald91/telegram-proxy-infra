@@ -1,0 +1,35 @@
+name: Scoped MNEBY canonical ACL metadata
+on:
+  push:
+    branches: [ops/planeta-mneby-current-role-metadata-20270102]
+    paths: ['.github/workflows/owner-mneby-exact-acl-metadata.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@188.120.254.223 'python3 -' <<'PY'
+          import json,subprocess
+          def sql(db,q):
+            return json.loads(subprocess.check_output(["docker","exec","mnebyvpn-stage-postgres","sh","-c",'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -At -c "$2"',"sh",db,q],text=True,stderr=subprocess.DEVNULL).strip())
+          def wrap(q):return 'SELECT coalesce(json_agg(t),\'[]\'::json) FROM ('+q+') t'
+          scope="r.rolname LIKE 'mnebyvpn_%' AND r.rolname<>'mnebyvpn_stage'"
+          result={}
+          for db in ('mnebyvpn_public','mnebyvpn_stage'):
+            result[db]={}
+            result[db]['relations']=sql(db,wrap("SELECT r.rolname AS role,c.relname AS object,c.relkind AS kind,a.privilege_type AS privilege,a.is_grantable FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid=a.grantee WHERE n.nspname='public' AND "+scope+" ORDER BY 1,2,4"))
+            result[db]['columns']=sql(db,wrap("SELECT r.rolname AS role,c.relname AS object,t.attname AS column,a.privilege_type AS privilege,a.is_grantable FROM pg_attribute t JOIN pg_class c ON c.oid=t.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL aclexplode(t.attacl) a JOIN pg_roles r ON r.oid=a.grantee WHERE n.nspname='public' AND "+scope+" ORDER BY 1,2,3,4"))
+            result[db]['routines']=sql(db,wrap("SELECT r.rolname AS role,p.proname AS object,pg_get_function_identity_arguments(p.oid) AS arguments,a.privilege_type AS privilege,a.is_grantable FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN LATERAL aclexplode(p.proacl) a JOIN pg_roles r ON r.oid=a.grantee WHERE n.nspname='public' AND "+scope+" ORDER BY 1,2,3,4"))
+            result[db]['schema']=sql(db,wrap("SELECT r.rolname AS role,n.nspname AS object,a.privilege_type AS privilege,a.is_grantable FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a JOIN pg_roles r ON r.oid=a.grantee WHERE n.nspname='public' AND "+scope+" ORDER BY 1,2,3"))
+          result['memberships']=sql('postgres',wrap("SELECT r.rolname AS role,m.rolname AS member,a.admin_option FROM pg_auth_members a JOIN pg_roles r ON r.oid=a.roleid JOIN pg_roles m ON m.oid=a.member WHERE r.rolname LIKE 'mnebyvpn_%' AND m.rolname LIKE 'mnebyvpn_%' ORDER BY 1,2"))
+          result['database_acl']=sql('postgres',wrap("SELECT r.rolname AS role,d.datname AS database,a.privilege_type AS privilege,a.is_grantable FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a JOIN pg_roles r ON r.oid=a.grantee WHERE d.datname IN ('mnebyvpn_public','mnebyvpn_stage') AND "+scope+" ORDER BY 1,2,3"))
+          print('ACL_METADATA '+json.dumps(result,sort_keys=True,separators=(',',':')))
+          PY
