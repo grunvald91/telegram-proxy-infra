@@ -1,0 +1,65 @@
+name: RU188 isolated Flight and BandSync writer inventory (read only)
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/ru188-flight-bandsync-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    environment: node-fi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned RU188 read-only exact service and database-writer metadata
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          units = {
+            'flight-bot.service': '/opt/flight_bot',
+            'flight-passenger-web.service': '/opt/flight_bot',
+            'bandsongbook-sync.service': '/opt/bandsongbook-sync',
+          }
+          result = {'units': [], 'cwd_processes': [], 'flight_pg_sessions': None, 'bandsync_db_holders': [], 'read_only': True}
+          for name, expected in units.items():
+            p = subprocess.run(['systemctl','show',name,'-p','Id','-p','LoadState','-p','ActiveState','-p','SubState','-p','MainPID','-p','WorkingDirectory'],capture_output=True,text=True,timeout=10,check=True)
+            data=dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
+            if data.get('Id')!=name or data.get('LoadState')!='loaded' or data.get('WorkingDirectory')!=expected:
+              raise RuntimeError('unexpected service metadata')
+            result['units'].append({'unit':name,'state':data.get('ActiveState'),'substate':data.get('SubState'),'mainpid':int(data.get('MainPID','0')),'cwd':expected})
+          # Only relevant cwd and cgroup names, never command arguments or environments.
+          for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+              cwd=os.readlink(proc/'cwd')
+              if not any(cwd==x or cwd.startswith(x+'/') for x in units.values()): continue
+              cg=(proc/'cgroup').read_text()
+              matching=[u for u in units if '/'+u in cg]
+              result['cwd_processes'].append({'pid':int(proc.name),'unit':matching[0] if len(matching)==1 else 'unmatched','scope':'flight' if cwd.startswith('/opt/flight_bot') else 'bandsync'})
+            except (FileNotFoundError,PermissionError,ProcessLookupError,OSError): pass
+          q="SELECT count(*) FROM pg_stat_activity WHERE datname='flight_bot' AND pid<>pg_backend_pid() AND backend_type='client backend'"
+          pg=subprocess.run(['runuser','-u','postgres','--','psql','-X','-A','-t','-v','ON_ERROR_STOP=1','-d','flight_bot','-c',q],capture_output=True,text=True,timeout=15,check=True)
+          if not re.fullmatch(r'\d+',pg.stdout.strip()): raise RuntimeError('unexpected PG metadata')
+          result['flight_pg_sessions']=int(pg.stdout.strip())
+          for db in ('sync.db','sync.db-wal','sync.db-shm'):
+            path=Path('/opt/bandsongbook-sync')/db
+            if not path.exists(): continue
+            f=subprocess.run(['fuser',str(path)],capture_output=True,text=True,timeout=10)
+            if f.returncode not in (0,1): raise RuntimeError('file-holder inventory failed')
+            result['bandsync_db_holders'].append({'file':db,'pids':[int(n) for n in re.findall(r'\b\d+\b',f.stdout)]})
+          print(json.dumps(result,sort_keys=True))
+          PY
