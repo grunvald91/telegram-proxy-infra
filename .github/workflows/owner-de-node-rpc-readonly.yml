@@ -1,0 +1,47 @@
+name: DE89 signed node RPC current metadata only
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-de-node-rpc-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@89.125.90.101 'python3 -' <<'PY'
+          import subprocess,pathlib,re,json,os,hashlib,stat
+          def out(a):return subprocess.check_output(a,stderr=subprocess.DEVNULL,text=True)
+          s=out(['ss','-ltnp','sport = :18944']);owners=[]
+          for line in s.splitlines()[1:]:
+            for x in set(re.findall(r'pid=([0-9]+)',line)):
+              proc=pathlib.Path('/proc')/x
+              if not proc.exists():continue
+              units=list(set(re.findall(r'([A-Za-z0-9_.@:-]+\.service)',(proc/'cgroup').read_text())))
+              argv=(proc/'cmdline').read_bytes().split(b'\0')
+              # Only expected safe provisioner filename and hash, never args.
+              files=[]
+              for a in argv:
+                v=a.decode(errors='ignore')
+                if re.fullmatch(r'/(?:usr/local/sbin|opt/mnebyvpn[^\s/]*)/[A-Za-z0-9_.-]*provisioner[A-Za-z0-9_.-]*\.py',v):
+                  p=pathlib.Path(v)
+                  if p.is_file():files.append({'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+              owners.append({'bind':line.split()[3],'exe':os.readlink(proc/'exe'),'units':units,'source_files':files})
+          for u in set(x for v in owners for x in v['units']):
+            props=out(['systemctl','show',u,'--property=FragmentPath,EnvironmentFiles,ActiveState,Restart,KillMode,Type,User,MainPID']).splitlines()
+            print(json.dumps({'unit':u,'safe_properties':props}))
+          d=pathlib.Path('/var/lib/mnebyvpn-vpn/state.json')
+          state={'present':d.is_file(),'regular':d.is_file() and not d.is_symlink()}
+          if state['regular']:
+            st=d.stat();state.update({'owner':st.st_uid,'mode':oct(stat.S_IMODE(st.st_mode)),'bytes':st.st_size})
+            j=json.loads(d.read_text());state['dictionary']=isinstance(j,dict);state['count']=len(j) if isinstance(j,dict) else None
+            if isinstance(j,dict):state['record_keys_union']=sorted(set(k for v in j.values() if isinstance(v,dict) for k in v))
+          print(json.dumps({'rpc_owners':owners,'state_metadata_only':state,'port18945_free':not bool(out(['ss','-H','-ltn','sport = :18945']).strip()),'no_actual_caller':True}))
+          PY
