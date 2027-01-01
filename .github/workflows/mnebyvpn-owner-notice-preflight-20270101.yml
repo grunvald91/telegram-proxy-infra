@@ -1,0 +1,36 @@
+name: MNEBYVPN migration notice preflight 2027-01-01
+on:
+  push:
+    branches: [ops/notice-migration-20270101]
+    paths: [.github/workflows/mnebyvpn-owner-notice-preflight-20270101.yml]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read-only preflight
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          command -v sshpass >/dev/null || { sudo apt-get -qq update; sudo apt-get -qq install sshpass; }
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts" -o ConnectTimeout=20 root@188.120.254.223 'docker exec -i mnebyvpn-purchase-notices node --input-type=module' <<'JS'
+          import {Pool} from 'pg';
+          const token=process.env.TELEGRAM_TOKEN_BOT;
+          const pool=new Pool({connectionString:process.env.DATABASE_URL,max:1,connectionTimeoutMillis:5000});
+          try {
+            if(process.env.MNEBYVPN_ENV!=='production' || !token || !process.env.DATABASE_URL) throw Error();
+            const r=await fetch('https://api.telegram.org/bot'+token+'/getMe',{signal:AbortSignal.timeout(15000)});
+            const j=await r.json();
+            if(!r.ok||!j.ok||!j.result?.is_bot||!/^[a-zA-Z0-9_]+$/.test(j.result.username)) throw Error();
+            const q=await pool.query("SELECT COUNT(DISTINCT telegram_user_id)::integer AS users FROM accounts WHERE telegram_user_id > 0");
+            const n=await pool.query("SELECT COUNT(DISTINCT a.telegram_user_id)::integer AS active FROM accounts a JOIN entitlements e ON e.account_id=a.id WHERE a.telegram_user_id > 0 AND e.state='ACTIVE' AND e.expires_at>now()");
+            console.log('verified_bot=@'+j.result.username);
+            console.log('registered_bot_accounts='+q.rows[0].users+' active_entitlement_accounts='+n.rows[0].active);
+          } catch {console.log('PREFLIGHT_FAILED'); process.exitCode=1;}
+          finally {await pool.end();}
+          JS
