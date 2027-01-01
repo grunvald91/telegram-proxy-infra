@@ -1,0 +1,23 @@
+name: Read-only BandBook www recursive DNS and public HTTPS
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/bandbook-www-postcutover.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Public recursive readback and no-data HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for server in 1.1.1.1 8.8.8.8 9.9.9.9; do
+            echo "RECURSIVE $server"
+            dig +time=4 +tries=2 @"$server" www.bandbook.site A +noall +answer
+          done
+          for host in bandbook.site www.bandbook.site; do
+            curl --noproxy '*' --fail --silent --show-error --connect-timeout 10 --max-time 20 -o /dev/null -w "PUBLIC_TLS host=$host remote=%{remote_ip} status=%{http_code}\n" "https://$host/"
+          done
