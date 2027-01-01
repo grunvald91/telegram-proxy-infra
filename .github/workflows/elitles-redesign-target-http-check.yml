@@ -1,0 +1,32 @@
+name: External exact Elitles redesign fixed-IP HTTP verification
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/elitles-redesign-target-http-check.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify safe pages only, no form or DNS change
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf -- "$d"' EXIT
+          failed=0
+          for p in / /contacts.html; do
+            set +e
+            code=$(curl --noproxy '*' --resolve redesign.elitles-sochi.ru:80:62.173.154.194 --silent --show-error --connect-timeout 10 --max-time 20 -D "$d/h" -o "$d/b" -w '%{http_code}' "http://redesign.elitles-sochi.ru$p")
+            rc=$?
+            set -e
+            echo "FIXED_HTTP path=$p status=$code curl=$rc"
+            if [ "$rc" != 0 ] || [ "$code" != 200 ]; then failed=1; continue; fi
+            grep -i '^Content-Type:' "$d/h" | tr -d '\r' || true
+            if grep -Eqi "^Content-Security-Policy:.*form-action 'none'" "$d/h"; then echo "CSP_FORM_ACTION_NONE_PASS path=$p"; else failed=1; fi
+            if grep -q '<title>' "$d/b"; then echo "HTML_TITLE_PRESENT path=$p bytes=$(wc -c < "$d/b")"; else failed=1; fi
+          done
+          exit "$failed"
