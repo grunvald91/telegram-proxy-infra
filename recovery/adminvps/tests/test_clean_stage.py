@@ -68,5 +68,8 @@ class CleanStageContract(unittest.TestCase):
         self.assertIn('persist-credentials: false',text)
         self.assertIn('LIVE_CUSTOMER_PUBLICATION=false',text)
         self.assertNotIn('repository_dispatch:',text)
+        self.assertIn("if: inputs.phase == 'enrollment'", text)
+        self.assertIn("REPLACEMENT_ENROLLMENT_TRUST_ONLY=true", text)
+        self.assertIn("if: inputs.phase == 'stage'", text)
 
 if __name__=='__main__': unittest.main()

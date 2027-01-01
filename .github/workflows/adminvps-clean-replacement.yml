@@ -8,6 +8,12 @@ name: Clean replacement node (GitHub source only)
         description: Approved replacement node ID (committed recovery/adminvps/targets JSON)
         required: true
         type: string
+      phase:
+        description: Prepare inactive services, or install verified public enrollment trust
+        required: true
+        default: stage
+        type: choice
+        options: [stage, enrollment]
 permissions:
   contents: read
 concurrency:
@@ -48,10 +54,12 @@ jobs:
     environment: adminvps-clean-recovery
     env:
       NODE_ID: ${{ inputs.node_id }}
+      RECOVERY_PHASE: ${{ inputs.phase }}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - uses: actions/setup-go@v6
+        if: inputs.phase == 'stage'
         with:
           go-version: '1.25.4'
           check-latest: false
@@ -64,8 +72,12 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
           python3 recovery/adminvps/clean_stage.py --target "$target" --mode plan >/dev/null
+          if [[ "$RECOVERY_PHASE" == enrollment ]]; then
+            PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
+          fi
           python3 - "$target" <<'PY'
           import json,os,pathlib,sys
           obj=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -87,6 +99,7 @@ jobs:
           [[ $(ssh-keygen -lf "$RUNNER_TEMP/recovery-known-hosts" -E sha256 | awk '{print $2}') == "$TARGET_FP" ]]
           ssh-keygen -y -P '' -f "$RUNNER_TEMP/recovery-key" >/dev/null
       - name: Build exactly the reviewed upstream AWG versions
+        if: inputs.phase == 'stage'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -104,6 +117,7 @@ jobs:
           install -m 0755 tools/src/wg "$RUNNER_TEMP/recovery-bundle/awg"
           install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/recovery-bundle/awg-quick"
       - name: Send verified GitHub sources only to the new pinned node
+        if: inputs.phase == 'stage'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -132,6 +146,30 @@ jobs:
           scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
           ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/clean_stage.py' --target '$remote/target.json' --bundle '$remote' --manifest '$remote/manifest.json' --mode stage"
           echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
+          echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - name: Install independently reviewed public enrollment trust on the new pinned node
+        if: inputs.phase == 'enrollment'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-enrollment"
+          mkdir -m 0700 "$bundle"
+          cp recovery/adminvps/{clean_stage,enrollment_stage}.py "$bundle/"
+          cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage}.py "$bundle/"
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          cp "recovery/adminvps/targets/$NODE_ID.enrollment.json" "$bundle/trust.json"
+          handler_sha=$(sha256sum "$bundle/fi_enrollment_ssh.py" | awk '{print $1}')
+          [[ "$handler_sha" =~ ^[a-f0-9]{64}$ ]]
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-enrollment.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-enrollment\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          for mode in stage check; do
+            ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/enrollment_stage.py' --target '$remote/target.json' --trust '$remote/trust.json' --handler '$remote/fi_enrollment_ssh.py' --handler-sha256 '$handler_sha' --mode $mode"
+          done
+          echo 'REPLACEMENT_ENROLLMENT_TRUST_ONLY=true'
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
       - name: Remove ephemeral runner credentials
         if: always()
