@@ -39,3 +39,5 @@ jobs:
           trap cleanup EXIT
           tar -C ops/migration-sealed-20270101 -cf - migration-backup.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem | sshpass -e ssh -T "${opts[@]}" root@"$HOST" "umask 077; tar -C '$stage' -xf -"
           sshpass -e ssh -T "${opts[@]}" root@"$HOST" "python3 -E -s -B '$stage/migration-backup.py' --source 'ru188'"
+
+# Retest fixture without accessing real Docker storage.

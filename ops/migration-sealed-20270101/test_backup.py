@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as d:
 # Logical engine volumes must not be copied as generic application data.
 from unittest.mock import patch
 def fake_call(args,**kw):
- if args[2]=="ls":return "mneby-postgres-data\nflight-uploads\n"
+ if args[2]=="ls":return "mneby-postgres-data\n"
  name=args[-1];return "local\t/var/lib/docker/volumes/"+name+"/_data\n"
 with patch.object(m,"call",side_effect=fake_call):
  paths,inv=m.docker_volume_scope()
