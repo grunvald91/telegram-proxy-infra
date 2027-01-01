@@ -88,5 +88,11 @@ class CleanStageContract(unittest.TestCase):
         self.assertIn("if: inputs.phase == 'enrollment'", text)
         self.assertIn("REPLACEMENT_ENROLLMENT_TRUST_ONLY=true", text)
         self.assertIn("if: inputs.phase == 'stage'", text)
+        self.assertIn("options: [stage, enrollment, material, activation]",text)
+        self.assertIn("inputs.phase == 'activation' && secrets.RECOVERY_AWG_RUNTIME_APPROVAL",text)
+        self.assertLess(text.index("--mode plan --approval"),text.index("--mode activate --approval"))
+        self.assertIn("modes=(check)",text)
+        self.assertIn("verify_material_export.py",text)
+        self.assertIn("path: ${{ runner.temp }}/replacement-public/",text)
 
 if __name__=='__main__': unittest.main()

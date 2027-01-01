@@ -12,6 +12,7 @@ from test_enrollment_stage import keypair,target,trust
 import test_replacement_awg_policy
 from amneziawg_stage import make_config
 import replacement_awg_activation as activation
+import verify_material_export
 
 class ReplacementActivate(unittest.TestCase):
     def real_fixture(self,folder):
@@ -51,6 +52,12 @@ class ReplacementActivate(unittest.TestCase):
                 exported=activation.export_material(node,run=root,runner=runner)
                 self.assertEqual(exported["material"],material)
                 self.assertEqual(exported["materialSha256"],activation.policy.material_digest(material))
+                t=activation.runtime.read_json(node/"replacement-target.json")
+                u=activation.runtime.read_json(node/"replacement-trust.json")
+                node_pub=(node/"identity/node-public.spki").read_bytes()
+                self.assertEqual(verify_material_export.verify(t,u,exported,node_pub),exported["materialSha256"])
+                with self.assertRaises(ValueError):
+                    verify_material_export.verify(t,u,exported|{"materialSha256":"a"*64},node_pub)
                 (root/"msg").write_bytes(activation.policy.attestation_message(material))
                 (root/"sig").write_bytes(base64.urlsafe_b64decode(exported["nodeSignature"]+"=="))
                 subprocess.run(["openssl","pkeyutl","-verify","-pubin","-keyform","DER","-inkey",str(node/"identity/node-public.spki"),

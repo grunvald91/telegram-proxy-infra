@@ -9,11 +9,11 @@ name: Clean replacement node (GitHub source only)
         required: true
         type: string
       phase:
-        description: Prepare inactive services, or install verified public enrollment trust
+        description: Stage, verify public enrollment trust, export material, or activate a signed peerless AWG runtime
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment]
+        options: [stage, enrollment, material, activation]
 permissions:
   contents: read
 concurrency:
@@ -45,7 +45,7 @@ jobs:
           set -Eeuo pipefail
           python3 -m unittest discover -s recovery/adminvps/tests -v
           python3 -m unittest discover -s nodekit/tests -p 'test_awg_peer_grants.py' -v
-          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs
+          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
@@ -77,10 +77,10 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
-          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
           python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
-          if [[ "$RECOVERY_PHASE" == enrollment ]]; then
+          if [[ "$RECOVERY_PHASE" != stage ]]; then
             PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
           fi
           python3 - "$target" <<'PY'
@@ -150,10 +150,25 @@ jobs:
           trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
           scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
           ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/clean_stage.py' --target '$remote/target.json' --bundle '$remote' --manifest '$remote/manifest.json' --mode stage"
+          # Export only the clean new node's PUBLIC SPKI and the independently
+          # built runner's AWG hashes. Never fetch any old host files.
+          public="$RUNNER_TEMP/replacement-public"
+          mkdir -m 0700 "$public"
+          ssh "${opts[@]}" "root@$TARGET_IP" "cat '/var/lib/mnebyvpn-nodekit/$NODE_ID/identity/node-public.spki'" > "$public/node-public.spki"
+          python3 - "$bundle/manifest.json" "$public" <<'PYCODE'
+          import hashlib,json,pathlib,sys
+          manifest=json.loads(pathlib.Path(sys.argv[1]).read_text()); dest=pathlib.Path(sys.argv[2])
+          pub=(dest/'node-public.spki').read_bytes()
+          assert len(pub)==44 and pub.startswith(bytes.fromhex('302a300506032b6570032100'))
+          (dest/'build-sha.json').write_text(json.dumps({k:manifest[k] for k in ('awg','awg-quick','amneziawg-go')},sort_keys=True))
+          (dest/'node-public-sha256.txt').write_text(hashlib.sha256(pub).hexdigest()+'\n')
+          PYCODE
           echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
-      - name: Install independently reviewed public enrollment trust on the new pinned node
-        if: inputs.phase == 'enrollment'
+      - name: Install or check reviewed trust, then perform only the selected signed phase
+        if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation'
+        env:
+          APPROVAL_JSON: ${{ inputs.phase == 'activation' && secrets.RECOVERY_AWG_RUNTIME_APPROVAL || '' }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -178,12 +193,56 @@ jobs:
           remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-enrollment.XXXXXXXX')
           [[ "$remote" =~ ^/run/mneby-clean-enrollment\.[A-Za-z0-9]{8}$ ]]
           trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          if [[ "$RECOVERY_PHASE" == activation ]]; then
+            test -n "$APPROVAL_JSON"
+            printf '%s\n' "$APPROVAL_JSON" > "$bundle/approved-runtime.json"
+            PYTHONPATH="$bundle" python3 -B - "$bundle/approved-runtime.json" <<'PYCODE'
+          import json,pathlib,sys
+          from clean_stage import no_duplicates
+          from replacement_awg_policy import message
+          approval=pathlib.Path(sys.argv[1])
+          assert 1<=approval.stat().st_size<=4096
+          obj=json.loads(approval.read_text(),object_pairs_hook=no_duplicates)
+          assert obj['approvalRevision']==1
+          message(obj)
+          PYCODE
+          fi
           scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
-          for mode in stage check; do
+          modes=(check)
+          if [[ "$RECOVERY_PHASE" == enrollment ]]; then modes=(stage check); fi
+          for mode in "${modes[@]}"; do
             ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/enrollment_stage.py' --target '$remote/target.json' --trust '$remote/trust.json' --handler '$remote/fi_enrollment_ssh.py' --handler-sha256 '$handler_sha' --mode $mode"
           done
-          echo 'REPLACEMENT_ENROLLMENT_TRUST_ONLY=true'
+          runtime=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_activation.py
+          case "$RECOVERY_PHASE" in
+            enrollment)
+              echo 'REPLACEMENT_ENROLLMENT_TRUST_ONLY=true'
+              ;;
+            material)
+              public="$RUNNER_TEMP/replacement-public"
+              mkdir -m 0700 "$public"
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$runtime' --node-id '$NODE_ID' --mode export" > "$public/awg-material.json"
+              ssh "${opts[@]}" "root@$TARGET_IP" "cat '/var/lib/mnebyvpn-nodekit/$NODE_ID/identity/node-public.spki'" > "$public/node-public.spki"
+              PYTHONPATH="$bundle" python3 -B recovery/adminvps/verify_material_export.py --target "$bundle/target.json" --trust "$bundle/trust.json" --material "$public/awg-material.json" --node-spki "$public/node-public.spki"
+              ;;
+            activation)
+              # Controller private key NEVER reaches Actions. The separately
+              # issued signed approval is the only input; plan verifies it before
+              # any activation transaction or service state change.
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$runtime' --node-id '$NODE_ID' --mode plan --approval '$remote/approved-runtime.json'"
+              ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_ACTIVATION=enabled python3 '$runtime' --node-id '$NODE_ID' --mode activate --approval '$remote/approved-runtime.json'"
+              ;;
+            *) exit 2 ;;
+          esac
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - name: Retain only replacement public enrollment evidence
+        if: inputs.phase == 'stage' || inputs.phase == 'material'
+        uses: actions/upload-artifact@v4
+        with:
+          name: replacement-public-${{ inputs.node_id }}-${{ inputs.phase }}
+          path: ${{ runner.temp }}/replacement-public/
+          if-no-files-found: error
+          retention-days: 1
       - name: Remove ephemeral runner credentials
         if: always()
-        run: rm -f -- "$RUNNER_TEMP/recovery-key" "$RUNNER_TEMP/recovery-known-hosts"
+        run: rm -f -- "$RUNNER_TEMP/recovery-key" "$RUNNER_TEMP/recovery-known-hosts" "$RUNNER_TEMP/recovery-enrollment/approved-runtime.json"

@@ -53,7 +53,7 @@ function rootPath(path){
   const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.uid!==0||(s.mode&0o077)!==0)die();
   return path;
 }
-function protectedRead(path,maximum){
+export function protectedRead(path,maximum){
   rootPath(path);
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{const st=fstatSync(fd);if(!st.isFile()||st.uid!==0||(st.mode&0o077)!==0||st.nlink!==1||st.size<1||st.size>maximum)die();
