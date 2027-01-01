@@ -75,7 +75,8 @@ RUNTIME_FILES = ("clean_stage.py", "enrollment_stage.py", "fi_enrollment_ssh.py"
                  "fi_public_enrollment_stage.py", "install_components.py",
                  "fi_awg_production_policy.py", "awg_lifecycle.py", "awg_peer_grants.py",
                  "replacement_awg_policy.py", "replacement_awg_runtime.py",
-                 "replacement_awg_grants.py", "replacement_awg_service.py", "replacement_awg_egress.py")
+                 "replacement_awg_grants.py", "replacement_awg_service.py", "replacement_awg_egress.py",
+                 "replacement_awg_guard.py", "replacement_awg_units.py")
 
 
 def install_runtime(bundle: Path, app: Path, *, install: bool):
@@ -120,6 +121,8 @@ def stage(target: dict, trust: dict, node: Path, app: Path, ssh_dir: Path,
     protected_dir(app, private=False, create=install)
     if runtime_bundle is not None:
         install_runtime(runtime_bundle, app, install=install)
+        from replacement_awg_units import install_units
+        install_units(node.name, install=install)
     # Never modify an existing differing key or handler. The forced-command
     # entry is last, after both durable code and trusted public SPKI exist.
     write_once(app / "replacement-enrollment.py", handler, install=install)

@@ -23,6 +23,7 @@ from fi_public_enrollment_stage import protected_read
 from replacement_awg_policy import NODE, pool
 import replacement_awg_runtime as runtime
 from replacement_awg_service import require_running
+import replacement_awg_guard as guard
 
 RUN = Path("/run")
 FORWARD = Path("/proc/sys/net/ipv4/ip_forward")
@@ -145,6 +146,7 @@ def up(node,*,run=RUN,forward=FORWARD,runner=subprocess.run):
     expected=rules(node,approval["approved_pool"],approval["approved_egress"])
     with lock(node,run):
         require_running(node,runner=runner)
+        guard.verify(node,approval=approval,runner=runner)
         path=paths(node,run)[1]
         try:
             old=load_state(node,path)
@@ -169,6 +171,7 @@ def up(node,*,run=RUN,forward=FORWARD,runner=subprocess.run):
                 ipt(runner,table,"-I",chain,["1",*args])
             set_forward(runner,forward,"1")
             require_running(node,runner=runner)
+            guard.verify(node,approval=approval,runner=runner)
             require(len(owned_rules(node,runner))==len(expected) and
                     all(ipt(runner,t,"-C",c,a,check=False).returncode==0 for t,c,a in expected),
                     "Egress rule installation not verified")

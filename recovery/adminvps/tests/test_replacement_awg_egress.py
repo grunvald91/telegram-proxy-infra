@@ -50,7 +50,7 @@ class ReplacementEgress(unittest.TestCase):
             root,node,forward,network,approval=self.setup_fake(folder)
             for previous in ("0","1"):
                 forward.write_text(previous)
-                with patch.object(egress,"lock",return_value=contextlib.nullcontext()),patch.object(egress,"protected_read",side_effect=lambda p,*args:p.read_bytes()),patch.object(egress.runtime,"validate",return_value=approval),patch.object(egress,"require_running"):
+                with patch.object(egress,"lock",return_value=contextlib.nullcontext()),patch.object(egress,"protected_read",side_effect=lambda p,*args:p.read_bytes()),patch.object(egress.runtime,"validate",return_value=approval),patch.object(egress,"require_running"),patch.object(egress.guard,"verify"):
                     expected=egress.rules(node,approval["approved_pool"],approval["approved_egress"])
                     self.assertTrue(egress.up(node,run=root,forward=forward,runner=network)["network_enabled"])
                     self.assertEqual(len(egress.owned_rules(node,network)),4)
@@ -64,7 +64,7 @@ class ReplacementEgress(unittest.TestCase):
     def test_partial_failure_and_orphan_cleanup_without_approval(self):
         with tempfile.TemporaryDirectory() as folder:
             root,node,forward,network,approval=self.setup_fake(folder)
-            with patch.object(egress,"lock",return_value=contextlib.nullcontext()),patch.object(egress,"protected_read",side_effect=lambda p,*args:p.read_bytes()),patch.object(egress.runtime,"validate",return_value=approval),patch.object(egress,"require_running"):
+            with patch.object(egress,"lock",return_value=contextlib.nullcontext()),patch.object(egress,"protected_read",side_effect=lambda p,*args:p.read_bytes()),patch.object(egress.runtime,"validate",return_value=approval),patch.object(egress,"require_running"),patch.object(egress.guard,"verify"):
                 network.fail_insert_at=2
                 with self.assertRaises(subprocess.CalledProcessError):
                     egress.up(node,run=root,forward=forward,runner=network)

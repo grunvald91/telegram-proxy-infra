@@ -20,6 +20,7 @@ from fi_public_enrollment_stage import protected_read
 from replacement_awg_policy import NODE
 import replacement_awg_runtime as runtime
 import replacement_awg_grants as lease
+import replacement_awg_guard as guard
 from awg_peer_grants import (OfflineClock, LedgerLock,
     verify_signature, pinned_controller_key, signed_node_receipt, assert_runtime_peers)
 
@@ -43,6 +44,7 @@ def fail_closed(node, *, runner=subprocess.run):
 
 def admit(node, *, runner=subprocess.run):
     approval=runtime.validate(node,runner=runner)
+    guard.verify(node,approval=approval,runner=runner)
     return lease.LeasePolicy(node.name,approval),approval
 
 def load_state(node, policy):
