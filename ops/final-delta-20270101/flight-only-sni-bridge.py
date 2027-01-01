@@ -104,7 +104,15 @@ def main():
         require(digest(raw)==NEW_SHA and BACKUP.is_file() and not BACKUP.is_symlink(),"rollback gate mismatch")
         old=BACKUP.read_bytes();require(digest(old)==OLD_SHA,"rollback backup mismatch")
         require(digest(read_map()[0])==NEW_SHA,"concurrent map change")
-        write_map(old,st);config_test();reload_nginx()
+        attempted_reload=False
+        try:
+            write_map(old,st);config_test();attempted_reload=True;reload_nginx()
+        except BaseException:
+            current,_=read_map()
+            if digest(current)==OLD_SHA:
+                write_map(raw,st);config_test()
+                if attempted_reload:reload_nginx()
+            raise
         print(json.dumps({"mode":"rollback","scope":HOST,"map_sha256":OLD_SHA,"old_writers_stopped":True,"application_restart":False},sort_keys=True))
 if __name__=="__main__":
     try:main()
