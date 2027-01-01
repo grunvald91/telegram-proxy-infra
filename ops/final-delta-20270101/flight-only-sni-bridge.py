@@ -2,7 +2,7 @@
 """Exact Flight-only old RU188 SNI bridge. BandBook and all unrelated relay map bytes retained.
 No mutation without explicit fresh approval. Never starts/stops application or alters DNS.
 """
-import argparse,datetime as dt,hashlib,json,os,re,stat,subprocess,tempfile
+import argparse,datetime as dt,hashlib,json,os,re,stat,subprocess,tempfile,time
 from pathlib import Path
 HOST="flight-profile.bandbook.site"
 SOURCE_IP="188.120.254.223"
@@ -12,7 +12,7 @@ OLD_SHA="d983881bcfe846ac6b38ec17678d97d9a5a7c3a0f8172019b3a159784b41c457"
 NEW_SHA="7e87dd573ee38cd7eb877409c1592df2d06f83e5b34345341ed6f316996230ff"
 BACKUP_DIR=Path("/root/migration-flight-sni-20270101")
 BACKUP=BACKUP_DIR/("01-mtproxy-443.conf.before-"+OLD_SHA)
-UNITS=("flight-bot.service","flight-passenger-web.service")
+UNITS=("flight-bot.service","flight-passenger-web.service","bandsongbook-sync.service")
 def require(ok,msg):
     if not ok:raise RuntimeError(msg)
 def digest(b):return hashlib.sha256(b).hexdigest()
@@ -91,7 +91,12 @@ def main():
         try:
             write_map(out,st);require(digest(read_map()[0])==NEW_SHA,"replacement mismatch")
             config_test();attempted_reload=True;reload_nginx()
-            probe(SOURCE_IP)
+            for attempt in range(3):
+                try:
+                    probe(SOURCE_IP);break
+                except (RuntimeError,subprocess.SubprocessError,ValueError):
+                    if attempt==2:raise
+                    time.sleep(3)
         except BaseException:
             # Restore only our exact changed hash. Never overwrite concurrent edits.
             current,_=read_map()
