@@ -1,0 +1,62 @@
+name: Audit actual RU DE DoT transport roles by exact approved port references
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+    paths: ['.github/workflows/owner-mneby-ru-de-dot-role-map.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          cat >"$RUNNER_TEMP/metadata.py" <<'PY'
+          import json,subprocess,re,pathlib,hashlib,sys
+          ports={853,1853,8853,8856,8858,8855,8857,8859}
+          rows=subprocess.check_output(['ss','-H','-ltnp'],text=True).splitlines()
+          binds=[]
+          for l in rows:
+              f=l.split(maxsplit=5)
+              if len(f)>4 and f[3].rsplit(':',1)[-1].isdigit() and int(f[3].rsplit(':',1)[-1]) in ports:
+                  binds.append({'local':f[3],'process':re.findall(r'"([A-Za-z0-9._-]+)",pid=',f[-1])})
+          print(json.dumps({'host':sys.argv[1],'binds':binds}))
+          refs=[]
+          def inspect_config(path):
+              try:s=path.read_text()
+              except (UnicodeError,OSError):return
+              if not s:return
+              m=sorted(set(re.findall(r'(?<![0-9])(?:10\.66\.77\.[12]|127\.0\.0\.1|0\.0\.0\.0|89\.125\.90\.101):(?:853|1853|885[356789])\b',s)))
+              # match just approved known port list and only approved directive names
+              lines=[]
+              for l in s.splitlines():
+                  if not l.strip() or l.lstrip().startswith('#'):continue
+                  if not re.search(r'(?<!\d)(?:853|1853|885[356789])(?!\d)',l):continue
+                  d=re.search(r'^\s*(listen|proxy_pass|server|bind|forward|tls|health|proxy_ssl|proxy_protocol)\b',l)
+                  if d:lines.append(d.group(1))
+              if m or lines:refs.append({'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'approved_endpoints':m,'approved_directives':sorted(set(lines))})
+          for root in map(pathlib.Path,['/etc/nginx','/etc/coredns','/etc/mnebydns','/etc/haproxy','/opt/mnebydns','/etc/systemd/system']):
+              if root.exists():
+                  for f in root.rglob('*'):
+                      if f.is_file() and f.stat().st_size<250000 and (f.suffix in ('.conf','.service','.json','.toml','.yaml','.yml') or f.name=='Corefile'):inspect_config(f)
+          for p in pathlib.Path('/proc').iterdir():
+              if not p.name.isdigit():continue
+              try:cn=(p/'comm').read_text().strip();cmd=(p/'cmdline').read_bytes().split(b'\0')
+              except OSError:continue
+              if cn not in ('coredns','nginx','haproxy'):continue
+              paths=[]
+              for arg in cmd:
+                  try:a=arg.decode()
+                  except UnicodeError:continue
+                  if ' ' not in a and a.startswith('/') and len(a)<200 and pathlib.Path(a).is_file() and pathlib.Path(a).stat().st_size<250000:paths.append(a)
+              for path in paths:inspect_config(pathlib.Path(path))
+          print(json.dumps({'host':sys.argv[1],'exact_approved_port_refs':refs,'no_secret_contents':True}))
+          PY
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 - ru188' <"$RUNNER_TEMP/metadata.py"
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 - de89' <"$RUNNER_TEMP/metadata.py"
