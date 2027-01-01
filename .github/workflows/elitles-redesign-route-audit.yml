@@ -20,9 +20,13 @@ jobs:
           done
           for ns in $(dig +short NS elitles-sochi.ru); do
             echo "AUTH $ns"
-            for type in A AAAA CNAME; do dig +time=4 +tries=2 @"$ns" redesign.elitles-sochi.ru "$type" +noall +answer; done
+            for host in redesign.elitles-sochi.ru elitles-sochi.ru www.elitles-sochi.ru; do
+              echo "AUTH_QUERY $host"
+              dig +time=4 +tries=2 @"$ns" "$host" A +noall +comments +answer +authority
+            done
           done
       - name: Exact legacy no-data HTTP status
+        continue-on-error: true
         run: |
           curl --noproxy '*' --resolve redesign.elitles-sochi.ru:80:188.120.254.223 --silent --show-error --max-time 15 -o /dev/null -w 'old exact HTTP %{http_code}\n' http://redesign.elitles-sochi.ru/
           curl --noproxy '*' --resolve redesign.elitles-sochi.ru:80:62.173.154.194 --silent --show-error --max-time 15 -o /dev/null -w 'new exact HTTP %{http_code}\n' http://redesign.elitles-sochi.ru/
