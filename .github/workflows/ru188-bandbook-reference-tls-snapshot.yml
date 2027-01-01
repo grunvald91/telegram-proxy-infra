@@ -1,0 +1,39 @@
+name: RU188 exact valid BandBook/redesign TLS and private road reference sealed
+on:
+  push:
+    branches: [ops/ru188-final-readonly-inventory-20270101]
+    paths: ['.github/workflows/ru188-bandbook-reference-tls-snapshot.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-legacy-small-20270101
+  cancel-in-progress: false
+jobs:
+  final-delta:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned source bounded small legacy encrypted data snapshot
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test -s "$tmp/known"
+          connection=(sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST")
+          "${connection[@]}" 'python3 -B -c "import cryptography"'
+          stage="/var/tmp/mneby-bandbook-reference-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          "${connection[@]}" "umask 077; mkdir -m700 -- '$stage'"
+          cleanup() { "${connection[@]}" "rm -rf -- '$stage'" >/dev/null 2>&1 || true; rm -rf -- "$tmp"; }
+          trap cleanup EXIT
+          tar -C ops/legacy-small-20270101 -cf - bandbook-reference-tls.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem | "${connection[@]}" "umask 077; tar -C '$stage' -xf -"
+          "${connection[@]}" "python3 -E -s -B '$stage/bandbook-reference-tls.py' --source 'ru188'"
