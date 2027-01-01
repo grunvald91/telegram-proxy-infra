@@ -52,6 +52,13 @@ jobs:
           logs=out(['journalctl','-u','ssh','--since','20 minutes ago','--no-pager','-o','cat']).splitlines()
           matched=[x for x in logs if source in x]
           print(json.dumps({'ssh_source_log_lines':len(matched),'source_failed_auth':sum('Failed ' in x or 'authentication failure' in x for x in matched),'source_accepted_auth':sum('Accepted ' in x for x in matched),'source_canary_seen':sum('planeta-sub-rev-canary' in x for x in matched)}))
+          canary=[x for x in matched if 'planeta-sub-rev-canary' in x]
+          reasons=['account is locked','not allowed','bad ownership','bad key options','key is not allowed','Invalid user','Failed publickey','Accepted publickey','Connection closed','administratively prohibited','refused','expired']
+          print(json.dumps({'canary_auth_reason_counts':{k:sum(k.lower() in x.lower() for x in canary) for k in reasons},'canary_last_log_kind_count':len(canary)}))
+          try:
+              with open('/var/log/fail2ban.log') as f:ban_lines=[x for x in f if source in x and '[sshd]' in x]
+              print(json.dumps({'exact_source_ban_events':sum(' Ban ' in x for x in ban_lines),'exact_source_found_events':sum(' Found ' in x for x in ban_lines)}))
+          except OSError:pass
           # Plain TCP connectivity only, no destination payload or credentials.
           import socket
           try:
