@@ -29,3 +29,14 @@ The upstream 3.5.17 Config Params reference confirms the administrative API
 requires a loopback listener, exact Authorization header, and read_only=false
 for this mutation test. Still pending: a fresh writable private config and
 transport in a separate bounded canary unit; no public activation.
+
+The protected manual `telemt-api-canary` phase now wires that exercise to the exact pinned app
+transport and admin client. A dedicated new-node transient systemd unit receives the fresh
+auth token via SSH stdin; its root-only source config is passed by LoadCredential to
+DynamicUser and copied to its writable RuntimeDirectory (not the real stage). Both
+proxy TCP 9447 and authenticated API TCP 9096 must be owned by that PID and loopback-only.
+The runner exposes only a mode-0600 UNIX forward to loopback API, checks wrong auth is
+rejected, exercises create/expiry/revoke, and confirms unit and listeners removed.
+No real customer, public endpoint, runtime config or user secret is exported.
+The offline integration test runs the actual pinned app client and UDS transport against
+a synthetic HTTP fixture; live Telemt is not yet executed.

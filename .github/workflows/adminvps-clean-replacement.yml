@@ -13,7 +13,7 @@ name: Clean replacement node (GitHub source only)
         required: true
         default: stage
         type: choice
-        options: [stage, enrollment, material, activation, delivery, dns-candidate, telemt-smoke]
+        options: [stage, enrollment, material, activation, delivery, dns-candidate, telemt-smoke, telemt-api-canary]
 permissions:
   contents: read
 concurrency:
@@ -45,7 +45,7 @@ jobs:
           set -Eeuo pipefail
           python3 -m unittest discover -s recovery/adminvps/tests -v
           python3 -m unittest discover -s nodekit/tests -p 'test_awg_peer_grants.py' -v
-          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs recovery/adminvps/tests/test_controller_awg_canary.mjs recovery/adminvps/tests/test_controller_telemt_canary.mjs
+          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs recovery/adminvps/tests/test_controller_awg_canary.mjs recovery/adminvps/tests/test_controller_telemt_canary.mjs recovery/adminvps/tests/test_telemt_pinned_transport.mjs
           python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
           PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
           python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
@@ -78,10 +78,10 @@ jobs:
           set -Eeuo pipefail
           umask 077
           [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
-          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery || "$RECOVERY_PHASE" == telemt-smoke ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery || "$RECOVERY_PHASE" == telemt-smoke || "$RECOVERY_PHASE" == telemt-api-canary ]]
           target="recovery/adminvps/targets/$NODE_ID.json"
           python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
-          if [[ "$RECOVERY_PHASE" != stage && "$RECOVERY_PHASE" != telemt-smoke ]]; then
+          if [[ "$RECOVERY_PHASE" != stage && "$RECOVERY_PHASE" != telemt-smoke && "$RECOVERY_PHASE" != telemt-api-canary ]]; then
             PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
           fi
           python3 - "$target" <<'PY'
@@ -166,8 +166,19 @@ jobs:
           PYCODE
           echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
           echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - uses: actions/checkout@v4
+        if: inputs.phase == 'telemt-api-canary'
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: inputs.phase == 'telemt-api-canary'
+        with:
+          node-version: '22.16.0'
       - name: Run bounded replacement Telemt loopback smoke only
-        if: inputs.phase == 'telemt-smoke'
+        if: inputs.phase == 'telemt-smoke' || inputs.phase == 'telemt-api-canary'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -175,7 +186,7 @@ jobs:
           bundle="$RUNNER_TEMP/recovery-telemt-smoke"
           mkdir -m 0700 "$bundle"
           cp nodekit/{telemt_stage,install_components,nodekit}.py "$bundle/"
-          cp recovery/adminvps/{clean_stage,replacement_telemt_smoke}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,replacement_telemt_smoke,replacement_telemt_api_smoke}.py "$bundle/"
           cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
           digest=$(PYTHONPATH=nodekit python3 -c 'import hashlib; from telemt_stage import download; print(hashlib.sha256(download("x86_64")).hexdigest())')
           [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
@@ -185,7 +196,12 @@ jobs:
           [[ "$remote" =~ ^/run/mneby-clean-telemt\.[A-Za-z0-9]{8}$ ]]
           trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
           scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          if [[ "$RECOVERY_PHASE" == telemt-smoke ]]; then
           ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/replacement_telemt_smoke.py' --target '$remote/target.json' --binary-sha256 '$digest'"
+          else
+            [[ $(git -C app-source rev-parse HEAD) == 8547c6eacd5d161e0830f9346da0c2af7f889311 ]]
+            python3 recovery/adminvps/runner_telemt_api_canary.py --target "$bundle/target.json" --key "$RUNNER_TEMP/recovery-key" --known "$RUNNER_TEMP/recovery-known-hosts" --remote "$remote" --binary-sha256 "$digest"
+          fi
       - name: Install or check reviewed trust, then perform only the selected signed phase
         if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation' || inputs.phase == 'delivery'
         env:
