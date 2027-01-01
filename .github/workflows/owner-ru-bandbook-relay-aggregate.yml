@@ -1,0 +1,59 @@
+name: RU188 BandBook opaque relay aggregate read-only
+on:
+  push:
+    branches: [ops/ru188-bandbook-mneby-relay-aggregate-20270102]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519             -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null             -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR             root@188.120.254.223 'python3 -' <<'PY'
+          import pathlib,re,json,subprocess,datetime,gzip,os
+          p=pathlib.Path('/etc/nginx/sites-enabled/bandbook');s=p.read_text()
+          # Identify upstream-associated location without emitting its URI.
+          positions=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',s))
+          matches=[]
+          for i,m in enumerate(positions):
+            block=s[m.end():positions[i+1].start() if i+1<len(positions) else len(s)]
+            if re.search(r'proxy_pass\s+http://tproxy_ru_over_wireguard\s*;',block):
+              matches.append((m.group(1).strip(),block))
+          assert len(matches)==1
+          path,block=matches[0]
+          literal=re.fullmatch(r'(?:=\s+|\^~\s+)?(/[^\s]+)',path)
+          logs=re.findall(r'(?m)^\s*access_log\s+([^;]+);',block)
+          if not logs:logs=re.findall(r'(?m)^\s*access_log\s+([^;]+);',s)
+          explicit_off=any(x.strip()=='off' for x in logs)
+          files=[]
+          if not explicit_off:
+            for x in logs:
+              q=x.split()[0].strip('"')
+              if q.startswith('/var/log/nginx/') and '$' not in q:files.append(pathlib.Path(q))
+          counts={'matching_requests_current':0,'matching_requests_rotated':0,'matching_101_current':0,'matching_101_rotated':0,'bytes_scanned':0}
+          available=bool(files and literal and not explicit_off)
+          if available:
+            uri=literal.group(1).encode();pat=re.compile(rb'"[A-Z]+ '+re.escape(uri)+rb'(?:[? ][^"]*|[^"]*)" ([0-9]{3}) ')
+            for f in set(files):
+              for rotated,ff in ((False,f),(True,pathlib.Path(str(f)+'.1')),(True,pathlib.Path(str(f)+'.2.gz'))):
+                if not ff.is_file():continue
+                try:
+                  with (gzip.open(ff,'rb') if ff.suffix=='.gz' else ff.open('rb')) as stream:
+                    for line in stream:
+                      counts['bytes_scanned']+=len(line)
+                      if counts['bytes_scanned']>32*1024**2:raise OverflowError()
+                      m=pat.search(line)
+                      if m:
+                        tag='rotated' if rotated else 'current';counts['matching_requests_'+tag]+=1
+                        if m.group(1)==b'101':counts['matching_101_'+tag]+=1
+                except OverflowError:break
+          # Established upstream connections shared with other vhosts cannot be
+          # attributed to this opaque path, so don't disclose or overclaim.
+          print(json.dumps({'configured_exact_relay_location':True,'explicit_access_log_off_or_conflict':explicit_off,'scoped_log_count_available':available,'aggregate':counts,'zero_does_not_prove_inactive':True,'upstream_shared_no_per_path_connection_attribution':True}))
+          PY
