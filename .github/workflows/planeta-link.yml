@@ -1,4 +1,4 @@
-name: Measure Planeta to FI217 transport and AWG counters
+name: Compare FI217, DE89 and RU188 UDP delivery and verify public migration endpoints
 on:
   push:
     branches: ['ops/planeta-fi-link-20270101']
@@ -16,6 +16,8 @@ jobs:
         env:
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
           FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
         run: |
           set -euo pipefail
           umask 077
@@ -23,55 +25,77 @@ jobs:
           test -n "$FI_PASSWORD"
           echo "217.11.167.91 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHhuXe5FlfPF99dIQgFGZ6FmvnguLbmdLSpAdTsCW/Yr" > "$RUNNER_TEMP/pins"
           opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/pins" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o LogLevel=ERROR)
-          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" root@217.11.167.91 'python3 -' <<'PY'
-          import time,socket,subprocess as sp,shutil,os,json,threading,collections
-          p='62.173.154.194'
-          old='188.120.254.223'
-          de='89.125.90.101'
-          def emit(**kw): print(json.dumps(kw),flush=True)
-          def run(*a):
-              if not shutil.which(a[0]): return ''
-              r=sp.run(a,capture_output=True,text=True,timeout=8)
-              return r.stdout if not r.returncode else ''
-          awg='/opt/mnebyvpn-amneziawg/awg'
-          def stats():
-              ts=[int(row.split()[1]) for row in run(awg,'show','awg0','latest-handshakes').splitlines()]
-              tr=[list(map(int,row.split()[1:])) for row in run(awg,'show','awg0','transfer').splitlines()]
-              emit(utc=time.strftime('%FT%TZ',time.gmtime()),peers=len(ts),recent180=sum(t>time.time()-180 for t in ts),recent24h=sum(t>time.time()-86400 for t in ts),rx=sum(r[0] for r in tr),tx=sum(r[1] for r in tr))
-          stats()
-          bans=run('fail2ban-client','get','sshd','banip')
-          rules=run('nft','list','ruleset')+run('iptables-save')
-          for ip in (p,old,de):
-              emit(peer=ip,route=run('ip','route','get',ip).splitlines()[:1],ban=(ip in bans.split() if bans else None),firewall_mentions=rules.count(ip))
-          emit(udp=bool(run('ss','-H','-lun','sport = :51821')),sshd=bool(run('ss','-H','-lnt','sport = :22')),tcpdump=bool(shutil.which('tcpdump')))
-          def check(ip):
-              try:
-                  with socket.create_connection((ip,22),5) as s: emit(reverse_ssh=ip,banner=s.recv(4)==b'SSH-')
-              except OSError as e: emit(reverse_ssh=ip,error=type(e).__name__)
-          def count():
-              if not shutil.which('tcpdump'):return
-              cmd=['timeout','65','tcpdump','-i','any','-s','80','-qnnl','host '+p+' and (tcp port 22 or udp port 51821 or udp port 49174 or icmp)']
-              r=sp.run(cmd,capture_output=True,text=True,timeout=72)
+          cat >> "$RUNNER_TEMP/pins" <<'PINS'
+          188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq
+          89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x
+          PINS
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          import time,subprocess as sp,shutil,os,json,socket,threading,sys,collections
+          hosts={'FI':'217.11.167.91','DE':'89.125.90.101','RU':'188.120.254.223'}
+          here=sys.argv[1]
+          def emit(**kw):print(json.dumps(dict(node=here,**kw)),flush=True)
+          def sh(*a):
+              if not shutil.which(a[0]):return ''
+              return sp.run(a,capture_output=True,text=True,timeout=6).stdout
+          def observe():
+              if not shutil.which('tcpdump'):return emit(capture='unavailable')
+              filt='(udp portrange 49611-49613 or udp port 51821 or tcp port 443) and ('+' or '.join('host '+v for k,v in hosts.items() if k!=here)+')'
+              r=sp.run(['timeout','24','tcpdump','-nnql','-s','80','-i','any',filt],capture_output=True,text=True,timeout=30)
               c=collections.Counter()
               for line in r.stdout.splitlines():
-                  if ' > ' not in line:continue
-                  d='from62' if p in line.split(' > ')[0] else 'to62'
-                  k='awg' if '.51821' in line else 'test' if '.49174' in line else 'icmp' if 'ICMP' in line else 'ssh'
-                  c[d+'_'+k]+=1
-              emit(capture_rc=r.returncode,counts=dict(c))
-          thread=threading.Thread(target=count)
-          thread.start()
-          for ip in (p,old,de):threading.Thread(target=check,args=(ip,)).start()
-          with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
-              u.bind(('',49174))
-              u.connect((p,49173))
-              u.settimeout(63)
-              emit(start=time.strftime('%FT%TZ',time.gmtime()))
+                  if ' > ' not in line: continue
+                  src,dst=line.split(' > ',1)
+                  for k,v in hosts.items():
+                      if k==here or v not in line: continue
+                      d='from_' if v in src else 'to_'
+                      proto='awg' if '.51821' in line else 'web' if '.443:' in line or '.443 ' in line else 'test'
+                      c[d+k+'_'+proto]+=1
+              emit(observe_rc=r.returncode,headers=dict(c))
+          def check(remote):
+              addr=hosts[remote]
               try:
-                  if u.recv(64)==b'planeta-fi-test':
-                      u.send(b'fi-check')
-                      emit(test_received=True)
-              except OSError as e:emit(test_received=False,error=type(e).__name__)
-          thread.join()
-          stats()
+                  with socket.create_connection((addr,443),timeout=4):emit(tcp443=remote,connected=True)
+              except OSError as e:emit(tcp443=remote,connected=False,error=type(e).__name__)
+              if remote=='FI':
+                  with socket.socket(2,2) as sock:sock.sendto(b'migration-path-test',(addr,51821))
+          def pair(remote):
+              port={k:49611+i for i,k in enumerate(hosts)}
+              with socket.socket(2,2) as sock:
+                  sock.bind((hosts[here],port[remote]))
+                  sock.connect((hosts[remote],port[here]))
+                  sock.settimeout(0.8)
+                  ok=0
+                  for i in range(12):
+                      try:
+                          sock.send(b'link-'+here.encode())
+                          ok+=sock.recv(40)==b'link-'+remote.encode()
+                      except OSError:pass
+                      time.sleep(0.35)
+                  emit(udp_from=remote,valid=ok)
+          watch=threading.Thread(target=observe)
+          watch.start()
+          emit(utc=time.strftime('%FT%TZ',time.gmtime()),address_present=hosts[here] in sh('ip','-4','addr'),listener443=bool(sh('ss','-lntH','sport = :443')),xdp='xdp' in sh('ip','-d','link','show'),rules=len(sh('ip','rule').splitlines()))
+          if here=='RU':
+              import re
+              units=sh('systemctl','list-units','--state=running','--type=service','--plain','--no-legend')
+              emit(units=[x.split()[0] for x in units.splitlines() if re.match(r'^(mneby|telemt|frp|bandbook|flight|xray|nginx|dns)',x)],containers=[x for x in sh('docker','ps','--format','{{.Names}}').splitlines() if re.match('^(mneby|telemt|frp|bandbook|flight|xray|nginx|dns)',x)])
+          if here=='FI':
+              emit(tc_ingress=bool(sh('tc','filter','show','dev','eth0','ingress')),tc_egress=bool(sh('tc','filter','show','dev','eth0','egress')),ipv6=bool(sh('ip','-6','route','show','default')))
+          time.sleep(4)
+          for k in hosts:
+              if k!=here:
+                  for fn in (pair,check):threading.Thread(target=fn,args=(k,)).start()
+          watch.join()
           PY
+          python3 -m py_compile "$RUNNER_TEMP/check.py"
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" root@217.11.167.91 'python3 - FI' < "$RUNNER_TEMP/check.py" & fi_pid=$!
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 - DE' < "$RUNNER_TEMP/check.py" & de_pid=$!
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 - RU' < "$RUNNER_TEMP/check.py" & ru_pid=$!
+          for h in servgo.ru mail.servgo.ru bandbook.site eunoia.fun spokoino.site grunvald.qzz.io fi.mnebyvpn.site dns.mnebyvpn.site; do
+            echo "$h $(getent ahostsv4 "$h" | awk 'NR==1 {print $1}' || true)"
+            case "$h" in mail.*|fi.*|dns.*) continue;; esac
+            curl -4 -sS --max-time 4 -o /dev/null -w '%{http_code} %{remote_ip} TLS=%{ssl_verify_result}\n' "https://$h/" || true
+          done
+          rc=0
+          for pid in "$fi_pid" "$ru_pid" "$de_pid"; do wait "$pid" || rc=1; done
+          exit "$rc"
