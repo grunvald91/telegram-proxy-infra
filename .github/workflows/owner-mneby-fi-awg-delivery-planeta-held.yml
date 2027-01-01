@@ -1,0 +1,59 @@
+name: Stage exact fresh FI AWG delivery authority for Planeta, no connection
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-fi-awg-delivery-planeta-held.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+      FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$FI_USER" = root
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'test -f /root/mnebyvpn-controller/fi-known_hosts && test ! -L /root/mnebyvpn-controller/fi-known_hosts && test "$(stat -c "%u:%a" /root/mnebyvpn-controller/fi-known_hosts)" = 0:600 && cat /root/mnebyvpn-controller/fi-known_hosts' > "$RUNNER_TEMP/fi-known"
+          python3 - "$RUNNER_TEMP/fi-known" <<'PY'
+          import base64,pathlib,sys
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(data)<512 and data.count(b'\n')==1 and data.endswith(b'\n')
+          name,kind,key=data.decode('ascii').strip().split()
+          assert (name,kind)==('fi.mnebyvpn.site','ssh-ed25519')
+          raw=base64.b64decode(key,validate=True)
+          assert len(raw)==51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          PY
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/fi-known" -o HostKeyAlias=fi.mnebyvpn.site -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@217.11.167.91 'python3 -' <<'PY'
+          import json,pathlib,hashlib,re,base64,os,subprocess
+          a=pathlib.Path('/root/.ssh/authorized_keys');f=pathlib.Path('/opt/mnebyvpn-nodekit/fi_awg_delivery_ssh.py')
+          assert a.is_file() and not a.is_symlink() and a.stat().st_uid==0 and a.stat().st_mode&0o077==0
+          data=a.read_bytes();assert hashlib.sha256(data).hexdigest()=='9f393d366bec6c7d84b57a2d55e97c8d7c4c7d914364b65e2844ba26812c0584'
+          assert hashlib.sha256(f.read_bytes()).hexdigest()=='7b8be6f30ad7d7cb72967cb0b786299d45f63b6a8d170e051d1323334a889917'
+          old=[x for x in data.splitlines() if x.endswith(b' nodekit-awg-fi217')]
+          assert len(old)==1 and old[0].startswith(b'restrict,command="/usr/bin/python3 /opt/mnebyvpn-nodekit/fi_awg_delivery_ssh.py" ssh-ed25519 ')
+          pub='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFHuqICQ+cojWJyLoN3Be42sfGq1zEmvm0Pf0uPOEMTB mnebyvpn-awg-delivery-planeta-v1'
+          fields=pub.split();assert fields[0]=='ssh-ed25519' and fields[2]=='mnebyvpn-awg-delivery-planeta-v1'
+          raw=base64.b64decode(fields[1],validate=True);assert len(raw)==51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20')
+          assert fields[1].encode() not in data and fields[2].encode() not in data
+          line=('restrict,from="62.173.154.194",command="/usr/bin/python3 /opt/mnebyvpn-nodekit/fi_awg_delivery_ssh.py" '+pub+'\n').encode()
+          updated=data+(b'\n' if data and not data.endswith(b'\n') else b'')+line
+          backup=pathlib.Path('/root/mneby-fi-awg-planeta-auth-original-20270102');tmp=a.with_name('.authorized_keys.planeta-awg-tmp')
+          assert not backup.exists() and not tmp.exists()
+          os.umask(0o077)
+          with backup.open('xb') as x:x.write(data);os.fsync(x.fileno())
+          with tmp.open('xb') as x:x.write(updated);os.fsync(x.fileno())
+          assert a.read_bytes()==data
+          os.replace(tmp,a)
+          actual=a.read_bytes()
+          assert actual==updated and actual.startswith(data) and a.stat().st_mode&0o777==0o600
+          fingerprint=subprocess.check_output(['ssh-keygen','-lf','/dev/stdin','-E','sha256'],input=(pub+'\n').encode(),stderr=subprocess.DEVNULL).decode().split()[1]
+          assert fingerprint.startswith('SHA256:')
+          print(json.dumps({'fresh_planeta_exact_source_awg_forced_command_held':True,'public_fingerprint':fingerprint,'old_authorized_bytes_preserved':True,'old_fi_source_unchanged':True,'new_authorized_sha256':hashlib.sha256(actual).hexdigest(),'no_connection_attempted':True,'no_service_restart':True}))
+          PY
