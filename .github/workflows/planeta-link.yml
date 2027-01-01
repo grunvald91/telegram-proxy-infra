@@ -1,57 +1,103 @@
-name: Verify direct FI217 to Planeta HTTPS and return UDP
+name: One time isolated AWG test via temporary DE link, always close sockets
 on:
   push:
-    branches: ['ops/planeta-fi-link-20270101']
+    branches: [ops/planeta-fi-link-20270101]
     paths: ['.github/workflows/planeta-link.yml']
-permissions: {}
+permissions: {contents: read, statuses: write}
 concurrency:
-  group: planeta-fi-path-check
+  group: mnebyvpn-fleet-fi
   cancel-in-progress: false
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    environment: node-fi
     steps:
-      - name: Check migration path
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.4'
+          check-latest: false
+      - name: Validate exact isolated script and build tested official client
+        run: |
+          set -Eeuo pipefail
+          test "$(git hash-object ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh)" = 495a9bc04c65d17694129d331b184da03c67520f
+          bash -n ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          python3 -m py_compile nodekit/fi_awg_live_customer_e2e.py
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py'
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_production_policy.py'
+          grep -Fq 'Endpoint = 62.173.154.194:15182' ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          ! grep -Fq -- '--mode ru-record' ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends sshpass iproute2 iputils-ping curl make gcc >/dev/null
+          mkdir -p "$RUNNER_TEMP/awgrepos" "$RUNNER_TEMP/awgbin"
+          cd "$RUNNER_TEMP/awgrepos"
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-go.git userspace
+          git -C userspace checkout -q --detach 08fe3d33bbb116be09a6183d02609311b8b0c9e8
+          [[ "$(git -C userspace rev-parse HEAD)" == 08fe3d33bbb116be09a6183d02609311b8b0c9e8 ]]
+          (cd userspace && GOTOOLCHAIN=local go build -trimpath -o "$RUNNER_TEMP/awgbin/amneziawg-go" .)
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-tools.git tools
+          git -C tools checkout -q --detach ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+          [[ "$(git -C tools rev-parse HEAD)" == ee0f0a9aa34ff0a0da4b3433b9512781cfe02843 ]]
+          make -s -C tools/src
+          install -m 0755 tools/src/wg "$RUNNER_TEMP/awgbin/awg"
+          install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/awgbin/awg-quick"
+      - name: Authorized synthetic peer only, no DNS or permanent relay
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
           FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
           FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           umask 077
-          test "$FI_USER" = root
-          test -n "$FI_PASSWORD"
-          echo "217.11.167.91 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHhuXe5FlfPF99dIQgFGZ6FmvnguLbmdLSpAdTsCW/Yr" > "$RUNNER_TEMP/pins"
-          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/pins" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o LogLevel=ERROR)
-          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" root@217.11.167.91 'python3 -u -' <<'PY'
-          import socket, time, subprocess as sp, threading, json, shutil, os
-          ip='62.173.154.194'
-          def https():
-              r=sp.run(['curl','--noproxy','*','-sS','--max-time','10','--resolve','servgo.ru:443:'+ip,'-o','/dev/null','-w','%{http_code} tls_error=%{ssl_verify_result} bytes=%{size_download} time=%{time_total}','https://servgo.ru/'],capture_output=True,text=True)
-              print('direct_https',r.returncode,r.stdout)
-              for port in [9443,443]:
-                  try:
-                      with socket.create_connection((ip,port),5):print('direct_tcp',port,'connected')
-                  except OSError as e:print('direct_tcp',port,type(e).__name__)
-          print('FI_start_UTC',time.strftime('%FT%TZ',time.gmtime()))
-          print('available',[t for t in ['frpc','frps','nginx','socat','curl'] if shutil.which(t)])
-          print('ip_count',len(sp.check_output(['ip','-o','-4','address','show','dev','eth0','scope','global']).splitlines()))
-          print('dns_reverse_active',sp.run(['systemctl','is-active','--quiet','mnebyvpn-fi-dns-reverse']).returncode==0)
-          threading.Thread(target=https).start()
-          with socket.socket(2,2) as u:
-              u.bind(('',49174))
-              u.connect((ip,51821))
-              u.settimeout(1.6)
-              end=time.monotonic()+54
-              err={}
-              while time.monotonic()<end:
-                  try:
-                      u.send(b'fi-test')
-                      if u.recv(40)==b'ru-test':
-                          print('direct_udp_return_success')
-                          break
-                  except OSError as e:err[type(e).__name__]=err.get(type(e).__name__,0)+1
-                  time.sleep(.5)
-              else:print('direct_udp_no_reply',err)
-          print('FI_end_UTC',time.strftime('%FT%TZ',time.gmtime()))
+          ip=$(curl -4fsS --noproxy '*' --max-time 10 https://checkip.amazonaws.com)
+          python3 -c 'import ipaddress,sys;assert ipaddress.IPv4Address(sys.argv[1]).is_global' "$ip"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context='temporary-fi-probe' -f description="$ip run=$GITHUB_RUN_ID port=51821" >/dev/null
+          trap 'rc=$?; state=failure; if test "$rc" = 0; then state=success; fi; gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context=temporary-fi-probe -f description="Test finished, no customer switch" >/dev/null || true' EXIT
+          file=ops/held-bandbook-relay/fi-awg-planeta-isolated-ingress-e2e.sh
+          sed -e 's/62\.173\.154\.194:15182/62.173.154.194:51821/g' -e '/^sudo ping /s/$/ || echo FI_PING_FAILED/' -e '/^stage=client_https_egress/i echo FI_HANDSHAKE_VERIFIED' "$file" > "$RUNNER_TEMP/isolated.sh"
+          bash -n "$RUNNER_TEMP/isolated.sh"
+          for i in $(seq 1 45); do
+              gate=$(gh api "repos/$GITHUB_REPOSITORY/contents/ops/held-bandbook-relay/temporary-ready.txt?ref=ops/planeta-fi-link-20270101" --jq '.content' 2>/dev/null | base64 -d || true)
+              if grep -Fxq "ready-$GITHUB_RUN_ID-$ip" <<< "$gate";then break;fi
+              sleep 4
+          done
+          grep -Fxq "ready-$GITHUB_RUN_ID-$ip" <<< "$gate"
+          test "$(curl -4fsS --noproxy '*' --max-time 10 https://checkip.amazonaws.com)" = "$ip"
+          de(){ SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o LogLevel=ERROR root@89.125.90.101 "$@"; }
+          de 'timeout 165s runuser -u nobody -- python3 -u -' > "$RUNNER_TEMP/test.log" <<'PY' &
+          import time,socket,select
+          with socket.socket(2,2) as a,socket.socket(2,2) as b:
+              a.bind(('89.125.90.101',49176))
+              b.connect(('217.11.167.91',51821))
+              end=time.monotonic()+140; idle=end
+              print('BOUND')
+              endpoint=None
+              counts=[0,0]
+              while time.monotonic()<min(idle,end):
+                  for s in select.select([a,b],[],[],1)[0]:
+                      if s==a:
+                          data,peer=a.recvfrom(65535)
+                          if peer[0]!='62.173.154.194': continue
+                          if endpoint is None: endpoint=peer
+                          if peer!=endpoint:continue
+                          b.send(data);counts[0]+=1; idle=time.monotonic()+35
+                      elif endpoint:
+                          a.sendto(b.recv(65535),endpoint);counts[1]+=1
+              print('test_datagrams',counts)
           PY
+          relay=$!
+          for i in {1..16}; do if grep -q BOUND "$RUNNER_TEMP/test.log";then break;fi;sleep 1;done
+          grep -q BOUND "$RUNNER_TEMP/test.log"
+          export PLANETA_FI_TEST_APPROVED=yes
+          rc=0
+          bash "$RUNNER_TEMP/isolated.sh" || rc=$?
+          wait "$relay"
+          cat "$RUNNER_TEMP/test.log"
+          de 'test -z "$(ss -Hlun "sport = :49176")" && echo TEMPORARY_RELAY_CLOSED'
+          exit "$rc"
