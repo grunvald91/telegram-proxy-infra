@@ -1,0 +1,57 @@
+name: RU188 sealed direct private transfer (ephemeral receiver key)
+on:
+  push:
+    branches: [ops/ru188-sealed-private-transfer-20270101]
+    paths: ['.github/workflows/ru188-sealed-private-transfer-20270101.yml']
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: ru188-sealed-private-transfer-20270101
+  cancel-in-progress: false
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Publish ephemeral public key only and await restricted receiver
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SSHPASS"
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/source-known"
+          test -s "$tmp/source-known"
+          printf '%s\n' '62.173.154.194 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICKPg929ZjIGv9QtH7NF9dnoFDvFI31fWFbxRodnCWKh' > "$tmp/destination-known"
+          test "$(ssh-keygen -lf "$tmp/destination-known" | awk '{print $2}')" = 'SHA256:bDeDy9UuLrs0J9ke1s5c/RunqmvhU1Y3eIcK/7GX3a4'
+          ssh-keygen -q -t ed25519 -N '' -C '' -f "$tmp/receiver-key"
+          public=$(awk '{print $1" "$2}' "$tmp/receiver-key.pub")
+          payload=$(jq -cn --arg desc "$public" '{state:"pending",description:$desc,context:"migration-receiver-public"}')
+          curl --silent --show-error --fail --max-time 20 -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" --data "$payload" "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" >/dev/null
+          unset GITHUB_TOKEN payload public
+          common=(-o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ConnectTimeout=8)
+          src=(-o UserKnownHostsFile="$tmp/source-known" -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1)
+          dst=(-o UserKnownHostsFile="$tmp/destination-known" -o BatchMode=yes -o IdentitiesOnly=yes -i "$tmp/receiver-key")
+          ready=0
+          for try in $(seq 1 30); do
+            set +e
+            ssh -T "${common[@]}" "${dst[@]}" mneby-receiver@62.173.154.194 probe </dev/null > "$tmp/probe-out" 2> "$tmp/probe-err"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 2 ] && grep -Fxq TRANSFER_REJECTED "$tmp/probe-err"; then ready=1; break; fi
+            sleep 10
+          done
+          test "$ready" -eq 1
+          echo 'RESTRICTED_RECEIVER_READY'
+          for name in 'ru188-20270101T115548Z.tar.gz.mnebak' 'ru188-supplement-20270101T120105Z.tar.gz.mnebak'; do
+            sshpass -e ssh -T "${common[@]}" "${src[@]}" root@188.120.254.223 "cat -- /var/backups/mnebyvpn-sealed/$name" | ssh -T "${common[@]}" "${dst[@]}" mneby-receiver@62.173.154.194 "$name"
+          done
