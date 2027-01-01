@@ -235,7 +235,7 @@ jobs:
           scripts=(nodekit/nodekit.py nodekit/identity.py nodekit/install_components.py
             nodekit/vpn_stage.py nodekit/provision_node.py nodekit/dns_proxy_stage.py nodekit/telemt_stage.py
             nodekit/amneziawg_artifacts.py nodekit/amneziawg_stage.py
-            nodekit/awg_lifecycle.py nodekit/awg_upgrade.py nodekit/awg_netns_canary.py nodekit/awg_egress.py nodekit/awg_controller_readiness.py nodekit/service_readiness.py nodekit/awg_peer_grants.py nodekit/install_awg_watchdog.py nodekit/tls_stage.py nodekit/dot_local_canary.py)
+            nodekit/awg_lifecycle.py nodekit/fi_awg_production_policy.py nodekit/awg_upgrade.py nodekit/awg_netns_canary.py nodekit/awg_egress.py nodekit/awg_controller_readiness.py nodekit/service_readiness.py nodekit/awg_peer_grants.py nodekit/install_awg_watchdog.py nodekit/tls_stage.py nodekit/dot_local_canary.py)
           remote_scp "${scripts[@]}" "$RUNNER_TEMP/nodekit-spec.json" "${user}@${target}:$remote_dir/"
           # Filenames are fixed and node_id/ip/host all come from reviewed inventory.
           if [[ "$NODE_PHASE" == bootstrap || "$NODE_PHASE" == auto ]]; then

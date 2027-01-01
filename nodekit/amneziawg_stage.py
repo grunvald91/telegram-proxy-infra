@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -76,13 +77,34 @@ def keygen(cmd: str, input_data: str | None = None, *, runner=subprocess.run) ->
     return value
 
 
-def make_config(private: str, header_key: str) -> str:
+def replacement_address(node_id: str, pool: str | None) -> str:
+    # Legacy staging retains its reviewed address. Replacement nodes must use an
+    # explicit distinct pool; never silently reuse FI's active /24.
+    replacement = isinstance(node_id, str) and re.fullmatch(r"rebuild-(fi|de)-[a-z0-9]{4,16}", node_id)
+    if not replacement:
+        if pool is not None:
+            raise AwgError("Replacement pool cannot change legacy staging")
+        return TEST_ADDRESS
+    if not isinstance(pool, str):
+        raise AwgError("Reviewed replacement IPv4 pool required")
+    try:
+        net=ipaddress.IPv4Network(pool, strict=True)
+    except ValueError as exc:
+        raise AwgError("Invalid replacement pool") from exc
+    if str(net)!=pool or net.prefixlen!=24 or not net.subnet_of(ipaddress.IPv4Network("10.73.0.0/16")) or net.overlaps(ipaddress.IPv4Network("10.73.91.0/24")):
+        raise AwgError("Replacement pool overlaps legacy or outside allowed range")
+    return str(net.network_address+1)+"/24"
+
+
+def make_config(private: str, header_key: str, *, address: str = TEST_ADDRESS) -> str:
+    if not re.fullmatch(r"10\.73\.[0-9]{1,3}\.1/24", address) or str(ipaddress.IPv4Interface(address)) != address:
+        raise AwgError("Invalid staged AWG interface address")
     if not KEY.fullmatch(private) or not KEY.fullmatch(header_key):
         raise AwgError("Invalid AmneziaWG keys")
     return (
         "# Nodekit AWG 3.1 TESTING. No peers; activation prohibited until E2E.\n"
         "[Interface]\n"
-        f"Address = {TEST_ADDRESS}\n"
+        f"Address = {address}\n"
         f"ListenPort = {AWG_PORT}\n"
         "MTU = 1280\n"
         f"PrivateKey = {private}\n"
@@ -101,7 +123,7 @@ def make_config(private: str, header_key: str) -> str:
     )
 
 
-def verify_existing(node: Path, hashes: dict[str, str]) -> dict:
+def verify_existing(node: Path, hashes: dict[str, str], *, address: str = TEST_ADDRESS) -> dict:
     stage = node / "amneziawg"
     safe_dir(stage)
     manifest = safe_manifest(stage / "manifest.json")
@@ -114,6 +136,8 @@ def verify_existing(node: Path, hashes: dict[str, str]) -> dict:
             manifest.get("activation_enabled") is not False or
             manifest.get("peers_enabled") is not False or
             manifest.get("port") != AWG_PORT or
+            manifest.get("test_address") != address or
+            [line for line in value.splitlines() if line.startswith("Address =")] != ["Address = "+address] or
             manifest.get("source_binary_sha256") != hashes or
             value.count("[Interface]") != 1 or "[Peer]" in value or
             "HeaderProtectionKey = " not in value or
@@ -124,15 +148,16 @@ def verify_existing(node: Path, hashes: dict[str, str]) -> dict:
     return dict(manifest, already_staged=True)
 
 
-def stage_awg(node: Path, hashes: dict[str, str], *, runner=subprocess.run) -> dict:
+def stage_awg(node: Path, hashes: dict[str, str], *, runner=subprocess.run, replacement_pool: str | None = None) -> dict:
+    address = replacement_address(node.name, replacement_pool)
     validate_stack(node, hashes)
     output = node / "amneziawg"
     if output.exists() or output.is_symlink():
-        return verify_existing(node, hashes)
+        return verify_existing(node, hashes, address=address)
     private = keygen("genkey", runner=runner)
     public = keygen("pubkey", private + "\n", runner=runner)
     header_key = keygen("genkey", runner=runner)
-    config = make_config(private, header_key)
+    config = make_config(private, header_key, address=address)
     staging = Path(tempfile.mkdtemp(prefix=".awg-stage-", dir=node))
     try:
         staging.chmod(0o700)
@@ -148,7 +173,7 @@ def stage_awg(node: Path, hashes: dict[str, str], *, runner=subprocess.run) -> d
             "backend": "amneziawg-go",
             "state": "staged", "activation_enabled": False,
             "peers_enabled": False, "subscribers_enabled": False,
-            "port": AWG_PORT, "test_address": TEST_ADDRESS,
+            "port": AWG_PORT, "test_address": address,
             "server_public_key": public,
             "config_sha256": hashlib.sha256(config.encode()).hexdigest(),
             "source_binary_sha256": hashes,
@@ -169,6 +194,7 @@ def stage_awg(node: Path, hashes: dict[str, str], *, runner=subprocess.run) -> d
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node-id", required=True)
+    parser.add_argument("--replacement-pool", help="Independently reviewed non-overlapping replacement /24")
     parser.add_argument("--stage-root", type=Path, default=ROOT)
     parser.add_argument("--awg-sha256", required=True)
     parser.add_argument("--awg-quick-sha256", required=True)
@@ -181,7 +207,7 @@ def main() -> int:
         hashes = {"awg": args.awg_sha256,
                   "awg-quick": args.awg_quick_sha256,
                   "amneziawg-go": args.amneziawg_go_sha256}
-        print(json.dumps(stage_awg(node, hashes), sort_keys=True))
+        print(json.dumps(stage_awg(node, hashes, replacement_pool=args.replacement_pool), sort_keys=True))
         return 0
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print("nodekit_awg_stage_error=" + type(exc).__name__, file=sys.stderr)

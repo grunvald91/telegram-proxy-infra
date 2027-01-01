@@ -1,0 +1,464 @@
+name: Clean replacement node (GitHub source only)
+"on":
+  pull_request:
+    paths: ['recovery/adminvps/**', 'nodekit/**', '.github/workflows/adminvps-clean-replacement.yml']
+  workflow_dispatch:
+    inputs:
+      node_id:
+        description: Approved replacement node ID (committed recovery/adminvps/targets JSON)
+        required: true
+        type: string
+      phase:
+        description: Stage, enroll, export, activate AWG, synthetic delivery, private DNS or Telemt smoke
+        required: true
+        default: stage
+        type: choice
+        options: [stage, enrollment, material, activation, delivery, dns-candidate, xray-candidate, snapshot-candidate, ingress-candidate, telemt-candidate, telemt-smoke, telemt-api-canary, customer-delivery-stage]
+permissions:
+  contents: read
+concurrency:
+  group: clean-replacement-${{ inputs.node_id || github.ref }}
+  cancel-in-progress: false
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Verify pinned GitHub source manifest
+        run: |
+          set -Eeuo pipefail
+          python3 recovery/adminvps/verify_sources.py --lock recovery/adminvps/source-lock.json --infra . --app app-source > "$RUNNER_TEMP/recovery-source-manifest.json"
+          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print("VERIFIED_GITHUB_SOURCE_PATHS="+str(sum(len(v) for p in x["files"].values() for v in p.values())))' "$RUNNER_TEMP/recovery-source-manifest.json"
+      - name: Verify clean-stage contract and build latest FI customer runtime from Git
+        run: |
+          set -Eeuo pipefail
+          python3 -m unittest discover -s recovery/adminvps/tests -v
+          python3 -B scripts/test_ru188_domain_catalog_readonly.py
+          python3 -m unittest discover -s nodekit/tests -p 'test_awg_peer_grants.py' -v
+          node --experimental-strip-types --test recovery/adminvps/tests/test_controller_enrollment.mjs recovery/adminvps/tests/test_controller_awg_approval.mjs recovery/adminvps/tests/test_controller_awg_canary.mjs recovery/adminvps/tests/test_controller_telemt_canary.mjs recovery/adminvps/tests/test_telemt_pinned_transport.mjs
+          python3 -B nodekit/fi_dns_customer_build.py nodekit "$RUNNER_TEMP/fi-dns-customer"
+          PYTHONPATH="$RUNNER_TEMP/fi-dns-customer" python3 -B -c 'import fi_routed_runtime'
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_billing_refresh_release.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_awg_live_customer_e2e.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_dns_customer_policy.py' -v
+          python3 -m unittest discover -s nodekit/tests -p 'test_fi_shared_routes.py' -v
+  stage:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase != 'dns-candidate' && inputs.phase != 'xray-candidate' && inputs.phase != 'snapshot-candidate' && inputs.phase != 'ingress-candidate' && inputs.phase != 'telemt-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: adminvps-clean-recovery
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+      RECOVERY_PHASE: ${{ inputs.phase }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v6
+        if: inputs.phase == 'stage'
+        with:
+          go-version: '1.25.4'
+          check-latest: false
+      - name: Verify reviewed replacement identity before contacting target
+        env:
+          SSH_KEY: ${{ secrets.RECOVERY_SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RECOVERY_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          [[ "$RECOVERY_PHASE" == stage || "$RECOVERY_PHASE" == enrollment || "$RECOVERY_PHASE" == material || "$RECOVERY_PHASE" == activation || "$RECOVERY_PHASE" == delivery || "$RECOVERY_PHASE" == telemt-smoke || "$RECOVERY_PHASE" == telemt-api-canary || "$RECOVERY_PHASE" == customer-delivery-stage ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          if [[ "$RECOVERY_PHASE" != stage && "$RECOVERY_PHASE" != telemt-smoke && "$RECOVERY_PHASE" != telemt-api-canary ]]; then
+            PYTHONPATH=nodekit python3 recovery/adminvps/enrollment_stage.py --target "$target" --trust "recovery/adminvps/targets/$NODE_ID.enrollment.json" --mode plan
+          fi
+          python3 - "$target" <<'PY'
+          import json,os,pathlib,sys
+          obj=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert obj['node_id']==os.environ['NODE_ID']
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              print('TARGET_IP='+obj['ssh_ipv4'],file=f)
+              print('TARGET_FP='+obj['host_key_fingerprint'],file=f)
+          PY
+          TARGET_IP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh_ipv4"])' "$target")
+          TARGET_FP=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host_key_fingerprint"])' "$target")
+          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/recovery-key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/recovery-known-hosts"
+          # Only one exact address plus plain Ed25519 key, independently compared
+          # with provider-console fingerprint recorded in the reviewed inventory.
+          [[ $(wc -l < "$RUNNER_TEMP/recovery-known-hosts") -eq 1 ]]
+          read -r host algorithm key trailing < "$RUNNER_TEMP/recovery-known-hosts"
+          [[ "$host" == "$TARGET_IP" && "$algorithm" == ssh-ed25519 && "$key" =~ ^[A-Za-z0-9+/]+=*$ && -z "${trailing:-}" ]]
+          [[ $(ssh-keygen -lf "$RUNNER_TEMP/recovery-known-hosts" -E sha256 | awk '{print $2}') == "$TARGET_FP" ]]
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/recovery-key" >/dev/null
+      - name: Build exactly the reviewed upstream AWG versions
+        if: inputs.phase == 'stage'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/recovery-build" "$RUNNER_TEMP/recovery-bundle"
+          cd "$RUNNER_TEMP/recovery-build"
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-go.git userspace
+          git -C userspace checkout -q --detach 08fe3d33bbb116be09a6183d02609311b8b0c9e8
+          [[ $(git -C userspace rev-parse HEAD) == 08fe3d33bbb116be09a6183d02609311b8b0c9e8 ]]
+          (cd userspace && GOTOOLCHAIN=local go build -trimpath -o "$RUNNER_TEMP/recovery-bundle/amneziawg-go" .)
+          git clone -q --no-checkout https://github.com/amnezia-vpn/amneziawg-tools.git tools
+          git -C tools checkout -q --detach ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+          [[ $(git -C tools rev-parse HEAD) == ee0f0a9aa34ff0a0da4b3433b9512781cfe02843 ]]
+          make -s -C tools/src
+          install -m 0755 tools/src/wg "$RUNNER_TEMP/recovery-bundle/awg"
+          install -m 0755 tools/src/wg-quick/linux.bash "$RUNNER_TEMP/recovery-bundle/awg-quick"
+      - name: Send verified GitHub sources only to the new pinned node
+        if: inputs.phase == 'stage'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-bundle"
+          python3 - "$bundle" <<'PY'
+          import hashlib,json,pathlib,shutil,sys
+          sys.path.insert(0,'recovery/adminvps')
+          import clean_stage as c
+          dest=pathlib.Path(sys.argv[1]); manifest={}
+          for name in c.STAGE_FILES:
+              source=pathlib.Path('nodekit')/name
+              assert source.is_file() and not source.is_symlink()
+              shutil.copyfile(source,dest/name)
+          for name in c.STAGE_FILES+c.AWG_NAMES:
+              manifest[name]=c.sha(dest/name)
+          (dest/'manifest.json').write_text(json.dumps(manifest,sort_keys=True))
+          shutil.copyfile('recovery/adminvps/clean_stage.py',dest/'clean_stage.py')
+          PY
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          [[ $(ssh "${opts[@]}" "root@$TARGET_IP" 'uname -m') == x86_64 ]]
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-stage.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-stage\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/clean_stage.py' --target '$remote/target.json' --bundle '$remote' --manifest '$remote/manifest.json' --mode stage"
+          # Export only the clean new node's PUBLIC SPKI and the independently
+          # built runner's AWG hashes. Never fetch any old host files.
+          public="$RUNNER_TEMP/replacement-public"
+          mkdir -m 0700 "$public"
+          ssh "${opts[@]}" "root@$TARGET_IP" "cat '/var/lib/mnebyvpn-nodekit/$NODE_ID/identity/node-public.spki'" > "$public/node-public.spki"
+          python3 - "$bundle/manifest.json" "$public" <<'PYCODE'
+          import hashlib,json,pathlib,sys
+          manifest=json.loads(pathlib.Path(sys.argv[1]).read_text()); dest=pathlib.Path(sys.argv[2])
+          pub=(dest/'node-public.spki').read_bytes()
+          assert len(pub)==44 and pub.startswith(bytes.fromhex('302a300506032b6570032100'))
+          (dest/'build-sha.json').write_text(json.dumps({k:manifest[k] for k in ('awg','awg-quick','amneziawg-go')},sort_keys=True))
+          (dest/'node-public-sha256.txt').write_text(hashlib.sha256(pub).hexdigest()+'\n')
+          PYCODE
+          echo 'CLEAN_REPLACEMENT_STAGED_ONLY=true'
+          echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - uses: actions/checkout@v4
+        if: inputs.phase == 'telemt-api-canary'
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: inputs.phase == 'telemt-api-canary'
+        with:
+          node-version: '22.16.0'
+      - name: Run bounded replacement Telemt loopback smoke only
+        if: inputs.phase == 'telemt-smoke' || inputs.phase == 'telemt-api-canary'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-telemt-smoke"
+          mkdir -m 0700 "$bundle"
+          cp nodekit/{telemt_stage,install_components,nodekit}.py "$bundle/"
+          cp recovery/adminvps/{clean_stage,replacement_telemt_smoke,replacement_telemt_api_smoke}.py "$bundle/"
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          digest=$(PYTHONPATH=nodekit python3 -c 'import hashlib; from telemt_stage import download; print(hashlib.sha256(download("x86_64")).hexdigest())')
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          [[ $(ssh "${opts[@]}" "root@$TARGET_IP" 'uname -m') == x86_64 ]]
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-telemt.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-telemt\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          if [[ "$RECOVERY_PHASE" == telemt-smoke ]]; then
+          ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/replacement_telemt_smoke.py' --target '$remote/target.json' --binary-sha256 '$digest'"
+          else
+            [[ $(git -C app-source rev-parse HEAD) == 8547c6eacd5d161e0830f9346da0c2af7f889311 ]]
+            python3 recovery/adminvps/runner_telemt_api_canary.py --target "$bundle/target.json" --key "$RUNNER_TEMP/recovery-key" --known "$RUNNER_TEMP/recovery-known-hosts" --remote "$remote" --binary-sha256 "$digest"
+          fi
+      - name: Install or check reviewed trust, then perform only the selected signed phase
+        if: inputs.phase == 'enrollment' || inputs.phase == 'material' || inputs.phase == 'activation' || inputs.phase == 'delivery' || inputs.phase == 'customer-delivery-stage'
+        env:
+          APPROVAL_JSON: ${{ inputs.phase == 'activation' && secrets.RECOVERY_AWG_RUNTIME_APPROVAL || '' }}
+          CUSTOMER_RELEASE_JSON: ${{ inputs.phase == 'customer-delivery-stage' && secrets.RECOVERY_AWG_CUSTOMER_RELEASE || '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/recovery-enrollment"
+          mkdir -m 0700 "$bundle"
+          cp recovery/adminvps/{clean_stage,enrollment_stage,replacement_awg_policy,replacement_awg_runtime,replacement_awg_grants,replacement_awg_service,replacement_awg_egress,replacement_awg_guard,replacement_awg_units,replacement_awg_activation,replacement_awg_delivery,replacement_awg_customer_delivery,replacement_awg_synthetic_profile}.py "$bundle/"
+          cp nodekit/{fi_enrollment_ssh,fi_public_enrollment_stage,install_components,fi_awg_production_policy,awg_lifecycle,awg_peer_grants}.py "$bundle/"
+          PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
+          import hashlib,json,pathlib,sys
+          from enrollment_stage import RUNTIME_FILES
+          root=pathlib.Path(sys.argv[1])
+          (root/'runtime-manifest.json').write_text(json.dumps(
+              {name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in RUNTIME_FILES},
+              sort_keys=True))
+          PYCODE
+          cp "recovery/adminvps/targets/$NODE_ID.json" "$bundle/target.json"
+          cp "recovery/adminvps/targets/$NODE_ID.enrollment.json" "$bundle/trust.json"
+          if [[ "$RECOVERY_PHASE" == delivery ]]; then
+            cp "recovery/adminvps/targets/$NODE_ID.awg-delivery.json" "$bundle/delivery.json"
+            PYTHONPATH="$bundle" python3 -B - "$bundle" <<'PYCODE'
+          import pathlib,sys,json
+          from clean_stage import read_target,no_duplicates
+          from enrollment_stage import load_trust
+          from replacement_awg_delivery import binding
+          root=pathlib.Path(sys.argv[1])
+          binding(read_target(root/'target.json'),load_trust(root/'trust.json'),
+                  json.loads((root/'delivery.json').read_text(),object_pairs_hook=no_duplicates))
+          PYCODE
+          fi
+          if [[ "$RECOVERY_PHASE" == customer-delivery-stage ]]; then
+            test -n "$CUSTOMER_RELEASE_JSON"
+            cp "recovery/adminvps/targets/$NODE_ID.awg-customer.json" "$bundle/customer-review.json"
+            printf '%s\n' "$CUSTOMER_RELEASE_JSON" > "$bundle/customer-release.json"
+            PYTHONPATH="$bundle" python3 -B -c 'import json,hashlib,sys; from replacement_awg_customer_delivery import message; r=json.load(open(sys.argv[1])); v=json.load(open(sys.argv[2])); assert hashlib.sha256(message(r)).hexdigest()==v["release_sha256"]' "$bundle/customer-release.json" "$bundle/customer-review.json"
+          fi
+          handler_sha=$(sha256sum "$bundle/fi_enrollment_ssh.py" | awk '{print $1}')
+          [[ "$handler_sha" =~ ^[a-f0-9]{64}$ ]]
+          opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o "IdentityFile=$RUNNER_TEMP/recovery-key" -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/recovery-known-hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ProxyCommand=none -o ConnectTimeout=15)
+          remote=$(ssh "${opts[@]}" "root@$TARGET_IP" 'umask 077; mktemp -d /run/mneby-clean-enrollment.XXXXXXXX')
+          [[ "$remote" =~ ^/run/mneby-clean-enrollment\.[A-Za-z0-9]{8}$ ]]
+          trap 'ssh "${opts[@]}" "root@$TARGET_IP" "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
+          if [[ "$RECOVERY_PHASE" == activation ]]; then
+            test -n "$APPROVAL_JSON"
+            printf '%s\n' "$APPROVAL_JSON" > "$bundle/approved-runtime.json"
+            PYTHONPATH="$bundle" python3 -B - "$bundle/approved-runtime.json" <<'PYCODE'
+          import json,pathlib,sys
+          from clean_stage import no_duplicates
+          from replacement_awg_policy import message
+          approval=pathlib.Path(sys.argv[1])
+          assert 1<=approval.stat().st_size<=4096
+          obj=json.loads(approval.read_text(),object_pairs_hook=no_duplicates)
+          assert obj['approvalRevision']==1
+          message(obj)
+          PYCODE
+          fi
+          scp "${opts[@]}" "$bundle/"* "root@$TARGET_IP:$remote/"
+          if [[ "$RECOVERY_PHASE" == delivery || "$RECOVERY_PHASE" == customer-delivery-stage ]]; then
+            # Unlike enrollment, delivery is explicitly post-activation.
+            # Recheck every installed source file without changing manifests.
+            ssh "${opts[@]}" "root@$TARGET_IP" "PYTHONPATH='$remote' python3 -B -c 'import pathlib; from enrollment_stage import install_runtime; install_runtime(pathlib.Path(\"$remote\"),pathlib.Path(\"/opt/mnebyvpn-nodekit\"),install=False)'"
+          else
+            modes=(check)
+            if [[ "$RECOVERY_PHASE" == enrollment ]]; then modes=(stage check); fi
+            for mode in "${modes[@]}"; do
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$remote/enrollment_stage.py' --target '$remote/target.json' --trust '$remote/trust.json' --handler '$remote/fi_enrollment_ssh.py' --handler-sha256 '$handler_sha' --mode $mode"
+            done
+          fi
+          runtime=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_activation.py
+          case "$RECOVERY_PHASE" in
+            enrollment)
+              echo 'REPLACEMENT_ENROLLMENT_TRUST_ONLY=true'
+              ;;
+            material)
+              public="$RUNNER_TEMP/replacement-public"
+              mkdir -m 0700 "$public"
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$runtime' --node-id '$NODE_ID' --mode export" > "$public/awg-material.json"
+              ssh "${opts[@]}" "root@$TARGET_IP" "cat '/var/lib/mnebyvpn-nodekit/$NODE_ID/identity/node-public.spki'" > "$public/node-public.spki"
+              PYTHONPATH="$bundle" python3 -B recovery/adminvps/verify_material_export.py --target "$bundle/target.json" --trust "$bundle/trust.json" --material "$public/awg-material.json" --node-spki "$public/node-public.spki"
+              ;;
+            activation)
+              # Controller private key NEVER reaches Actions. The separately
+              # issued signed approval is the only input; plan verifies it before
+              # any activation transaction or service state change.
+              ssh "${opts[@]}" "root@$TARGET_IP" "python3 '$runtime' --node-id '$NODE_ID' --mode plan --approval '$remote/approved-runtime.json'"
+              ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_ACTIVATION=enabled python3 '$runtime' --node-id '$NODE_ID' --mode activate --approval '$remote/approved-runtime.json'"
+              ;;
+            delivery)
+              delivery=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_delivery.py
+              for mode in stage check; do
+                ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_SYNTHETIC_DELIVERY=enabled python3 '$delivery' --node-id '$NODE_ID' --target '$remote/target.json' --trust '$remote/trust.json' --review '$remote/delivery.json' --mode $mode"
+              done
+              ;;
+            customer-delivery-stage)
+              delivery=/opt/mnebyvpn-nodekit/replacement-runtime/replacement_awg_customer_delivery.py
+              for mode in stage check; do
+                ssh "${opts[@]}" "root@$TARGET_IP" "MNEBYVPN_REPLACEMENT_CUSTOMER_DELIVERY=enabled python3 '$delivery' --node-id '$NODE_ID' --target '$remote/target.json' --trust '$remote/trust.json' --review '$remote/customer-review.json' --release '$remote/customer-release.json' --mode $mode"
+              done
+              ;;
+            *) exit 2 ;;
+          esac
+          echo 'LIVE_CUSTOMER_PUBLICATION=false'
+      - name: Retain only replacement public enrollment evidence
+        if: inputs.phase == 'stage' || inputs.phase == 'material'
+        uses: actions/upload-artifact@v4
+        with:
+          name: replacement-public-${{ inputs.node_id }}-${{ inputs.phase }}
+          path: ${{ runner.temp }}/replacement-public/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove ephemeral runner credentials
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/recovery-key" "$RUNNER_TEMP/recovery-known-hosts" "$RUNNER_TEMP/recovery-enrollment/approved-runtime.json" "$RUNNER_TEMP/recovery-enrollment/customer-release.json"
+  dns-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'dns-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/checkout@v4
+        with:
+          repository: grunvald91/Mnebyvpn
+          ref: 8547c6eacd5d161e0830f9346da0c2af7f889311
+          path: app-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build private candidate from an explicitly reviewed Git catalog; no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          review="recovery/adminvps/targets/$NODE_ID.dns-review.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          source=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["source_repository"])' "$review")
+          case "$source" in
+            grunvald91/telegram-proxy-infra) checkout=. ;;
+            grunvald91/Mnebyvpn) checkout=app-source ;;
+            *) exit 2 ;;
+          esac
+          python3 recovery/adminvps/replacement_dns_catalog.py --target "$target" --review "$review" --source-checkout "$checkout" --output "$RUNNER_TEMP/dns-candidate"
+          python3 recovery/adminvps/replacement_dns_bundle.py --target "$target" --output "$RUNNER_TEMP/dns-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-dns-candidate-${{ inputs.node_id }}
+          path: |
+            ${{ runner.temp }}/dns-candidate/
+            ${{ runner.temp }}/dns-runtime/
+          if-no-files-found: error
+          retention-days: 1
+
+  telemt-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'telemt-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build source-only private Telemt bundle, no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          PYTHONPATH=nodekit python3 recovery/adminvps/replacement_telemt_bundle.py --target "$target" --output "$RUNNER_TEMP/telemt-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-telemt-runtime-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/telemt-runtime/
+          if-no-files-found: error
+          retention-days: 1
+
+  xray-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'xray-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build source-only private Xray bundle, no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          PYTHONPATH=nodekit python3 recovery/adminvps/replacement_xray_bundle.py --target "$target" --output "$RUNNER_TEMP/xray-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-xray-runtime-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/xray-runtime/
+          if-no-files-found: error
+          retention-days: 1
+
+  snapshot-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'snapshot-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build source-only signed snapshot delivery bundle, no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          PYTHONPATH=nodekit python3 recovery/adminvps/replacement_private_snapshot_bundle.py --target "$target" --output "$RUNNER_TEMP/snapshot-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-private-snapshot-runtime-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/snapshot-runtime/
+          if-no-files-found: error
+          retention-days: 1
+
+  ingress-candidate:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.phase == 'ingress-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NODE_ID: ${{ inputs.node_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build source-only reviewed ingress plan runtime, no SSH
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$NODE_ID" =~ ^rebuild-(fi|de)-[a-z0-9]{4,16}$ ]]
+          target="recovery/adminvps/targets/$NODE_ID.json"
+          python3 recovery/adminvps/clean_stage.py --target "$target" --inventory recovery/adminvps/targets --mode plan >/dev/null
+          PYTHONPATH=nodekit python3 recovery/adminvps/replacement_public_ingress_bundle.py --target "$target" --output "$RUNNER_TEMP/ingress-runtime"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-reviewed-ingress-runtime-${{ inputs.node_id }}
+          path: ${{ runner.temp }}/ingress-runtime/
+          if-no-files-found: error
+          retention-days: 1

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""FI-only Ed25519 enrollment signer for an OpenSSH forced command.
+"""Ed25519 enrollment signer for an OpenSSH forced command.
+
+Legacy FI remains pinned; replacement identity is explicit, separately authorized.
 
 Reads ONE controller-signed one-time challenge from stdin and writes ONE node
 proof to stdout. The node's private key never leaves its own root-only stage.
@@ -35,6 +37,16 @@ SPKI_HEADER = bytes.fromhex("302a300506032b6570032100")
 
 class EnrollmentSshError(ValueError):
     pass
+
+
+def enrollment_identity(node_id: str = NODE, replacement_host: str | None = None) -> tuple[str, str]:
+    """No implicit use of challenge-supplied names; identify the trusted local target."""
+    if replacement_host is None and node_id == NODE:
+        return NODE, HOST
+    if (not isinstance(node_id, str) or not re.fullmatch(r"rebuild-(fi|de)-[a-z0-9]{4,16}", node_id) or
+            replacement_host != node_id + ".mnebyvpn.site"):
+        raise EnrollmentSshError("Unapproved replacement enrollment identity")
+    return node_id, replacement_host
 
 
 def private_dir(path: Path) -> None:
@@ -135,11 +147,15 @@ def openssl_sign(private_path: Path, message: bytes) -> bytes:
 
 def sign_challenge(
     challenge: dict, node_dir: Path, expected_identity_sha: str,
-    expected_controller_sha: str, now: dt.datetime | None=None,
+    expected_controller_sha: str, now: dt.datetime | None=None, *,
+    node_id: str = NODE, replacement_host: str | None = None,
 ) -> dict:
+    node_id, host = enrollment_identity(node_id, replacement_host)
+    if node_dir.name != node_id:
+        raise EnrollmentSshError("Unexpected local enrollment directory")
     if not isinstance(challenge,dict) or set(challenge)!=FIELDS:
         raise EnrollmentSshError("Unexpected signed challenge fields")
-    if (challenge["nodeId"]!=NODE or challenge["endpointHost"]!=HOST or
+    if (challenge["nodeId"]!=node_id or challenge["endpointHost"]!=host or
             not isinstance(expected_identity_sha,str) or
             not SHA.fullmatch(expected_identity_sha) or
             not isinstance(expected_controller_sha,str) or
@@ -168,7 +184,7 @@ def sign_challenge(
     identity=node_dir/"identity"
     private_dir(identity)
     meta=json.loads(private_file(node_dir/"manifest.json",max_bytes=10000))
-    if (meta.get("node_id")!=NODE or meta.get("advertise_host")!=HOST or
+    if (meta.get("node_id")!=node_id or meta.get("advertise_host")!=host or
             meta.get("state")!="testing" or
             meta.get("registration_enabled") is not False or
             meta.get("activation_enabled") is not False):
@@ -206,20 +222,22 @@ def unique_json_pairs(pairs: list[tuple[str, object]]) -> dict:
 def main() -> int:
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node-id",required=True)
+    parser.add_argument("--replacement-host", help="Explicit exact reviewed staging host, only for replacement identity")
     parser.add_argument("--expected-identity-sha256",required=True)
     parser.add_argument("--expected-controller-sha256",required=True)
     args=parser.parse_args()
     try:
-        if (os.geteuid()!=0 or os.environ.get("SSH_ORIGINAL_COMMAND")!="false" or
-                args.node_id!=NODE):
+        enrollment_identity(args.node_id, args.replacement_host)
+        if (os.geteuid()!=0 or os.environ.get("SSH_ORIGINAL_COMMAND")!="false"):
             raise EnrollmentSshError("Forced-command root SSH only")
         private_dir(ROOT)
         raw=sys.stdin.buffer.read(2049)
         if len(raw)>2048 or not raw.endswith(b"\n"):
             raise EnrollmentSshError("Oversized or malformed enrollment request")
         challenge=json.loads(raw,object_pairs_hook=unique_json_pairs)
-        proof=sign_challenge(challenge,ROOT/NODE,args.expected_identity_sha256,
-                             args.expected_controller_sha256)
+        proof=sign_challenge(challenge,ROOT/args.node_id,args.expected_identity_sha256,
+                             args.expected_controller_sha256,node_id=args.node_id,
+                             replacement_host=args.replacement_host)
         sys.stdout.write(json.dumps(proof,separators=(",",":"),sort_keys=True)+"\n")
         return 0
     except (OSError,ValueError,TypeError,subprocess.SubprocessError) as exc:

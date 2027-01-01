@@ -29,6 +29,17 @@ class TestAmneziaWg(unittest.TestCase):
         self.assertNotIn("PreUp", text)
         self.assertIn("DisableCookies = off", text)
 
+    def test_replacement_pool_explicit_and_isolated(self):
+        node = "rebuild-de-test01"
+        address = m.replacement_address(node, "10.73.94.0/24")
+        self.assertEqual(address, "10.73.94.1/24")
+        k = base64.b64encode(b"A" * 32).decode()
+        self.assertIn("Address = " + address, m.make_config(k, k, address=address))
+        self.assertEqual(m.replacement_address("fi-test-01", None), m.TEST_ADDRESS)
+        for name,pool in ((node,None),(node,"10.73.91.0/24"),(node,"10.73.94.0/25"),(node,"10.73.94.1/24"),("fi-test-01","10.73.94.0/24")):
+            with self.subTest(name=name,pool=pool), self.assertRaises(m.AwgError):
+                m.replacement_address(name,pool)
+
     def test_key_format_rejected(self):
         with self.assertRaises(m.AwgError):
             m.make_config("bad", "also bad")
@@ -48,10 +59,11 @@ class TestAmneziaWg(unittest.TestCase):
             k = base64.b64encode(b"A" * 32).decode()
             cfg = m.make_config(k, k)
             (output / "awg0.conf").write_text(cfg + "\n[Peer]\nPublicKey = bad\n")
+            (output / "awg0.conf").chmod(0o600)
             (output / "manifest.json").write_text(json.dumps({
                 "node_id": node.name, "state": "staged",
                 "activation_enabled": False, "peers_enabled": False,
-                "port": 51821, "source_binary_sha256": {"awg": "0"*64},
+                "port": 51821, "test_address": m.TEST_ADDRESS, "source_binary_sha256": {"awg": "0"*64},
                 "config_sha256": hashlib.sha256(cfg.encode()).hexdigest()
             }))
             with patch.object(m, "safe_dir", return_value=None), patch.object(
@@ -60,6 +72,10 @@ class TestAmneziaWg(unittest.TestCase):
             ):
                 with self.assertRaises(m.AwgError):
                     m.verify_existing(node, {"awg": "0"*64})
+                (output / "awg0.conf").write_text(cfg)
+                self.assertTrue(m.verify_existing(node, {"awg": "0"*64})["already_staged"])
+                with self.assertRaises(m.AwgError):
+                    m.verify_existing(node, {"awg": "0"*64}, address="10.73.94.1/24")
 
     @unittest.skipUnless(os.geteuid() == 0, 'Artifact owner contract requires root')
     def test_artifact_source_mismatch_never_overwrites(self):

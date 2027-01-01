@@ -1,0 +1,29 @@
+name: Reviewed replacement installer source only
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bundle:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Verify source installer contracts; no hosts or secrets
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          python3 -m unittest discover -s recovery/adminvps/tests
+          PYTHONPATH=nodekit python3 recovery/adminvps/installer_source_bundle.py --output "$RUNNER_TEMP/replacement-installer"
+          sha256sum "$RUNNER_TEMP/replacement-installer/installer-manifest.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replacement-installer-source
+          path: ${{ runner.temp }}/replacement-installer/
+          if-no-files-found: error
+          retention-days: 1
