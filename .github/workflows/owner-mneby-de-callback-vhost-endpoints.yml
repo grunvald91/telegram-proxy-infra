@@ -1,0 +1,34 @@
+name: Audit exact DE callback vhost listener and public host metadata
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-mneby-de-callback-vhost-endpoints.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import json,re,pathlib,hashlib
+          names=['mnebyvpn-telegram-8443.conf','mnebyvpn-relocated.conf']
+          for n in names:
+              p=pathlib.Path('/etc/nginx/sites-available')/n;data=p.read_bytes()
+              hosts=[];listens=[];callback_path_kind=[]
+              for l in data.decode().splitlines():
+                  m=re.match(r'^\s*(listen|server_name)\s+([^;]+);',l)
+                  if m:
+                      if m[1]=='server_name':hosts.extend(x for x in m[2].split() if re.fullmatch(r'[A-Za-z0-9.-]+',x))
+                      else:listens.append(m[2])
+                  m=re.match(r'^\s*location\s+([^\n{]+)\s*{',l)
+                  if m and 'telegram' in m[1].lower() and ('webhook' in m[1].lower() or 'callback' in m[1].lower()):
+                      fields=m[1].split()
+                      callback_path_kind.append({'exact':fields[0]=='=','literal':bool(re.fullmatch(r'/[A-Za-z0-9._/-]+',fields[-1]))})
+              print(json.dumps({'vhost':n,'sha256':hashlib.sha256(data).hexdigest(),'public_hosts':hosts,'listeners':listens,'callback_location_shape':callback_path_kind,'protected_path_not_logged':True}))
+          PY
