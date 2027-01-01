@@ -34,3 +34,19 @@ MNEBYVPN_ENV=production MNEBYVPN_REPLACEMENT_AWG_CANARY=enabled \
 ```
 
 Tool sends a 120-second grant and checks the real node's signed receipt before reporting success, no customer DB/outbox writes. Test client must receive its profile securely from separately reviewed fresh node material; verify real dataplane and revocation externally. Do not use this command/record as a customer delivery worker: the pinned application has FI217-only allocator, outbox claim, device queue & subscription mapping. Those need a separately reviewed per-node application/IPAM change and customer release E2E. The legacy code is untouched.
+
+### Distinct customer transport contract (not run)
+
+The protected manual customer-delivery-stage phase installs only a separate
+forced SSH command after the existing signed runtime and synthetic delivery
+binding, verified egress, independently reviewed external E2E proof digest, and
+a distinct controller-signed customer-delivery approval. The approval domain
+and additional per-command frame match draft application PR #310. The
+production SSH key must differ from enrollment, synthetic, node and controller
+keys; rejected release or frame drift cannot reach the local signed peer
+ledger. The handler refuses the synthetic UUID, peer key and reserved .253.
+The existing controller signature and runtime lease/expiry watchdog still
+revalidate the command. A local root-only disable marker blocks new grants
+while allowing authenticated revokes. Signed receipt and node identity are
+checked; customer publication remains false. No actual customer transport,
+release signing, VPS change, or new-host external client has been executed.
