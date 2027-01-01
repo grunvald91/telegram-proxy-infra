@@ -1,0 +1,86 @@
+name: Verify independent WireGuard synthetic transport only
+on:
+  push:
+    branches: [ops/planeta-de-private-wg-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-wg-synthetic.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE three synthetic fixtures and negative private/public access
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import socket,socketserver,select,threading,subprocess,urllib.request,urllib.error,json,concurrent.futures
+          ports=(25433,28793,28794)
+          def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=12)
+          hand=run(['wg','show','mnb-canary','latest-handshakes']).stdout.split()
+          assert len(hand)==2 and int(hand[1])>0
+          class Handler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  a=self.request;a.settimeout(8)
+                  with socket.create_connection(('10.253.246.2',self.server.server_address[1]),timeout=4,source_address=('10.253.246.1',0)) as b:
+                      b.settimeout(8);peers={a:b,b:a}
+                      while peers:
+                          ready,_,_=select.select(list(peers),[],[],12)
+                          if not ready:return
+                          for src in ready:
+                              dst=peers[src];data=src.recv(65536)
+                              if data:dst.sendall(data)
+                              else:
+                                  try:dst.shutdown(socket.SHUT_WR)
+                                  except OSError:pass
+                                  peers.pop(src,None)
+          class Server(socketserver.ThreadingTCPServer):
+              daemon_threads=True;allow_reuse_address=True
+              def handle_error(self,*_):pass
+          servers=[]
+          try:
+              for port in ports:
+                  server=Server(('127.0.0.1',port),Handler);servers.append(server)
+                  threading.Thread(target=server.serve_forever,args=(.1,),daemon=True).start()
+              p=run(['psql','-X','-v','ON_ERROR_STOP=1','-At','-h','127.0.0.1','-p','25433','-U','canary_ro','-d','canary_db','-c','SELECT marker FROM transport_fixture;'])
+              assert p.returncode==0 and p.stdout.strip()=='PLANETA_WG_SYNTHETIC_20270101'
+              p=run(['psql','-X','-v','ON_ERROR_STOP=1','-At','-h','127.0.0.1','-p','25433','-U','canary_ro','-d','canary_db','-c',"INSERT INTO transport_fixture VALUES ('MUTATION_MUST_FAIL');"])
+              assert p.returncode!=0
+              print(json.dumps({'pg_read_fixture':True,'pg_write_denied':True}))
+              for port in (28793,28794):
+                  with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/healthz',timeout=6) as r:
+                      v=json.load(r);assert v=={'ready':True,'synthetic':True,'port':port}
+                  try:
+                      urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:'+str(port)+'/profile',method='POST',data=b'{}'),timeout=6)
+                      raise RuntimeError('unauthorized fixture accepted')
+                  except urllib.error.HTTPError as e:assert e.code==401
+              print(json.dumps({'http_both_fixtures':True,'unauthenticated_post_denied':True}))
+              def blocked(pair):
+                  host,port=pair
+                  try:
+                      with socket.create_connection((host,port),2):return False
+                  except OSError:return True
+              probes=[('10.253.246.2',22)]+[('62.173.154.194',p) for p in ports]+[('89.125.90.101',p) for p in ports]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:assert all(ex.map(blocked,probes))
+              print(json.dumps({'private_wrong_port_denied':True,'planeta_public_alternate_ports_denied':True,'de_public_alternate_ports_denied':True}))
+              listeners=run(['ss','-H','-ltn']).stdout
+              actual={r.split()[3] for r in listeners.splitlines() if len(r.split())>3 and r.split()[3].rsplit(':',1)[-1] in [str(x) for x in ports]}
+              assert actual=={'127.0.0.1:'+str(x) for x in ports}
+              hand=run(['wg','show','mnb-canary','latest-handshakes']).stdout.split();assert int(hand[1])>0
+              print(json.dumps({'de_loopback_only':True,'wireguard_peer_handshake':True,'customer_publication':False}))
+          finally:
+              for s in servers:s.shutdown();s.server_close()
+          assert not any(len(r.split())>3 and r.split()[3].rsplit(':',1)[-1] in [str(x) for x in ports] for r in run(['ss','-H','-ltn']).stdout.splitlines())
+          print(json.dumps({'de_fixture_listeners_closed':True}))
+          PY
