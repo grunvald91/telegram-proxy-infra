@@ -1,0 +1,77 @@
+name: Measure Planeta to FI217 transport and AWG counters
+on:
+  push:
+    branches: ['ops/planeta-fi-link-20270101']
+    paths: ['.github/workflows/planeta-link.yml']
+permissions: {}
+concurrency:
+  group: planeta-fi-path-check
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check migration path
+        env:
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$FI_USER" = root
+          test -n "$FI_PASSWORD"
+          echo "217.11.167.91 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHhuXe5FlfPF99dIQgFGZ6FmvnguLbmdLSpAdTsCW/Yr" > "$RUNNER_TEMP/pins"
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$RUNNER_TEMP/pins" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o LogLevel=ERROR)
+          SSHPASS="$FI_PASSWORD" sshpass -e ssh "${opts[@]}" root@217.11.167.91 'python3 -' <<'PY'
+          import time,socket,subprocess as sp,shutil,os,json,threading,collections
+          p='62.173.154.194'
+          old='188.120.254.223'
+          de='89.125.90.101'
+          def emit(**kw): print(json.dumps(kw),flush=True)
+          def run(*a):
+              if not shutil.which(a[0]): return ''
+              r=sp.run(a,capture_output=True,text=True,timeout=8)
+              return r.stdout if not r.returncode else ''
+          awg='/opt/mnebyvpn-amneziawg/awg'
+          def stats():
+              ts=[int(row.split()[1]) for row in run(awg,'show','awg0','latest-handshakes').splitlines()]
+              tr=[list(map(int,row.split()[1:])) for row in run(awg,'show','awg0','transfer').splitlines()]
+              emit(utc=time.strftime('%FT%TZ',time.gmtime()),peers=len(ts),recent180=sum(t>time.time()-180 for t in ts),recent24h=sum(t>time.time()-86400 for t in ts),rx=sum(r[0] for r in tr),tx=sum(r[1] for r in tr))
+          stats()
+          bans=run('fail2ban-client','get','sshd','banip')
+          rules=run('nft','list','ruleset')+run('iptables-save')
+          for ip in (p,old,de):
+              emit(peer=ip,route=run('ip','route','get',ip).splitlines()[:1],ban=(ip in bans.split() if bans else None),firewall_mentions=rules.count(ip))
+          emit(udp=bool(run('ss','-H','-lun','sport = :51821')),sshd=bool(run('ss','-H','-lnt','sport = :22')),tcpdump=bool(shutil.which('tcpdump')))
+          def check(ip):
+              try:
+                  with socket.create_connection((ip,22),5) as s: emit(reverse_ssh=ip,banner=s.recv(4)==b'SSH-')
+              except OSError as e: emit(reverse_ssh=ip,error=type(e).__name__)
+          def count():
+              if not shutil.which('tcpdump'):return
+              cmd=['timeout','65','tcpdump','-i','any','-s','80','-qnnl','host '+p+' and (tcp port 22 or udp port 51821 or udp port 49174 or icmp)']
+              r=sp.run(cmd,capture_output=True,text=True,timeout=72)
+              c=collections.Counter()
+              for line in r.stdout.splitlines():
+                  if ' > ' not in line:continue
+                  d='from62' if p in line.split(' > ')[0] else 'to62'
+                  k='awg' if '.51821' in line else 'test' if '.49174' in line else 'icmp' if 'ICMP' in line else 'ssh'
+                  c[d+'_'+k]+=1
+              emit(capture_rc=r.returncode,counts=dict(c))
+          thread=threading.Thread(target=count)
+          thread.start()
+          for ip in (p,old,de):threading.Thread(target=check,args=(ip,)).start()
+          with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as u:
+              u.bind(('',49174))
+              u.connect((p,49173))
+              u.settimeout(63)
+              emit(start=time.strftime('%FT%TZ',time.gmtime()))
+              try:
+                  if u.recv(64)==b'planeta-fi-test':
+                      u.send(b'fi-check')
+                      emit(test_received=True)
+              except OSError as e:emit(test_received=False,error=type(e).__name__)
+          thread.join()
+          stats()
+          PY
