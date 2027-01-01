@@ -1,0 +1,126 @@
+name: Stage exact-source disposable FRP STCP reverse transport on DE
+on:
+  push:
+    branches: [ops/planeta-de-frp-canary-20270101]
+    paths: ['.github/workflows/owner-planeta-de-frp-stage.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned DE fresh FRP checksum and certificate-only exchange
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$SSHPASS"
+          sudo apt-get update -qq && sudo apt-get install -qq sshpass >/dev/null
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR \
+            root@89.125.90.101 'python3 -' <<'PY'
+          import os,subprocess,hashlib,hmac,base64,socket,tarfile,io,urllib.request,time
+          from pathlib import Path
+          w=Path('/root/planeta-de-frp-canary-20270101')
+          assert not w.exists() and os.uname().machine=='x86_64'
+          os.umask(0o077)
+          def run(a,**kw):return subprocess.run(a,capture_output=True,check=True,timeout=30,**kw)
+          def probe(a):return subprocess.run(a,capture_output=True,timeout=10)
+          for p in (41907,25433,28793,28794,29433):
+              s=socket.socket();s.bind(('0.0.0.0',p));s.close()
+          assert probe(['nft','list','table','inet','mneby_frp_canary']).returncode!=0
+          assert b'"dev":"eth0"' in run(['ip','-j','route','get','62.173.154.194']).stdout.replace(b' ',b'')
+          w.mkdir(0o700)
+          cleanup=w/'cleanup.sh'
+          cleanup.write_text('#!/bin/bash\nset -u\nsystemctl stop planeta-frp-de-visitor.service planeta-frp-de-server.service 2>/dev/null || true\nnft delete table inet mneby_frp_canary 2>/dev/null || true\nrm -f '+str(w/'exchange.key')+' '+str(w/'server.key')+' '+str(w/'visitor.key')+' '+str(w/'server.toml')+' '+str(w/'visitor.toml')+' '+str(w/'wrong.toml')+'\n')
+          cleanup.chmod(0o700)
+          try:
+              with urllib.request.urlopen(urllib.request.Request('https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_linux_amd64.tar.gz',headers={'User-Agent':'MNEBY-canary/1'}),timeout=30) as f:data=f.read(30000001)
+              assert len(data)<30000001 and hashlib.sha256(data).hexdigest()=='9fdf16309634dcee8ef9158de71384a923b7d0ddaa9a20bce86bcbab4d79a32e'
+              with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as t:
+                  for n in ('frpc','frps'):
+                      m=t.getmember('frp_0.73.0_linux_amd64/'+n);assert m.isfile() and m.size<50000000
+                      d=t.extractfile(m).read();assert d.startswith(b'\x7fELF');(w/n).write_bytes(d);(w/n).chmod(0o700)
+              (w/'planeta-exchange.pub').write_bytes(base64.b64decode('LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUNvd0JRWURLMlZ1QXlFQUJDckx3aW85Z0taZDMzQm9wc2xkTzFtSXFQV1k0UnNQTlZ0aUdpa3FrVHc9Ci0tLS0tRU5EIFBVQkxJQyBLRVktLS0tLQo=',validate=True))
+              (w/'planeta-ca.crt').write_bytes(base64.b64decode('LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURSekNDQWkrZ0F3SUJBZ0lVRCtMYWF0VmMzYzFUczJETGJwKzhrNUJxcHd3d0RRWUpLb1pJaHZjTkFRRUwKQlFBd0t6RXBNQ2NHQTFVRUF3d2dVR3hoYm1WMFlTQkdVbEFnWkdsemNHOXpZV0pzWlNCamJHbGxiblFnUTBFdwpIaGNOTWpjd01UQXhNVFUwTkRFMldoY05NamN3TVRBeU1UVTBOREUyV2pBck1Ta3dKd1lEVlFRRERDQlFiR0Z1ClpYUmhJRVpTVUNCa2FYTndiM05oWW14bElHTnNhV1Z1ZENCRFFUQ0NBU0l3RFFZSktvWklodmNOQVFFQkJRQUQKZ2dFUEFEQ0NBUW9DZ2dFQkFOOWYzS1lrM05kbnMvbDcwdXY0SFFBMUdZN3FmaUNoNUJuYnZ3UC9xN3RBc21lMgp4THNWQnpHZEg2eHFUK1RDK0N2Y3NFMXhXdUFIeU9QMERDTi9XOTR0ZFNFc0NuQUFvbjI0YW9tcFpFVE5jc1lECmc2Zi8xdTFTdktkeGc4Zk5EZmpZYWxyMGV2ajdqeFRlc1FwSjJJTFNWQmpQcG5WRitETzFrcWkreU5JbHBXcm4KbXAwMWVMT3NDTDZIT294UGNNQ2pHemFoRHhqYkZrbFFqNStBczZIZE9DZXY1OWhqUnBxUXVZMHVtNWdNN2tzNQpyVEorRVk2c3JVSDlxNG5yY2twQjVvN3dCYVN4RlJmL2lXdW85eFhoNjZSK1UvcFdSajlIcVRnVnVyWExvWU8wCm85ZkpIUGtoZVRsbFU4WkthZzRXSmY4WDBzN2RBeVBON1MzQnZKTUNBd0VBQWFOak1HRXdIUVlEVlIwT0JCWUUKRk4wZVQxUkdOOTI4ampCUDQ5Y1NTUENSRnVZdU1COEdBMVVkSXdRWU1CYUFGTjBlVDFSR045MjhqakJQNDljUwpTUENSRnVZdU1BOEdBMVVkRXdFQi93UUZNQU1CQWY4d0RnWURWUjBQQVFIL0JBUURBZ0VHTUEwR0NTcUdTSWIzCkRRRUJDd1VBQTRJQkFRQ3VqMW5EWHZHdmxzMGRRVjZUYkRoL0Q3TGUyWWpYdC9CUlpBdERMVnVNOThzWWtmNGoKZWNkdXhXQ3lGREwwdHpIMGZld0l5V3k0N2hRRkJaK2d0SlFpaG5WNVdabG1xL0c0REFWK05hM2gxZUs3ZDFpTgo3NUZVWTcrcnZLcStxVThDTmpPbnpDS2dWUStwTGNXMDNzTGo2YU41dGtzTmNiSGJwR1d5WlF5WHl1WndXMzk0Ckw1VXQySG9FWTJGVXd0eFBvaHc2MVVMWEMzR0llbTRWakF6aW9GbjFLU1ZDM3Y1VWNTMTVGS2hGNEI3Ukh3RW4KRFJpYzYyS05zRGxrL1ZGTjRyQ0tUKzZ2ZzFvWDQzR2poRzBNSTBudGw0Skc3amN4UDlDc0FJQlBBdDE0NCs5NwpwUG1PQ0hrT2VPZjhPVVU2bUhHakRHeDAzMTZmR29ZOGpFSXkKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=',validate=True))
+              run(['openssl','genpkey','-algorithm','X25519','-out',str(w/'exchange.key')])
+              run(['openssl','pkey','-in',str(w/'exchange.key'),'-pubout','-out',str(w/'exchange.pub')])
+              shared=run(['openssl','pkeyutl','-derive','-inkey',str(w/'exchange.key'),'-peerkey',str(w/'planeta-exchange.pub')]).stdout
+              assert len(shared)==32 and any(shared)
+              def derive(label):return hmac.new(shared,b'mneby-planeta-frp-canary-20270101\x00'+label.encode(),hashlib.sha256).hexdigest()
+              auth=derive('auth');services={n:derive(n) for n in ('pg-canary','cabinet-canary','worker-canary')}
+              assert len(set([auth,*services.values()]))==4
+              de_ca=w/'de-ca.crt';cak=w/'de-ca.key'
+              run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=DE FRP disposable CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(cak),'-out',str(de_ca)])
+              for n,eku,san in [('server','serverAuth','subjectAltName=IP:89.125.90.101,IP:127.0.0.1\n'),('visitor','clientAuth','')]:
+                  key=w/(n+'.key');csr=w/(n+'.csr');cert=w/(n+'.crt');ext=w/(n+'.ext')
+                  run(['openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=de-frp-'+n,'-keyout',str(key),'-out',str(csr)])
+                  ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage='+eku+'\n'+san)
+                  run(['openssl','x509','-req','-in',str(csr),'-CA',str(de_ca),'-CAkey',str(cak),'-CAcreateserial','-days','1','-sha256','-extfile',str(ext),'-out',str(cert)])
+                  run(['openssl','verify','-purpose','sslserver' if n=='server' else 'sslclient','-CAfile',str(de_ca),str(cert)])
+                  csr.unlink();ext.unlink()
+              cak.unlink();(w/'de-ca.srl').unlink(missing_ok=True)
+              (w/'client-ca-bundle.crt').write_bytes(de_ca.read_bytes()+(w/'planeta-ca.crt').read_bytes())
+              server=f'''bindAddr = "0.0.0.0"
+          bindPort = 41907
+          proxyBindAddr = "127.0.0.1"
+          maxPortsPerClient = 3
+          allowPorts = [{{ single = 25433 }}, {{ single = 28793 }}, {{ single = 28794 }}]
+          detailedErrorsToClient = false
+          auth.method = "token"
+          auth.token = "{auth}"
+          auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+          transport.tls.force = true
+          transport.tls.certFile = "{w}/server.crt"
+          transport.tls.keyFile = "{w}/server.key"
+          transport.tls.trustedCaFile = "{w}/client-ca-bundle.crt"
+          log.level = "error"
+          '''
+              visitor=f'''serverAddr = "127.0.0.1"
+          serverPort = 41907
+          user = "mneby-canary"
+          loginFailExit = true
+          auth.method = "token"
+          auth.token = "{auth}"
+          auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+          transport.protocol = "tcp"
+          transport.tls.enable = true
+          transport.tls.trustedCaFile = "{w}/de-ca.crt"
+          transport.tls.certFile = "{w}/visitor.crt"
+          transport.tls.keyFile = "{w}/visitor.key"
+          log.level = "error"
+          '''
+              for n,port in zip(services,(25433,28793,28794)):
+                  visitor+=f'\n[[visitors]]\nname = "{n}-visitor"\ntype = "stcp"\nserverName = "{n}"\nsecretKey = "{services[n]}"\nbindAddr = "127.0.0.1"\nbindPort = {port}\n'
+              (w/'server.toml').write_text(server);(w/'visitor.toml').write_text(visitor)
+              run([str(w/'frps'),'verify','-c',str(w/'server.toml')]);run([str(w/'frpc'),'verify','-c',str(w/'visitor.toml')])
+              guard=w/'guard.nft';guard.write_text('''table inet mneby_frp_canary {
+            chain input {
+              type filter hook input priority -20; policy accept;
+              iifname "eth0" ip saddr 62.173.154.194 tcp dport 41907 accept
+              iifname "lo" ip saddr 127.0.0.1 tcp dport 41907 accept
+              tcp dport 41907 drop
+            }
+          }
+          ''')
+              run(['nft','-c','-f',str(guard)]);run(['nft','-f',str(guard)])
+              run(['systemd-run','--quiet','--unit=planeta-de-frp-cleanup','--on-active=6m','/bin/bash',str(cleanup)])
+              props=['--property=RuntimeMaxSec=300s','--property=NoNewPrivileges=yes','--property=ProtectSystem=strict','--property=PrivateTmp=yes','--property=CapabilityBoundingSet=','--property=RestrictAddressFamilies=AF_INET AF_UNIX','--property=StandardOutput=null','--property=StandardError=null']
+              run(['systemd-run','--quiet','--unit=planeta-frp-de-server']+props+[str(w/'frps'),'-c',str(w/'server.toml')]);time.sleep(1)
+              run(['systemd-run','--quiet','--unit=planeta-frp-de-visitor']+props+[str(w/'frpc'),'-c',str(w/'visitor.toml')]);time.sleep(2)
+              assert run(['systemctl','is-active','planeta-frp-de-server']).stdout.strip()==b'active' and run(['systemctl','is-active','planeta-frp-de-visitor']).stdout.strip()==b'active'
+              rows=run(['ss','-H','-ltn']).stdout.decode().splitlines();selected={x.split()[3] for x in rows if len(x.split())>3 and x.split()[3].rsplit(':',1)[-1] in ['41907','25433','28793','28794']}
+              assert selected=={'0.0.0.0:41907','127.0.0.1:25433','127.0.0.1:28793','127.0.0.1:28794'},selected
+              print('de_exchange_public='+base64.b64encode((w/'exchange.pub').read_bytes()).decode())
+              print('de_ca_public='+base64.b64encode(de_ca.read_bytes()).decode())
+              print('official_checksum_verified=true; mTLS=true; distinct_service_keys=true; exact_source_guard=true; DE_loopbacks_only=true; bounded_cleanup=true')
+          except Exception:
+              probe(['/bin/bash',str(cleanup)])
+              raise
+          PY
