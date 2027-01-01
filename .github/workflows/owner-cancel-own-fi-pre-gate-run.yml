@@ -1,0 +1,24 @@
+name: Cancel exact own FI alternate pre-gate run only
+on:
+  push:
+    branches: [ops/held-bandbook-relay-identity-20270102]
+    paths: ['.github/workflows/owner-cancel-own-fi-pre-gate-run.yml']
+permissions: {contents: read, actions: write}
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - run: |
+          set -Eeuo pipefail
+          run=53179894228
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > "$RUNNER_TEMP/exact-run.json"
+          python3 - "$RUNNER_TEMP/exact-run.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]));assert r['id']==53179894228 and r['head_sha']=='ab54aaf6cf61b929856d54fee648c8355d89f01c' and r['path']=='.github/workflows/owner-held-fi-planeta-isolated-ingress.yml'
+          assert r['status'] in ('in_progress','queued')
+          PY
+          if gh api "repos/$GITHUB_REPOSITORY/contents/ops/held-bandbook-relay/PLANETA-FI-UDP-READY.json?ref=ops/held-bandbook-relay-identity-20270102" >/dev/null 2>&1; then exit 2; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/cancel" >/dev/null
+          echo 'EXACT_OWN_PRE_GATE_RUN_CANCEL_REQUESTED no_customer_grant_possible=true'
