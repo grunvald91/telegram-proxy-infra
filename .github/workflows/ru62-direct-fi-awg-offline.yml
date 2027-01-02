@@ -2,7 +2,7 @@ name: RU62 direct FI AWG diagnostic offline fixture only
 on:
   push:
     branches: [ops/ru62-direct-fi-awg-canary-20270102]
-    paths: ['nodekit/ru62_direct_fi_awg.py','nodekit/tests/test_ru62_direct_fi_awg.py','scripts/ru62-direct-fi-awg-control.sh','.github/workflows/ru62-direct-fi-awg-offline.yml']
+    paths: ['nodekit/ru62_direct_fi_awg.py','nodekit/ru62_fi_header_observe.py','nodekit/tests/test_ru62_fi_header_observe.py','nodekit/tests/test_ru62_direct_fi_awg.py','scripts/ru62-direct-fi-awg-control.sh','.github/workflows/ru62-direct-fi-awg-offline.yml']
 permissions:
   contents: read
 jobs:
@@ -14,6 +14,7 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -B nodekit/tests/test_ru62_direct_fi_awg.py
+          python3 -B nodekit/tests/test_ru62_fi_header_observe.py
           bash -n scripts/ru62-direct-fi-awg-control.sh
           ! grep -q -- '--mode ru-record' scripts/ru62-direct-fi-awg-control.sh
           test "$(git hash-object nodekit/ru62_material_seal.py)" = b4ae523fc3fc0d0515c518d933800016caebf274

@@ -176,8 +176,8 @@ stage=validate_direct_gate
 python3 - "$work" "$MODE" <<'PY'
 import datetime as dt,json,pathlib,re,sys,uuid
 p=pathlib.Path("nodekit/ru62-direct-gate.json");g=json.loads(p.read_text())
-assert set(g)=={"schema_version","source","endpoint","approved_at","operator_approved","entitlementId","peerPublicKey","recipientPublicPem","synthetic_only"}
-assert g["schema_version"]==1 and g["source"]=="62.173.154.194" and g["endpoint"]=="217.11.167.91:51821" and g["operator_approved"] is True and g["synthetic_only"] is True
+assert set(g)=={"schema_version","source","endpoint","approved_at","operator_approved","entitlementId","peerPublicKey","recipientPublicPem","synthetic_only","observe_packets"}
+assert g["schema_version"]==1 and g["source"]=="62.173.154.194" and g["endpoint"]=="217.11.167.91:51821" and g["operator_approved"] is True and g["synthetic_only"] is True and g["observe_packets"] is True
 assert str(uuid.UUID(g["entitlementId"]))==g["entitlementId"] and re.fullmatch(r"[A-Za-z0-9+/]{43}=",g["peerPublicKey"])
 age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(g["approved_at"].replace("Z","+00:00"))).total_seconds()
 assert sys.argv[2] in ('grant','cleanup')
@@ -187,6 +187,10 @@ w=pathlib.Path(sys.argv[1]);(w/"request.json").write_text(json.dumps({"op":"gran
 pem=g["recipientPublicPem"];assert isinstance(pem,str) and len(pem)<2000 and pem.startswith("-----BEGIN PUBLIC KEY-----")
 (w/"recipient.pem").write_text(pem)
 PY
+observe_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["entitlementId"])' "$work/request.json")
+[[ "$observe_id" =~ ^[0-9a-f-]{36}$ ]]
+observe_dir="/run/ru62-fi-observe-$observe_id"
+observe_unit="mneby-ru62-fi-observe-$observe_id"
 if [[ "$MODE" == cleanup ]]; then
   # Independent cleanup after grant job; no dependency on local client success.
   stage=cleanup_wait
@@ -208,6 +212,21 @@ PY
   if [[ "$revoke_applied" == yes ]]; then
     sleep 50
     fi_node "timeout 30s python3 '$fi_dir/fi_awg_live_customer_e2e.py' --mode fi-prune --request '$fi_dir/revoke.json'"
+  fi
+  stage=observer_summary
+  # Revoke and slot-absence are independently verified above before reading counts.
+  if fi_node "test -f '$observe_dir/summary.json' && test ! -L '$observe_dir/summary.json' && test \"\$(stat -c '%u:%a' '$observe_dir/summary.json')\" = '0:600' && cat '$observe_dir/summary.json'" > "$work/observer-summary.json"; then
+    python3 - "$work/observer-summary.json" <<'PY'
+import json,sys
+x=json.load(open(sys.argv[1]));assert set(x)=={"ready","complete","duration_seconds","dropped","inbound","outbound","unparsed"}
+assert all(type(x[k]) is int and 0<=x[k]<=1000000 for k in ("duration_seconds","inbound","outbound","unparsed"))
+assert type(x["ready"]) is bool and type(x["complete"]) is bool
+assert x["dropped"] is None or type(x["dropped"]) is int
+print("RU62_DIRECT_FI_HEADER_COUNTS="+json.dumps(x,separators=(",",":")))
+PY
+    fi_node "test ! -L '$observe_dir' && test \"\$(stat -c '%u:%a' '$observe_dir')\" = '0:700' && rm -f -- '$observe_dir/observer.py' '$observe_dir/ready.json' '$observe_dir/summary.json' && rmdir -- '$observe_dir'" >/dev/null
+  else
+    echo 'RU62_DIRECT_FI_HEADER_COUNTS=unavailable'
   fi
   leave_grant=yes
   exit 0
@@ -240,6 +259,10 @@ fi_node "timeout 30s python3 '$fi_dir/fi_awg_live_customer_e2e.py' --mode fi-pru
 stage=fi_read_material
 retry_read fi_material fi_node "timeout 30s python3 '$fi_dir/fi_awg_live_customer_e2e.py' --mode fi-material" > "$work/material.json"
 
+stage=fi_prepare_observer
+fi_put "nodekit/ru62_fi_header_observe.py" observer.py
+fi_node "set -e; umask 077; mkdir -m 0700 '$observe_dir'; install -m 0600 '$fi_dir/observer.py' '$observe_dir/observer.py'; systemd-run --quiet --collect --unit='$observe_unit' --property=RuntimeMaxSec=130s /usr/bin/python3 -B '$observe_dir/observer.py' --state '$observe_dir'; for n in 1 2 3 4 5 6 7 8 9 10; do if test -f '$observe_dir/ready.json'; then exit 0; fi; sleep 1; done; exit 51"
+echo 'RU62_DIRECT_FI_HEADER_OBSERVER_READY=true'
 stage=ru_sign_grant
 ru_put "$work/request.json" request.json
 ru "timeout 15s python3 '$ru_dir/fi_awg_live_customer_e2e.py' --mode ru-sign --request '$ru_dir/request.json'" > "$work/grant.json"
