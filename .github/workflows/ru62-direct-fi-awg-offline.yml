@@ -16,4 +16,7 @@ jobs:
           python3 -B nodekit/tests/test_ru62_direct_fi_awg.py
           bash -n scripts/ru62-direct-fi-awg-control.sh
           ! grep -q -- '--mode ru-record' scripts/ru62-direct-fi-awg-control.sh
+          test "$(git hash-object nodekit/ru62_material_seal.py)" = b4ae523fc3fc0d0515c518d933800016caebf274
+          sha256sum nodekit/ru62_material_seal.py
+          grep -Fq 'fi.mnebyvpn.site ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHhuXe5FlfPF99dIQgFGZ6FmvnguLbmdLSpAdTsCW/Yr' scripts/ru62-direct-fi-awg-control.sh
           test ! -e nodekit/ru62-direct-gate.json

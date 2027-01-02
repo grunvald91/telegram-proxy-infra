@@ -86,6 +86,7 @@ stage=validate_fi_host_identity
 python3 - "$work/fi-known" <<'PY'
 import base64,pathlib,sys
 data=pathlib.Path(sys.argv[1]).read_bytes()
+assert data==b'fi.mnebyvpn.site ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHhuXe5FlfPF99dIQgFGZ6FmvnguLbmdLSpAdTsCW/Yr\n', 'FI pinned host identity mismatch'
 assert data.endswith(b'\n') and data.count(b'\n')==1 and len(data)<512
 host,kind,key=data.decode('ascii').strip().split()
 assert (host,kind)==('fi.mnebyvpn.site','ssh-ed25519')
@@ -177,7 +178,9 @@ assert set(g)=={"schema_version","source","endpoint","approved_at","operator_app
 assert g["schema_version"]==1 and g["source"]=="62.173.154.194" and g["endpoint"]=="217.11.167.91:51821" and g["operator_approved"] is True and g["synthetic_only"] is True
 assert str(uuid.UUID(g["entitlementId"]))==g["entitlementId"] and re.fullmatch(r"[A-Za-z0-9+/]{43}=",g["peerPublicKey"])
 age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(g["approved_at"].replace("Z","+00:00"))).total_seconds()
-assert -30<=age<=900
+assert sys.argv[2] in ('grant','cleanup')
+# Cleanup may run later than grant but never authorize a new grant.
+assert -30<=age<=(900 if sys.argv[2]=='grant' else 3600)
 w=pathlib.Path(sys.argv[1]);(w/"request.json").write_text(json.dumps({"op":"grant","entitlementId":g["entitlementId"],"peerPublicKey":g["peerPublicKey"],"clientIpv4":"10.73.91.253"}))
 pem=g["recipientPublicPem"];assert isinstance(pem,str) and len(pem)<2000 and pem.startswith("-----BEGIN PUBLIC KEY-----")
 (w/"recipient.pem").write_text(pem)
