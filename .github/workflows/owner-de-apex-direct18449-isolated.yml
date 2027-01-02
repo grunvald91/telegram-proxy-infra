@@ -1,0 +1,69 @@
+name: Isolated DE direct TLS vhost candidate concurrent three-round test
+on:
+  push:
+    branches: [ops/de-apex-direct18449-isolated-20270102]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail;umask 077
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import pathlib,re,hashlib,os,ssl,socket,subprocess,time,json,concurrent.futures as cf,http.client
+          p=pathlib.Path('/etc/mnebydns/vpn-sni-selfroute/nginx.conf');s=p.read_text()
+          expected='7eb70c1371e5555f53771c9c4fe89dc19b078889b609f4b469bca42e28ceceab'
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==expected
+          stage=pathlib.Path('/root/mneby-smartdns-apex-direct18449-held-20270102');assert not stage.exists();os.umask(0o077);stage.mkdir(mode=0o700)
+          for h in ('mnebyvpn.site','www.mnebyvpn.site'):
+           pattern=r'(?m)^([ \t]*'+re.escape(h)+r'[ \t]+)188\.120\.254\.223:443;([ \t]*)$'
+           s,n=re.subn(pattern,lambda m:m.group(1)+'127.0.0.1:18449;'+m.group(2),s);assert n==1
+          s,n=re.subn(r'(?m)^([ \t]*listen\s+)127\.0\.0\.1:18443;',r'\g<1>127.0.0.1:18459;',s);assert n==1
+          s,n=re.subn(r'(?m)^([ \t]*pid\s+)[^;]+;',lambda m:m.group(1)+str(stage/'nginx.pid')+';',s);assert n==1
+          s,n=re.subn(r'(?m)^([ \t]*error_log\s+)[^;]+;',lambda m:m.group(1)+str(stage/'error.log')+' warn;',s)
+          if n==0:s='error_log '+str(stage/'error.log')+' warn;\n'+s
+          assert '188.120.254.223' not in s
+          conf=stage/'nginx.conf';conf.write_text(s)
+          subprocess.run(['nginx','-t','-c',str(conf)],check=True)
+          with socket.socket() as q:q.bind(('127.0.0.1',18459))
+          def probe(h,port,tls):
+           try:
+            c=socket.create_connection(('127.0.0.1',port),4)
+            if tls:c=ssl.create_default_context().wrap_socket(c,server_hostname=h)
+            with c:
+             c.settimeout(6);c.sendall(('GET / HTTP/1.1\r\nHost: '+h+'\r\nConnection: close\r\nUser-Agent: Mozilla/5.0\r\n\r\n').encode())
+             r=http.client.HTTPResponse(c);r.begin();return h,port,r.status
+           except Exception as e:return h,port,type(e).__name__
+          child=subprocess.Popen(['nginx','-c',str(conf),'-g','daemon off;'])
+          try:
+           for i in range(30):
+            assert child.poll() is None
+            try:
+             with socket.create_connection(('127.0.0.1',18459),.2):break
+            except OSError:time.sleep(.2)
+           else:raise RuntimeError('candidate not ready')
+           expected_rows={('mnebyvpn.site',8792):200,('mnebyvpn.site',18449):200,('mnebyvpn.site',443):200,('mnebyvpn.site',18459):200,('www.mnebyvpn.site',18449):301,('www.mnebyvpn.site',443):301,('www.mnebyvpn.site',18459):301,('bandbook.site',18459):200,('chatgpt.com',18459):200}
+           allok=True
+           for i in range(3):
+            with cf.ThreadPoolExecutor(max_workers=9) as e:
+             results=list(e.map(lambda x:probe(*x),[(h,port,port!=8792) for h,port in expected_rows]))
+            print('DIRECT18449_COMPARE',i,json.dumps(results),flush=True)
+            allok=allok and all(expected_rows[(h,port)]==out for h,port,out in results)
+            time.sleep(.5)
+           print('DIRECT18449_ALL_ROUNDS_PASS',allok,flush=True)
+          finally:
+           child.terminate()
+           try:child.wait(timeout=8)
+           except subprocess.TimeoutExpired:child.kill();child.wait(timeout=3)
+           assert hashlib.sha256(p.read_bytes()).hexdigest()==expected
+           print('DIRECT18449_ISOLATED_CLEANUP_AND_LIVE_HASH_PASS',flush=True)
+          
+          PY
