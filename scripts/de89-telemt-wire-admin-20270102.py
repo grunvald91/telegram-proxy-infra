@@ -36,8 +36,7 @@ def get_runtime():
     configs=[x for x in args if re.fullmatch(r"/[A-Za-z0-9_./-]{1,180}\.toml",x)]
     require(len(configs)==1)
     p=pathlib.Path(configs[0]);require(p.is_file() and p.stat().st_size<1024**2)
-    # Explicit real runtime config path is added to the held review before gate.
-    require(str(p)==os.environ.get("MNEBY_REVIEWED_TELEMT_CONFIG",""))
+    require(str(p)=="/opt/telemt-direct-ozon/mnebyvpn-api-managed-v2/config.toml")
     src=p.read_text()
     require(re.search(r'(?m)^\s*tls_domain\s*=\s*"xapi[.]ozon[.]ru"\s*$',src) is not None)
     ls=subprocess.run(["ss","-H","-lnt"],capture_output=True,text=True,timeout=5,check=True).stdout.splitlines()
@@ -160,7 +159,8 @@ def main():
     data=parse_input(line(8),cleanup)
     api=Api(get_runtime());code,info=api.call("GET","/v1/system/info")
     require(code==200 and isinstance(info,dict))
-    # The local API is never published or forwarded; verify reviewed live version metadata if present.
+    # Pin observed DE production version; no upgrade or new listeners.
+    require(info.get("version")=="3.4.23")
     if cleanup:
         require(revoke(api,data));marker("CANARY_REVOKED");return 0
     return 0 if transaction(api,data) else 2
