@@ -64,8 +64,10 @@ def live(g):
  req(prop(WEB,'FragmentPath')==str(UNIT) and UNIT.is_file() and not UNIT.is_symlink(),'unit path drift')
  st=UNIT.stat();old=UNIT.read_bytes();req(st.st_uid==0 and st.st_gid==0 and stat.S_IMODE(st.st_mode)==int(g['unit_mode'],8) and sha(old)==g['unit_sha256'],'unit pin drift')
  req(active(NEW) and enabled(NEW),'final visitor not active+enabled')
+ for name,expected in ((OLD,g['old_tunnel_unit_sha256']),(NEW,g['final_visitor_unit_sha256'])):
+  fp=pathlib.Path(prop(name,'FragmentPath'));req(fp.is_file() and not fp.is_symlink() and sha(fp.read_bytes())==expected,'dependency unit pin drift')
  req(OLD in prop(WEB,'Requires').split() and OLD in prop(WEB,'After').split(),'legacy dependency absent')
- reverse=set(sh('systemctl','list-dependencies','--reverse','--plain','--no-legend',OLD).splitlines())
+ reverse=set(x.strip() for x in sh('systemctl','list-dependencies','--reverse','--plain','--no-legend',OLD).splitlines())
  req(WEB in reverse and reverse <= set(g['old_reverse_dependencies']),'legacy reverse dependency changed')
  req(set(prop(OLD,'RequiredBy').split())=={WEB},'legacy has another required consumer')
  req(g['final_manifest_sha256']=='1067e94df5d66cf79959bb9c4e21d7726367f4a6a6519513f43004992cf73ee7','authority pin')
