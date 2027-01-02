@@ -34,6 +34,8 @@ def identity():
  req(sha(safe(ENV,0o600))==ENV_SHA and sha(safe(UNIT,0o644))==UNIT_SHA,"original DE runtime changed")
  req(active(FINAL) and not active(OLD) and sha(safe(UNIT.with_name(FINAL),0o644))==FINAL_SHA,"final visitor not exact")
  req(all(port(n)==["127.0.0.1:"+str(n)] for n in (55433,8793,8794)),"private listener mismatch")
+ pid=sh("systemctl","show",FINAL,"-p","MainPID","--value");req(pid.isdigit() and int(pid)>0,"final visitor PID missing")
+ req(all("pid="+pid+"," in sh("ss","-H","-ltnp","sport = :"+str(n)) for n in (55433,8793,8794)),"private listener owner not final visitor")
  for name,expected in (("mnebyvpn-telegram-8443.conf","4b4c7abb4387093b6a905086c411f058266179e6fff0c5035b933f70a2d9710e"),("mnebyvpn-relocated.conf","e0f3affc7277bc0b943aaffb89527f5dbac21367c6a5584caac262ae8eb6c49b")):
   req(sha(safe(Path("/etc/nginx/sites-available")/name))==expected,"callback held config drift")
 def parse_env():
