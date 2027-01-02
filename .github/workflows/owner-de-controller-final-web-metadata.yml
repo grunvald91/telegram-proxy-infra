@@ -30,7 +30,7 @@ jobs:
           for u in ("mnebyvpn-web-relocated.service","mnebyvpn-web-relocated-tunnel.service","mneby-controller-frp-de-final.service","mneby-controller-frp-de-owner-private.service","mneby-controller-frp-de-server.service","mneby-controller-frp-de-guard.service"):
             v=dict(x.split("=",1) for x in sh("systemctl","show","--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,FragmentPath,EnvironmentFiles,DropInPaths",u).splitlines())
             paths=[p for p in re.findall(r'(?<!\S)/[^\s()]+',v.get("EnvironmentFiles","")) if safe(p)]
-            rows[u]={"active":v["ActiveState"],"substate":v["SubState"],"loaded":v["LoadState"],"enabled":v.get("UnitFileState",""),"pid_present":int(v["MainPID"])>0,"fragment":meta(v.get("FragmentPath","")),"environment_files":[meta(p) for p in paths],"dropins":[meta(p) for p in v.get("DropInPaths","").split() if safe(p)]}
+            rows[u]={"active":v.get("ActiveState",""),"substate":v.get("SubState",""),"loaded":v.get("LoadState",""),"enabled":v.get("UnitFileState",""),"pid_present":int(v.get("MainPID","0"))>0,"fragment":meta(v.get("FragmentPath","")),"environment_files":[meta(p) for p in paths],"dropins":[meta(p) for p in v.get("DropInPaths","").split() if safe(p)]}
             if u=="mnebyvpn-web-relocated.service":
               print("DE_WEB_ENV_KEYS="+json.dumps({p:sorted(set(re.findall(r'(?m)^\s*([A-Z][A-Z0-9_]{1,80})\s*=',P(p).read_text()))) for p in paths}))
           print("DE_WEB_RUNTIME_METADATA="+json.dumps(rows,sort_keys=True))
@@ -48,6 +48,6 @@ jobs:
               end=locs[j+1].start() if j+1<len(locs) else len(raw)
               block=raw[m.end():end]
               targets=re.findall(r'proxy_pass\s+https?://((?:127\.0\.0\.1|10\.66\.77\.2):[0-9]+)',block)
-              out.append({"literal_private_upstreams":targets,"variable_proxy_pass":bool(re.search(r'proxy_pass\s+\,block)),"proxy_pass_count":len(re.findall(r'proxy_pass\s+',block))})
+              out.append({"literal_private_upstreams":targets,"variable_proxy_pass":bool(re.search(r'proxy_pass\s+\$',block)),"proxy_pass_count":len(re.findall(r'proxy_pass\s+',block))})
             print("DE_CALLBACK_ORIGINAL_ROUTE_METADATA="+json.dumps({"name":name,"routes":out}))
           PY
