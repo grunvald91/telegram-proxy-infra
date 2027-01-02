@@ -55,6 +55,8 @@ def reopen(g):
   p=Path("/etc/nginx/sites-available")/n;held=(D/(n+".held")).read_bytes();orig=(D/(n+".original")).read_bytes()
   req(sha(held)==held_hash and sha(orig)==orig_hash and p.read_bytes()==held and p.is_file() and not p.is_symlink(),"held/original config drift")
   new=render(orig) if n=="mnebyvpn-telegram-8443.conf" else orig
+  if n=="mnebyvpn-telegram-8443.conf":
+   req(bool(re.search(rb"(?ms)location\s+/\s*\{[^{}]*return\s+404\s*;",orig)),"original CDN non-payment fallback drift")
   rows.append((p,held,new,p.stat(),host,port,ip,callback(orig)))
  req(post_local(8793,"/webhooks/telegram")==401,"direct cabinet auth-negative not 401")
  pay={path:post_local(8792,path) for path in ("/webhooks/yookassa","/webhooks/prodamus")}
@@ -66,12 +68,15 @@ def reopen(g):
    time.sleep(1)
    try:
     checks=[post_tls(host,port,ip,path) for _,_,_,_,host,port,ip,path in rows]
-    payments=[post_tls(host,port,ip,path)==expect for _,_,_,_,host,port,ip,_ in rows for path,expect in pay.items()]
-    if checks==[401,401] and all(payments):break
+    payment_codes=[[post_tls(host,port,ip,path) for path in pay] for _,_,_,_,host,port,ip,_ in rows]
+    # Historical CDN vhost intentionally return404 for all non-subscription root paths; payment belongs to relocated site.
+    if checks==[401,401] and payment_codes==[[404,404],list(pay.values())]:break
    except Exception:continue
-  else:raise RuntimeError("public callback negative proof failed")
+  else:
+   print(json.dumps({"telegram_negative_statuses":locals().get("checks"),"payment_negative_statuses_by_vhost":locals().get("payment_codes"),"local_payment_statuses":list(pay.values())}),flush=True)
+   raise RuntimeError("public callback negative proof failed")
   (D/"DE-CALLBACKS-REOPENED").touch(mode=0o600)
-  print(json.dumps({"de_callbacks_reopened":True,"telegram_auth_negative401":2,"payment_invalid_status_matches_local":4,"payment_provider_called":False,"old_ru_callback_upstream_removed":True,"config_hashes":{p.name:sha(new) for p,_,new,*_ in rows}}))
+  print(json.dumps({"de_callbacks_reopened":True,"telegram_auth_negative401":2,"payment_invalid_status_matches_local":2,"legacy_cdn_nonpayment404":2,"payment_provider_called":False,"old_ru_callback_upstream_removed":True,"config_hashes":{p.name:sha(new) for p,_,new,*_ in rows}}))
  except BaseException:
   for p,held,new,st,*_ in rows:put(p,held,st)
   sh("nginx","-t");sh("systemctl","reload","nginx")
