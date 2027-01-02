@@ -1,0 +1,108 @@
+name: Germany mapped Smart DNS corefile and raw HTTPS SNI read-only audit
+on:
+  push:
+    branches: [ops/de89-germany-readonly-20270102]
+    paths: ['.github/workflows/de89-mapped-smartdns-readonly-20270102.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 5
+    env:
+      SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - name: Read-only public Germany SNI TLS proof from external runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import socket,ssl,re,json
+          targets=['chatgpt.com','www.youtube.com','gemini.google.com','api.openai.com','claude.ai','cdn.servgo.ru']
+          ctx=ssl.create_default_context()
+          ctx.set_alpn_protocols(['http/1.1'])
+          for host in targets:
+              try:
+                  with socket.create_connection(('89.125.90.101',443),timeout=6) as s:
+                      s.settimeout(8)
+                      with ctx.wrap_socket(s,server_hostname=host) as tls:
+                          tls.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\nUser-Agent: mnebydns-readonly/1.0\r\n\r\n').encode('ascii'))
+                          buf=b''
+                          while b'\r\n' not in buf and len(buf)<512:
+                              b=tls.recv(128)
+                              if not b:break
+                              buf+=b
+                          m=re.match(rb'HTTP/1\.[01] ([1-5][0-9]{2})\b',buf)
+                          print(json.dumps({'DE_RAW443_HOST':host,'tls':True,'http_status':int(m.group(1)) if m else None},sort_keys=True))
+              except Exception as e:
+                  print(json.dumps({'DE_RAW443_HOST':host,'tls':False,'error':type(e).__name__},sort_keys=True))
+          PY
+      - name: Read exact DE runtime CoreDNS and Nginx metadata without secrets or changes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import hashlib,json,pathlib,re,subprocess,plistlib
+          def cmd(*a):
+              p=subprocess.run(a,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=10)
+              return p.returncode,p.stdout.strip()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def inspect(path):
+              p=pathlib.Path(path)
+              if not p.is_file() or p.stat().st_size>4*1024**2:
+                  print(json.dumps({'path':path,'present':False}));return
+              b=p.read_bytes();s=b.decode('utf8','replace')
+              counts={ip:len(re.findall(r'(?m)^\s*answer\s+"\{\{\s*\.Name\s*\}\}\s+[0-9]+\s+IN\s+A\s+'+re.escape(ip)+r'"',s))
+                      for ip in ('188.120.254.223','89.125.90.101','62.173.154.194','217.11.167.91')}
+              out={'path':path,'sha256':sha(b),'bytes':len(b),'synthetic_a_counts':counts,
+                   'known_ip_mentions':{ip:s.count(ip) for ip in counts},'mapped_rule_count':len(re.findall(r'(?m)^\s*template\s+IN\s+A\b',s)),
+                   'reload_count':len(re.findall(r'(?m)^\s*reload\s',s))}
+              if path.endswith('nginx.conf'):
+                  out['stream_blocks']=len(re.findall(r'(?m)^\s*stream\s*\{',s))
+                  out['ssl_preread_directives']=len(re.findall(r'(?m)^\s*ssl_preread\s+on;',s))
+                  out['known_443_targets']=sorted(set(re.findall(r'\b(?:10\.66\.77\.[12]|127\.0\.0\.1|89\.125\.90\.101|188\.120\.254\.223|62\.173\.154\.194):443\b',s)))
+                  out['proxy_protocol_on_count']=len(re.findall(r'\bproxy_protocol\s+on;',s))
+              print(json.dumps(out,sort_keys=True))
+          for u in ['mnebydns-dot.service','nginx.service','mnebydns-googlepilot.service','mnebydns-vpn-sni-selfroute-20261127.service']:
+              _,state=cmd('systemctl','is-active',u)
+              _,pid=cmd('systemctl','show',u,'-p','MainPID','--value')
+              print(json.dumps({'unit':u,'state':state,'pid_present':pid.isdigit() and int(pid)>0}))
+              if u=='mnebydns-dot.service' and pid.isdigit() and int(pid)>1:
+                  args=pathlib.Path('/proc/'+pid+'/cmdline').read_bytes().decode().split('\x00')
+                  print(json.dumps({'active_corefile_expected_path': '/opt/mnebydns-dot/Corefile' in args}))
+          for p in ['/opt/mnebydns-dot/Corefile','/etc/nginx/nginx.conf','/etc/mnebydns-googlepilot/nginx.conf','/etc/mnebydns/vpn-sni-selfroute/nginx.conf','/opt/mnebydns-maintenance/mnebydns_dns_policy_guard.py','/opt/mnebydns-maintenance/mnebydns_safe_deploy.py']:
+              inspect(p)
+          p=pathlib.Path('/opt/mnebydns-stable-checkpoints/current')
+          if p.is_symlink():
+              target=p.resolve()
+              print(json.dumps({'stable_checkpoint_path':str(target),'under_expected_root':str(target).startswith('/opt/mnebydns-stable-checkpoints/')}))
+              if str(target).startswith('/opt/mnebydns-stable-checkpoints/'):
+                  for n in ['Corefile','nginx.conf','mnebydns_dns_policy_guard.py','mnebyvpn-dns.mobileconfig']:
+                      path=target/n
+                      if path.is_file():print(json.dumps({'checkpoint_file':n,'sha256':sha(path.read_bytes())}))
+          p=pathlib.Path('/var/www/cdn-servgo/mnebyvpn-dns.mobileconfig')
+          if p.is_file() and p.stat().st_size<1024**2:
+              try:
+                  raw=p.read_bytes();v=plistlib.loads(raw)
+                  def walk(x):
+                      if isinstance(x,dict):
+                          for k,y in x.items():
+                              if k=='ServerAddresses' and isinstance(y,list):yield [z for z in y if z in ('188.120.254.223','89.125.90.101','62.173.154.194','217.11.167.91')]
+                              else:yield from walk(y)
+                      elif isinstance(x,list):
+                          for y in x:yield from walk(y)
+                  print(json.dumps({'mobileconfig_sha256':sha(raw),'known_server_addresses':list(walk(v))}))
+              except Exception:print('DE_MOBILECONFIG_PARSE_BLOCKED')
+          _,ss=cmd('ss','-H','-lntup')
+          for line in ss.splitlines():
+              f=line.split(maxsplit=6)
+              if len(f)<6:continue
+              addr=f[4]
+              if addr.rsplit(':',1)[-1] not in ('443','853','18443','8854','8858','15228','15229','15230','15930','15347','15123'):continue
+              if re.fullmatch(r'(?:0\.0\.0\.0|127\.0\.0\.1|89\.125\.90\.101|10\.66\.77\.1|\[::\]|\*):[0-9]+',addr):
+                  print(json.dumps({'listener':addr,'transport':f[0],'processes':re.findall(r'"([A-Za-z0-9._-]+)",pid=',f[-1])}))
+          print('DE_MAPPED_SMARTDNS_AUDIT_READ_ONLY=true')
+          PY
