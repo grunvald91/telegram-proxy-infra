@@ -1,7 +1,7 @@
 name: RU188 scoped Flight/BandSync offline fixture verification
 on:
   push:
-    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    branches: [ops/ru188-flight-bandsync-readonly-20270101, fix/flight-channel-state-data-allowlist-20270102]
     paths:
       - '.github/workflows/ru188-flight-bandsync-offline-fixtures.yml'
       - 'ops/final-delta-20270101/flight-bandsync-final.py'
