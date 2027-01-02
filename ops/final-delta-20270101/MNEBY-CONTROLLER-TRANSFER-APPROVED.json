@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "source": "ru188-mneby-controller",
+  "approved_at": "2027-01-02T09:36:37.570Z",
+  "target_receiver_ready": true,
+  "ciphertext_only": true,
+  "filename": "ru188-mneby-controller-final-20270102T093613Z.tar.gz.mnebak",
+  "sha256": "2421fa411f63ee25e6686aa81ea44cc517c811f65c61c07832619502668c6799",
+  "bytes": 1150443,
+  "final_backup_run_id": 53279271006
+}
