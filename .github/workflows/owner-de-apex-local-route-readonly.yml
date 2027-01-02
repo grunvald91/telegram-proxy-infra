@@ -1,40 +1,78 @@
-name: Read-only DE-local apex TLS path and external check
+name: Exact DE apex cached selfroute correction and logging metadata
 on:
   push:
     branches: [ops/de-apex-selfroute-readonly-20270102]
 permissions:
   contents: read
 jobs:
-  audit:
+  correction:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: External DE apex status
+      - name: Graceful exact two-line DE selfroute correction with old/new Xray UID proof
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         run: |
-          for h in mnebyvpn.site www.mnebyvpn.site; do
-            curl --noproxy '*' --resolve "$h:443:89.125.90.101" --connect-timeout 5 --max-time 12 --silent --show-error -o /dev/null -w "$h %{http_code} verify=%{ssl_verify_result}\n" "https://$h/" || true
-          done
-      - env:
+          set -euo pipefail;umask 077
+          p=ops/final-delta-20270101/de-apex-selfroute-correction-20270102.py
+          test "$(git hash-object "$p")" = c6982608fe797ee471a34da59d90c546beebab2c
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          python3 -m py_compile "$p"
+          sha="$(sha256sum "$p" | cut -d' ' -f1)"
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 "set -eu; umask 077; p=/root/de-apex-selfroute-correction-20270102.py; test ! -e \$p; cat > \$p; test \$(sha256sum \$p | cut -d' ' -f1) = $sha; systemd-run --wait --pipe --collect --unit=de-apex-selfroute-correction-20270102 --property=RuntimeMaxSec=150 --property=TimeoutStopSec=30 /usr/bin/python3 -u \$p" < "$p"
+      - name: External DE apex strict TLS after correction
+        run: |
+          set -euo pipefail
+          a=$(curl --noproxy '*' --resolve "mnebyvpn.site:443:89.125.90.101" --connect-timeout 5 --max-time 12 --silent --show-error -o /dev/null -w '%{http_code}' https://mnebyvpn.site/)
+          b=$(curl --noproxy '*' --resolve "www.mnebyvpn.site:443:89.125.90.101" --connect-timeout 5 --max-time 12 --silent --show-error -o /dev/null -w '%{http_code}' https://www.mnebyvpn.site/)
+          test "$a" = 200;test "$b" = 301;echo "DE_APEX_EXTERNAL_TLS_PASS $a $b"
+      - name: Read-only sanitized subscription route logging metadata
+        if: always()
+        env:
           SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
         run: |
           set -euo pipefail;umask 077
           test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
           sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
-          import ssl,socket,subprocess,re,json,concurrent.futures as cf
-          def probe(host,ip):
-           try:
-            with socket.create_connection((ip,443),5) as t:
-             with ssl.create_default_context().wrap_socket(t,server_hostname=host) as s:
-              s.settimeout(7);s.sendall(("GET / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode())
-              b=s.recv(256);return [host,ip,b.split(b"\r\n")[0].decode(errors="replace")]
-           except Exception as e:return [host,ip,type(e).__name__]
-          with cf.ThreadPoolExecutor(max_workers=4) as pool:
-           for x in pool.map(lambda z:probe(*z),[(h,i) for h in ("mnebyvpn.site","www.mnebyvpn.site") for i in ("127.0.0.1","89.125.90.101")]):print("DE_APEX_LOCAL_PROBE",json.dumps(x))
-          s=subprocess.check_output(["nginx","-T"],stderr=subprocess.DEVNULL,text=True)
-          for l in s.splitlines():
-           if re.search(r"^\s*(?:www\.)?mnebyvpn\.site\s+[\w.:-]+;",l) or re.search(r"^\s*server_name\s+[^;]*(?:www\.)?mnebyvpn\.site",l):print("DE_APEX_ROUTE",l.strip()[:200])
+          import pathlib,re,hashlib,subprocess
+          names=['mnebyvpn-telegram-8443.conf','mnebyvpn-relocated.conf']
+          t=subprocess.check_output(['nginx','-T'],text=True,stderr=subprocess.DEVNULL)
+          def directives(s,scope):
+           for l in s.splitlines():
+            x=l.strip()
+            if x.startswith('access_log '):print('ACCESS_LOG',scope,'off' if re.match(r'access_log\s+off\s*;',x) else 'enabled')
+            if x.startswith('error_log '):
+             level=next((v for v in ('debug','info','notice','warn','error','crit','alert','emerg') if re.search(r'\b'+v+r'\s*;',x)),'default-error')
+             print('ERROR_LOG',scope,level)
+          for n in names:
+           p=pathlib.Path('/etc/nginx/sites-available')/n
+           s=p.read_text();print('NGINX_FILE',n,hashlib.sha256(s.encode()).hexdigest(),'active_in_T',n in t)
+           # Emit only context and logging decisions, never URI content or log entries.
+           depth=0;subdepth=None;serverdepth=None
+           for line in s.splitlines():
+            x=line.strip()
+            if re.match(r'^server\s*\{',x):serverdepth=depth+1
+            if re.match(r'^location\s+',x) and '/sub' in x:
+             subdepth=depth+1;print('SUB_LOCATION_FOUND',n)
+            scope='sub-location' if subdepth is not None else ('server' if serverdepth is not None else 'outer')
+            if x.startswith(('access_log ','error_log ')):directives(x,n+':'+scope)
+            # Config logging labels only; brace count excludes escaped braces and quoted tokens as far as needed here.
+            y=re.sub(r'(["\']).*?\1','',line.split('#',1)[0]);depth+=y.count('{')-y.count('}')
+            if subdepth is not None and depth<subdepth:subdepth=None
+            if serverdepth is not None and depth<serverdepth:serverdepth=None
+          for l in t.splitlines():
+           if re.match(r'^\s*access_log\s+off\s*;',l):pass
+          # Known global main file contexts (no content emitted).
+          p=pathlib.Path('/etc/nginx/nginx.conf')
+          directives(p.read_text(),'main-global')
+          u='mnebyvpn-web-relocated.service'
+          s=subprocess.check_output(['systemctl','show',u,'-p','StandardOutput','-p','StandardError','-p','ActiveState'],text=True)
+          print('NODE_JOURNAL_POLICY',s.replace('\n',' '))
+          j=subprocess.run(['journalctl','-u',u,'-n','200','--no-pager','-o','cat'],text=True,capture_output=True).stdout
+          print('NODE_RECENT_SUB_PATH_MATCH_COUNT',sum('/sub/' in x for x in j.splitlines()))
           
           PY
