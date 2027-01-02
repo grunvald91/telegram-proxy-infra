@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "source": "de89",
+  "mode": "proof",
+  "approved_at": "2027-01-02T09:50:36.835Z",
+  "operator_approved": true,
+  "old_writers_fenced": true,
+  "target_actual_restore_verified": true,
+  "final_visitor_verified": true,
+  "target_authority_verified": true,
+  "final_manifest_sha256": "1067e94df5d66cf79959bb9c4e21d7726367f4a6a6519513f43004992cf73ee7",
+  "owner_authorized_writers": false,
+  "role_proof_sha256": null
+}
