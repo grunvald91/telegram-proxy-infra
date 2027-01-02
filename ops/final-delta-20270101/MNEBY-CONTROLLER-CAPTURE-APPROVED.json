@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "source": "ru188",
+  "scope": "mneby-controller-only",
+  "quiesced_at": "2027-01-02T09:35:46.284693Z",
+  "target_ready": true,
+  "operator_approved": true,
+  "no_dual_writers": true,
+  "de_callback_fenced": true,
+  "stopped_systemd": [
+    "mnebyvpn-awg-delivery.service",
+    "mnebyvpn-by-de-dns-meter.service",
+    "mnebyvpn-fi-dns-meter.service",
+    "mnebyvpn-fi-dns-publisher.service"
+  ],
+  "stopped_docker": [
+    "mnebydns-personal-dot",
+    "mnebydns-personal-dot-private",
+    "mnebydns-personal-dot-private-previous-20261117",
+    "mnebyvpn-bot-info",
+    "mnebyvpn-dns-mtproxy-bonus-worker",
+    "mnebyvpn-purchase-notices",
+    "mnebyvpn-stage-web",
+    "mnebyvpn-vpn-worker"
+  ]
+}
