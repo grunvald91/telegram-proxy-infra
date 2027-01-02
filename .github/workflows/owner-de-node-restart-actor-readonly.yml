@@ -1,4 +1,4 @@
-name: Read-only DE Node repeated restart actor metadata
+name: Read-only DE Node tunnel dependency exact targeted metadata
 on:
   push:
     branches: [ops/de-node-restart-actor-readonly-20270102]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -18,65 +18,28 @@ jobs:
           set -euo pipefail;umask 077
           test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
           sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
-          import os,pathlib,subprocess,re,json,collections,datetime as d
-          target='mnebyvpn-web-relocated.service';rx=re.compile(r'health|watch|restart|monitor|reloc|mneby|relay',re.I)
-          def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=15).stdout
-          print('TARGET_DEPENDENCIES',run(['systemctl','show',target,'-p','Restart','-p','RestartUSec','-p','NRestarts','-p','PartOf','-p','BindsTo','-p','BoundBy','-p','TriggeredBy','-p','Triggers','-p','RequiredBy','-p','WantedBy','-p','ConsistsOf','-p','Conflicts','-p','Requires','-p','RuntimeMaxUSec','-p','WatchdogUSec','-p','TimeoutStartUSec','-p','StopWhenUnneeded','-p','JobTimeoutUSec']).replace('\n',' '))
-          print('REVERSE_DEPENDENCIES',run(['systemctl','list-dependencies','--reverse','--plain','--no-legend',target]).replace('\n',' '))
-          candidates=set()
-          for kind in ('timer','service','path'):
-           for l in run(['systemctl','list-units','--all','--type='+kind,'--plain','--no-legend']).splitlines():
-            fields=l.split()
-            if fields and rx.search(fields[0]):
-             print('SYSTEMD_CANDIDATE',kind,*fields[:4]);candidates.add(fields[0])
-          for l in run(['systemctl','list-timers','--all','--no-legend']).splitlines():
-           if rx.search(l):print('TIMER_METADATA',l[:200])
-          for u in sorted(candidates):
-           s=run(['systemctl','show',u,'-p','Triggers','-p','TriggeredBy','-p','FragmentPath','-p','ExecStart','-p','ExecStartPre','-p','ExecStop','-p','MainPID'])
-           for l in s.splitlines():
-            key,_,v=l.partition('=')
-            if key in ('Triggers','TriggeredBy','FragmentPath','MainPID'):
-             if v:print('UNIT_META',u,key,v)
-            elif v:
-             # Only executable paths and exact target/action match, excluding argument contents.
-             exe=re.findall(r'(?:path=|argv\[\]=)(/[A-Za-z0-9_./+-]+)',v)
-             print('UNIT_EXEC_META',u,key,sorted(set(exe)), 'target_ref',target in v,'restart_cmd',bool(re.search(r'\b(?:restart|try-restart|stop|start)\b',v)))
-          # Known config and scripts only. Emit paths and counts, not source.
-          dirs=[pathlib.Path('/etc/systemd/system'),pathlib.Path('/etc/cron.d'),pathlib.Path('/usr/local/sbin'),pathlib.Path('/usr/local/bin'),pathlib.Path('/opt')]
-          for base in dirs:
-           if not base.is_dir():continue
-           for root,ds,fs in os.walk(base):
-            rel=pathlib.Path(root).relative_to(base)
-            if len(rel.parts)>4:ds[:]=[];continue
-            ds[:]=[x for x in ds if x not in ('node_modules','.git','venv','__pycache__','dist','vendor','data','backups')]
-            for f in fs:
-             p=pathlib.Path(root)/f
-             if base.name=='opt' and not (rx.search(str(rel)) or rx.search(f)):continue
-             try:
-              if p.stat().st_size>200000 or not p.is_file():continue
-              text=p.read_text(errors='ignore')
-             except OSError:continue
-             if target not in text:continue
-             print('TARGET_REFERENCE_FILE',str(p),'count',text.count(target),'restart_literal',bool(re.search(r'\b(?:restart|try-restart|stop|start)\b[^\n]{0,150}'+re.escape(target),text)))
-          for p in [pathlib.Path('/etc/crontab'),pathlib.Path('/var/spool/cron/crontabs/root')]:
-           try:s=p.read_text(errors='ignore')
-           except OSError:continue
-           if target in s:print('CRON_TARGET_REF',str(p),s.count(target))
-          for x in pathlib.Path('/proc').iterdir():
-           if not x.name.isdecimal():continue
-           try:
-            c=(x/'cmdline').read_bytes().split(b'\0');comm=(x/'comm').read_text().strip();stat=(x/'stat').read_text();ppid=stat.rsplit(')',1)[1].split()[1]
-           except OSError:continue
-           q=b' '.join(c).decode(errors='replace')
-           if target in q or (rx.search(comm) and re.search(r'health|watch|monitor|restart',q,re.I)):
-            paths=[v.decode(errors='replace') for v in c[:4] if re.fullmatch(rb'/(?:opt|usr/local|etc)/[A-Za-z0-9_./+-]{1,220}',v)]
-            print('PROCESS_META',x.name,'ppid',ppid,'comm',comm,'safe_paths',paths,'target_ref',target in q)
-          # System journal actor metadata during exact observed restart interval.
-          raw=run(['journalctl','--since','2027-01-02 10:14:15 UTC','--until','2027-01-02 10:14:31 UTC','-o','json','--no-pager'])
-          for line in raw.splitlines():
-           try:j=json.loads(line);m=j.get('MESSAGE','');t=d.datetime.fromtimestamp(int(j['__REALTIME_TIMESTAMP'])/1e6,d.timezone.utc).isoformat()
-           except Exception:continue
-           if target not in m and not (re.search(r'systemctl|restart',m,re.I) and rx.search(m)):continue
-           print('ACTOR_JOURNAL',t,j.get('_SYSTEMD_UNIT',''),j.get('_COMM',''),pathlib.Path(j.get('_EXE','')).name,j.get('_PID',''), 'target_ref',target in m, 'restart',bool(re.search(r'restart|stop|start',m,re.I)))
+          import subprocess,re,pathlib,json,hashlib,datetime as d
+          target='mnebyvpn-web-relocated.service'
+          units=[target,'mnebyvpn-web-relocated-tunnel.service','mnebydns-de89-stable-tcp-recover-4c8bPB0F.service','mneby-controller-frp-de-final.service']
+          def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=12).stdout
+          for u in units:
+           p=['MainPID','ActiveState','SubState','Result','ExecMainStatus','NRestarts','Restart','RestartUSec','Requires','RequiredBy','After','PartOf','BindsTo','BoundBy','OnFailure','ExecMainStartTimestamp','ActiveEnterTimestamp','FragmentPath','ExecStart','ExecStartPre','ExecStartPost','ExecStop','ExecStopPost']
+           q=run(['systemctl','show',u]+[a for k in p for a in ('-p',k)])
+           for l in q.splitlines():
+            k,_,v=l.partition('=')
+            if k.startswith('Exec') and k not in ('ExecMainStatus','ExecMainStartTimestamp'):
+             if v:
+              print('EXEC_METADATA',u,k,'executables',sorted(set(re.findall(r'(?:path=|argv\[\]=)(/[A-Za-z0-9_./+-]+)',v))),'old_ip', '188.120.254.223' in v,'new_ip','62.173.154.194' in v,'target_ref',target in v,'restart_target',bool(re.search(r'(?:systemctl\s+(?:restart|try-restart|stop|start)[^\n]{0,150}'+re.escape(target)+')',v)),'local_forwards',re.findall(r'(?:-L\s+)(?:127\.0\.0\.1:)?\d+:(?:127\.0\.0\.1|localhost):\d+',v))
+            else:print('UNIT_DETAIL',u,k,v)
+           cat=run(['systemctl','cat',u])
+           print('UNIT_CAT_META',u,'sha256',hashlib.sha256(cat.encode()).hexdigest(),'old_ip_refs',cat.count('188.120.254.223'),'new_ip_refs',cat.count('62.173.154.194'),'legacy_tunnel_refs',cat.count('mnebyvpn-web-relocated-tunnel.service'),'target_restart_ref',bool(re.search(r'systemctl\s+(?:restart|try-restart|stop|start)[^\n]{0,150}'+re.escape(target),cat)))
+           if u in (target,'mnebyvpn-web-relocated-tunnel.service','mnebydns-de89-stable-tcp-recover-4c8bPB0F.service'):
+            j=run(['journalctl','-u',u,'--since','2027-01-02 10:14:15 UTC','--until','2027-01-02 10:14:32 UTC','-o','json','--no-pager'])
+            for l in j.splitlines():
+             try:x=json.loads(l);m=x.get('MESSAGE','');t=d.datetime.fromtimestamp(int(x['__REALTIME_TIMESTAMP'])/1e6,d.timezone.utc).isoformat()
+             except Exception:continue
+             pats={'scheduled_restart':r'scheduled restart|restart counter','start':r'\b(?:Starting|Started)\b','stop':r'\b(?:Stopping|Stopped)\b','fail':r'fail|exit-code|exited','ssh_refused':r'Connection refused|connect to host|Connection timed out','dependency':r'dependency','signal':r'signal'}
+             cats=[k for k,v in pats.items() if re.search(v,m,re.I)]
+             if cats:print('UNIT_TIMELINE',u,t,','.join(cats))
           
           PY
