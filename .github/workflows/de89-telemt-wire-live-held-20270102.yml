@@ -1,0 +1,60 @@
+name: Held DE89 synthetic Telemt real authenticated wire proof
+on:
+  push:
+    branches: [ops/de89-telemt-wire-held-20270102]
+    paths: ['ops/DE89-TELEMT-WIRE-LIVE-APPROVED-20270102.json']
+permissions: {contents: read}
+concurrency:
+  group: de89-telemt-wire-live-20270102
+  cancel-in-progress: false
+jobs:
+  canary:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false, fetch-depth: 2}
+      - name: Validate separate operator approval and offline dependency fixtures before any live secret
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          gate=ops/DE89-TELEMT-WIRE-LIVE-APPROVED-20270102.json
+          test "$(git diff --name-only HEAD^ HEAD)" = "$gate"
+          python3 - "$gate" "$(git rev-parse HEAD^)" <<'PY'
+          import datetime as d,json,sys,re
+          g=json.load(open(sys.argv[1]))
+          expected={"schema_version":1,"action":"one-de89-telemt-synthetic-wire-only","operator_approved":True,
+             "reviewed_commit":sys.argv[2],"target_ip":"89.125.90.101","port":9446,"domain":"xapi.ozon.ru",
+             "runtime_version":"3.4.23","lease_seconds":120,"max_wire_attempts":3,
+             "no_customer":True,"no_payment":True,"no_publication":True,"no_upgrade":True}
+          stamp=g.pop("approved_at")
+          assert g==expected and re.fullmatch(r'[a-f0-9]{40}',g["reviewed_commit"])
+          assert -30<=(d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(stamp.replace("Z","+00:00"))).total_seconds()<=900
+          print("TELEMT_SYNTHETIC_EXACT_GATE_PASS")
+          PY
+          grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          work="$(mktemp -d "$RUNNER_TEMP/telemt-wire-live.XXXXXXXX")"
+          printf 'TELEMT_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          python3 -B scripts/de89-telemt-wire-admin-20270102.py --self-test
+          bash scripts/de89-telemt-wire-deps-20270102.sh "$work"
+          PYTHONPATH="$work/upstream" "$work/venv/bin/python" -B scripts/de89-telemt-wire-probe-20270102.py --self-test
+      - name: One 120-second synthetic direct Telemt lease, public FakeTLS plus resPQ, exact revoke
+        shell: bash
+        env:
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$DE_PASSWORD"
+          test -d "$TELEMT_WORK/upstream"
+          PYTHONPATH="$TELEMT_WORK/upstream" "$TELEMT_WORK/venv/bin/python" -B scripts/de89-telemt-wire-probe-20270102.py --known "$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+      - name: Delete private temporary dependency directory
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$TELEMT_WORK" == "$RUNNER_TEMP/telemt-wire-live."* && -d "$TELEMT_WORK" ]];then
+            rm -rf -- "$TELEMT_WORK"
+          fi
