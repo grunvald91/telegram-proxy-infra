@@ -142,11 +142,6 @@ cleanup(){
   trap - EXIT
   fail_stage "$rc"
   set +e
-  sudo ip route del 10.73.91.1/32 dev "$iface" >/dev/null 2>&1
-  if [[ -n "$echo_ip" ]];then sudo ip route del "$echo_ip/32" dev "$iface" >/dev/null 2>&1;fi
-  if [[ "$client_up" == yes ]];then
-    sudo env PATH="$ext:/usr/sbin:/usr/bin:/sbin:/bin" WG_QUICK_USERSPACE_IMPLEMENTATION="$ext/amneziawg-go" "$ext/awg-quick" down "$work/$iface.conf" >/dev/null 2>&1
-  fi
   if [[ "$grant_attempted" == yes && "$revoke_applied" != yes && "$leave_grant" != yes ]]; then
     if ! revoke; then echo "FI_AWG_E2E_CLEANUP_REVOKE=not_confirmed" >&2; fi
   fi
