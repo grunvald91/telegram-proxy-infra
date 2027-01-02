@@ -1,0 +1,41 @@
+name: DE final web runtime exact read-only metadata
+on:
+  push:
+    branches: [ops/de-controller-final-web-metadata-20270102]
+    paths: ['.github/workflows/owner-de-controller-final-web-metadata.yml']
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,re,subprocess
+          P=pathlib.Path
+          def sh(*a):return subprocess.check_output(a,text=True,stderr=subprocess.DEVNULL,timeout=15).strip()
+          def safe(p):return re.fullmatch(r'/(?:etc|root|opt|var/lib|run)/[A-Za-z0-9_.@/+-]{1,250}',p) and '..' not in P(p).parts
+          def meta(p):
+            if not safe(p) or not P(p).is_file():return None
+            s=P(p).stat()
+            return {"path":p,"uid":s.st_uid,"gid":s.st_gid,"mode":oct(s.st_mode&0o777),"size":s.st_size,"sha256":hashlib.sha256(P(p).read_bytes()).hexdigest()}
+          rows={}
+          for u in ("mnebyvpn-web-relocated.service","mnebyvpn-web-relocated-tunnel.service","mneby-controller-frp-de-final.service","mneby-controller-frp-de-owner-private.service","mneby-controller-frp-de-server.service","mneby-controller-frp-de-guard.service"):
+            v=dict(x.split("=",1) for x in sh("systemctl","show","--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,FragmentPath,EnvironmentFiles,DropInPaths",u).splitlines())
+            paths=[p for p in re.findall(r'(?<!\S)/[^\s()]+',v["EnvironmentFiles"]) if safe(p)]
+            rows[u]={"active":v["ActiveState"],"substate":v["SubState"],"loaded":v["LoadState"],"enabled":v["UnitFileState"],"pid_present":int(v["MainPID"])>0,"fragment":meta(v["FragmentPath"]),"environment_files":[meta(p) for p in paths],"dropins":[meta(p) for p in v["DropInPaths"].split() if safe(p)]}
+            if u=="mnebyvpn-web-relocated.service":
+              print("DE_WEB_ENV_KEYS="+json.dumps({p:sorted(set(re.findall(r'(?m)^\s*([A-Z][A-Z0-9_]{1,80})\s*=',P(p).read_text()))) for p in paths}))
+          print("DE_WEB_RUNTIME_METADATA="+json.dumps(rows,sort_keys=True))
+          print("DE_WEB_CALLBACK_FENCE_PRESENT="+str(P("/root/mneby-de-callback-fence-held-20270102/FENCE_ACTIVE").is_file()).lower())
+          for p in (55433,8792,8793,8794,18865,18859,18857):
+            rows=sh("ss","-H","-ltn","sport = :"+str(p)).splitlines()
+            print("DE_PORT_META="+json.dumps({"port":p,"binds":[a.split()[3] for a in rows if len(a.split())>=5]}))
+          PY
