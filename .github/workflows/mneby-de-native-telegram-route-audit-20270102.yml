@@ -1,0 +1,68 @@
+name: Exact DE native web Telegram route metadata only
+on:
+  push:
+    branches: [ops/mneby-legacy-telegram-route-audit-20270102]
+    paths: ['.github/workflows/mneby-de-native-telegram-route-audit-20270102.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          cat >"$RUNNER_TEMP/metadata.py" <<'PY'
+          import subprocess,json,re,pathlib,os
+          units=subprocess.run(["systemctl","list-units","--type=service","--state=running","--no-legend","--plain"],capture_output=True,text=True,timeout=10)
+          pids={}
+          for l in units.stdout.splitlines():
+           name=l.split()[0] if l.split() else ""
+           if re.fullmatch(r"[A-Za-z0-9_.@-]+\.service",name) and "mneby" in name.lower() and any(x in name.lower() for x in ("web","public","site")):
+            q=subprocess.run(["systemctl","show","-p","MainPID","--value",name],capture_output=True,text=True,timeout=5)
+            if q.stdout.strip().isdigit() and int(q.stdout.strip())>1:pids[int(q.stdout.strip())]=name
+          for p in pathlib.Path("/proc").iterdir():
+           if not p.name.isdigit():continue
+           try:
+            if (p/"comm").read_text().strip()!="node":continue
+            cmd=(p/"cmdline").read_bytes().split(b"\0")
+            if any(x.endswith(b"apps/web/src/server.ts") for x in cmd):pids.setdefault(int(p.name),"node-web-entrypoint")
+           except OSError:pass
+          out=[]
+          for pid,unit in pids.items():
+           try:
+            data=(pathlib.Path("/proc")/str(pid)/"environ").read_bytes().split(b"\0")
+            env={}
+            for item in data:
+             k,sep,v=item.partition(b"=")
+             if sep:env[k.decode("ascii",errors="ignore")]=v.decode("utf-8",errors="replace")
+            flags={k:env.get(k,"absent") if env.get(k,"absent") in ("yes","no","true","false","1","0","absent","enabled","disabled") else "unexpected" for k in ("WEB_DNS_MT_PROXY_BONUS_ENABLED","WEB_DNS_MT_PROXY_BONUS_E2E_VERIFIED","WEB_DNS_MT_PROXY_BONUS_REVOKER_VERIFIED","WEB_TELEGRAM_WS_PROXY_ENABLED")}
+            routes={}
+            for k in ("WEB_DNS_MT_PROXY_BONUS_ROUTES_JSON","WEB_TELEGRAM_WS_PROXY_ROUTES_JSON"):
+             raw=env.get(k)
+             if not raw:routes[k]="absent";continue
+             try:
+              z=json.loads(raw);v=[]
+              if not isinstance(z,list):routes[k]="invalid";continue
+              for e in z:
+               if not isinstance(e,dict):continue
+               h=e.get("host") or str(e.get("server","")).split("/",1)[0]
+               if not isinstance(h,str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}",h):h="invalid"
+               route=e.get("route") if e.get("route") in ("direct","ru") else "invalid"
+               port=e.get("port") if type(e.get("port"))==int else (443 if k.endswith("WS_PROXY_ROUTES_JSON") else None)
+               v.append({"route":route,"host":h,"port":port})
+              routes[k]=v
+             except Exception:routes[k]="invalid"
+            port=env.get("WEB_PORT","absent");port=port if port.isdigit() or port=="absent" else "unexpected"
+            out.append({"unit":unit,"web_port":port,"flags":flags,"route_hosts_only":routes})
+           except OSError:continue
+          print(json.dumps({"DE_native_public_web_route_metadata":out,"no_secret_values":True}))
+          assert out,"No exact native web process metadata"
+          
+          PY
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 -' <"$RUNNER_TEMP/metadata.py"
