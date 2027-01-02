@@ -1,0 +1,60 @@
+name: Independent public Smart DNS DoT to mapped HTTPS proof
+on:
+  push:
+    branches: [ops/de-smartdns-public-e2e-20270102]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Public IPv4 DoT and HTTPS wire proof with TLS verification
+        run: |
+          python3 - <<'PY'
+          import ssl,socket,struct,concurrent.futures as cf
+          IP="62.173.154.194";OLD="188.120.254.223"
+          def readn(s,n):
+           b=b""
+           while len(b)<n:
+            p=s.recv(n-len(b))
+            if not p:raise RuntimeError("EOF")
+            b+=p
+           return b
+          def skipname(b,i):
+           while i<len(b):
+            n=b[i]
+            if n&192==192:return i+2
+            if not n:return i+1
+            i+=n+1
+           raise RuntimeError("name")
+          def dns(h):
+           q=struct.pack("!HHHHHH",41293,0x100,1,0,0,0)+b"".join(bytes([len(x)])+x.encode() for x in h.split("."))+b"\0"+struct.pack("!HH",1,1)
+           with socket.create_connection((IP,853),6) as t:
+            with ssl.create_default_context().wrap_socket(t,server_hostname="dns.mnebyvpn.site") as s:
+             s.settimeout(8);s.sendall(struct.pack("!H",len(q))+q);b=readn(s,struct.unpack("!H",readn(s,2))[0])
+           ident,flags,qd,an,_,_=struct.unpack("!HHHHHH",b[:12]);assert ident==41293 and flags&15==0 and qd==1
+           i=skipname(b,12)+4;out=[]
+           for _ in range(an):
+            i=skipname(b,i);typ,cls,ttl,n=struct.unpack("!HHIH",b[i:i+10]);i+=10
+            if typ==1 and cls==1 and n==4:out.append(socket.inet_ntoa(b[i:i+4]))
+            i+=n
+           return out
+          def check(h):
+           a=dns(h);assert a==[IP],(h,a)
+           with socket.create_connection((a[0],443),8) as t:
+            with ssl.create_default_context().wrap_socket(t,server_hostname=h) as s:
+             s.settimeout(12);s.sendall(("GET / HTTP/1.1\r\nHost: "+h+"\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n").encode())
+             b=b""
+             while b"\r\n" not in b and len(b)<512:b+=s.recv(512)
+             status=int(b.split(b" ",2)[1]);assert status==200
+           print("PUBLIC_DOT_TO_MAPPED_HTTPS_PASS",h,IP,status,flush=True)
+          with cf.ThreadPoolExecutor(max_workers=3) as pool:list(pool.map(check,["chatgpt.com","www.youtube.com","gemini.google.com"]))
+          a=dns("example.org");assert a and IP not in a and OLD not in a
+          print("ORDINARY_DNS_DIRECT_PASS",len(a),flush=True)
+          try:
+           with socket.create_connection((IP,19443),3):raise RuntimeError("alternate public direct open")
+          except (TimeoutError,ConnectionRefusedError):print("DIRECT_ALT_REJECTED",flush=True)
+          print("PUBLIC_DOT_MAPPED_HTTPS_E2E_PASS",flush=True)
+          
+          PY
