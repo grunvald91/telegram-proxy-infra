@@ -1,0 +1,60 @@
+name: DE Smart DNS exact map safety metadata
+on:
+  push:
+    branches: [ops/de-smartdns-new-mapped-20270102]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail; umask 077
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import hashlib,pathlib,re,subprocess,json
+          old="188.120.254.223";new="62.173.154.194"
+          def sh(args):return subprocess.run(args,text=True,capture_output=True,timeout=15)
+          def sha(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          for p in ['/opt/mnebydns-dot/Corefile','/etc/mnebydns/vpn-sni-selfroute/nginx.conf','/opt/mnebydns-maintenance/mnebydns_dns_policy_guard.py','/var/www/cdn-servgo/mnebyvpn-dns.mobileconfig']:
+           s=pathlib.Path(p).read_text();print("PATH",p,sha(p),"old_mentions",s.count(old),"new_mentions",s.count(new))
+           if p.endswith('Corefile'):
+            a=[l.strip() for l in s.splitlines() if old in l]
+            print("CORE_TEMPLATE_EXAMPLE",a[:1], "ONE_SHAPE",len(set(re.sub(r'"[^"]*"', '"..."',l) for l in a)), "CORE_OLD_ANSWER_LINES",sum('IN A '+old in l for l in a))
+           elif p.endswith('/nginx.conf'):
+            for l in s.splitlines():
+             if any(v in l for v in [old,"listen","proxy_pass","map ","default","127.0.0.1"]):print("SELFROUTE_CONFIG",l.strip())
+           elif p.endswith('.py'):
+            for l in s.splitlines():
+             if old in l or re.search(r'\b(MAPPED|RU_IP|EXPECTED_IP|DE_IP|PINNED)\b',l):print("GUARD_LINE",l.strip()[:200])
+          for u in ['mnebydns-dot.service','mnebydns-vpn-sni-selfroute-20261127.service']:
+           x=sh(['systemctl','show',u,'-p','FragmentPath','-p','MainPID','-p','ActiveState','-p','CanReload']).stdout
+           print("UNIT",u,x.replace('\n',' '))
+           p=pathlib.Path(re.search(r'FragmentPath=(.*)',x).group(1));s=p.read_text()
+           for l in s.splitlines():
+            if l.startswith(('ExecStart=','ExecStartPre=','ExecStop=','ExecStopPost=','ExecReload=')):
+             print("UNIT_EXEC_PATHS",l.split('=')[0],re.findall(r'/(?:usr|opt|etc)/[A-Za-z0-9_./-]+',l))
+             if 'selfroute' in l:
+              for f in re.findall(r'/(?:usr|opt|etc)/[A-Za-z0-9_./-]+',l):
+               p=pathlib.Path(f)
+               if p.is_file() and p.stat().st_size<100000 and (p.suffix=='.sh' or 'selfroute' in f):
+                print("SELFROUTE_FILE",f,sha(f))
+                for j in p.read_text().splitlines():
+                 if old in j or 'iptables' in j or 'nft ' in j:print("SELFROUTE_RULE",j.strip()[:250])
+          for n,args in [('NAT',['iptables','-t','nat','-S','OUTPUT']),('NFT',['nft','-j','list','ruleset'])]:
+           r=sh(args)
+           if n=='NAT':
+            for l in r.stdout.splitlines():
+             if old in l or new in l or 'mnebyvpn-xray' in l:print("LIVE_NAT",l[:250])
+           else:
+            d=json.loads(r.stdout)
+            for z in d.get('nftables',[]):
+             if 'rule' in z and (old in json.dumps(z['rule']) or new in json.dumps(z['rule'])):print("LIVE_NFT",json.dumps(z['rule'])[:400])
+          
+          PY
