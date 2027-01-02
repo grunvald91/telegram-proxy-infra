@@ -1,0 +1,88 @@
+name: Exact issued WebProxy route identity and unauthenticated carrier TLS proof
+on:
+  push:
+    branches: [ops/mneby-legacy-telegram-route-audit-20270102]
+    paths: ['.github/workflows/mneby-webproxy-route-proof-20270102.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          cat >"$tmp/de.py" <<'PY'
+          import json,subprocess,pathlib,re,hashlib,ssl,http.client,base64,os
+          target_normalized="f798453bcd3226629e26652e6a60e7cda2658d3390f82268b6145645531c8a57"
+          def pid(unit):
+           p=subprocess.run(["systemctl","show","-p","MainPID","--value",unit],capture_output=True,text=True,timeout=5)
+           return int(p.stdout.strip() or "0")
+          p=pid("mnebyvpn-web-relocated.service");assert p>1
+          env=dict(x.split(b"=",1) for x in (pathlib.Path("/proc")/str(p)/"environ").read_bytes().split(b"\0") if b"=" in x)
+          routes=json.loads(env[b"WEB_TELEGRAM_WS_PROXY_ROUTES_JSON"]);assert isinstance(routes,list)
+          configs=[]
+          for unit in ("tproxy-server.service","tproxy-server-ru.service","tproxy-server-ru2.service"):
+           q=pid(unit)
+           if q<2:continue
+           args=(pathlib.Path("/proc")/str(q)/"cmdline").read_bytes().split(b"\0")
+           candidates=[]
+           for arg in args:
+            try:a=arg.decode()
+            except UnicodeError:continue
+            a=a.split("=",1)[-1]
+            if a.startswith("/etc/") and a.endswith(".json") and len(a)<200:candidates.append(a)
+           for f in candidates:
+            try:
+             path=pathlib.Path(f)
+             if not path.is_file() or path.stat().st_size>1024*1024:continue
+             cfg=json.loads(path.read_text());h=cfg.get("public_hostname");b=cfg.get("base_path")
+             if h not in ("bandbook.site","cdn.servgo.ru") or not isinstance(b,str):continue
+             configs.append((unit,h,b.strip("/")))
+            except Exception:continue
+          out=[]
+          for item in routes:
+           val=item.get("server","")
+           if not isinstance(val,str) or not re.fullmatch(r"(?:bandbook\.site|cdn\.servgo\.ru)/[A-Za-z0-9_-]{4,64}",val):continue
+           h,b=val.split("/",1);path="/"+b;sha=hashlib.sha256(path.encode()).hexdigest()
+           record={"route":item.get("route") if item.get("route") in ("direct","ru") else "invalid","host":h,"normalized_route_hash":sha,"matches_target_bandbook_normalized":sha==target_normalized if h=="bandbook.site" else None,"active_backend_matches":[u for u,hh,bb in configs if hh==h and bb==b]}
+           try:
+            c=http.client.HTTPSConnection(h,443,timeout=8,context=ssl.create_default_context());c.connect();peer=c.sock.getpeername()[0];tls=c.sock.version()
+            # Correct carrier path from official base-path protocol, deliberately NO capability or secret.
+            c.request("GET",path+"/api/v1/ws",headers={"Upgrade":"websocket","Connection":"Upgrade","Sec-WebSocket-Key":base64.b64encode(os.urandom(16)).decode(),"Sec-WebSocket-Version":"13","Origin":"https://"+h})
+            r=c.getresponse();record.update({"strict_tls":True,"peer":peer,"tls_version":tls,"unauth_carrier_http":r.status,"upgrade":r.getheader("Upgrade","").lower()=="websocket"});c.close()
+           except Exception as e:record["probe_error"]=type(e).__name__
+           out.append(record)
+          print(json.dumps(out))
+          assert len(out)==2
+          
+          PY
+          cat >"$tmp/ru.py" <<'PY'
+          import subprocess,re,hashlib,json
+          p=subprocess.run(["nginx","-T"],capture_output=True,text=True,timeout=12);assert p.returncode==0
+          hashes=set()
+          for m in re.finditer(r"(?m)^\s*location\s+([^\n{]+)\{",p.stdout):
+           path=m.group(1).strip().split()[-1].strip("'\"")
+           if path.startswith("/") and len(path)<300:hashes.add(hashlib.sha256(path.rstrip("/").encode()).hexdigest())
+          print(json.dumps(sorted(hashes)))
+          
+          PY
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 -' <"$tmp/de.py" >"$tmp/de.json"
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 -' <"$tmp/ru.py" >"$tmp/ru.json"
+          python3 - "$tmp/de.json" "$tmp/ru.json" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]));old=set(json.load(open(sys.argv[2])))
+          for r in d:
+              h=r.pop("normalized_route_hash")
+              r["old_ru_location_hash_match"]=h in old if r["host"]=="bandbook.site" else None
+          print(json.dumps({"webproxy_verified_metadata":d,"no_paths_or_secrets_logged":True,"no_authenticated_client_payload":True}))
+          PY
