@@ -1,0 +1,27 @@
+name: DE89 held synthetic Telemt wire offline fixtures
+on:
+  push:
+    branches: [ops/de89-telemt-wire-held-20270102]
+    paths:
+      - '.github/workflows/de89-telemt-wire-offline-20270102.yml'
+      - '.github/workflows/de89-telemt-wire-live-held-20270102.yml'
+      - 'scripts/de89-telemt-wire-*-20270102.*'
+permissions: {contents: read}
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - name: Verify pinned source and dependency digests, synthetic parser and admin fixtures (no server access)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/telemt-wire-offline.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          bash -n scripts/de89-telemt-wire-deps-20270102.sh
+          python3 -B scripts/de89-telemt-wire-admin-20270102.py --self-test
+          bash scripts/de89-telemt-wire-deps-20270102.sh "$work"
+          PYTHONPATH="$work/upstream" "$work/venv/bin/python" -B scripts/de89-telemt-wire-probe-20270102.py --self-test
