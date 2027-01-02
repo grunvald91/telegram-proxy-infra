@@ -21,7 +21,8 @@ jobs:
           import os,pathlib,subprocess,re,json,collections,datetime as d
           target='mnebyvpn-web-relocated.service';rx=re.compile(r'health|watch|restart|monitor|reloc|mneby|relay',re.I)
           def run(a):return subprocess.run(a,capture_output=True,text=True,timeout=15).stdout
-          print('TARGET_DEPENDENCIES',run(['systemctl','show',target,'-p','Restart','-p','RestartUSec','-p','NRestarts','-p','PartOf','-p','BindsTo','-p','BoundBy','-p','TriggeredBy','-p','Triggers','-p','RequiredBy','-p','WantedBy','-p','ConsistsOf','-p','Conflicts']).replace('\n',' '))
+          print('TARGET_DEPENDENCIES',run(['systemctl','show',target,'-p','Restart','-p','RestartUSec','-p','NRestarts','-p','PartOf','-p','BindsTo','-p','BoundBy','-p','TriggeredBy','-p','Triggers','-p','RequiredBy','-p','WantedBy','-p','ConsistsOf','-p','Conflicts','-p','Requires','-p','RuntimeMaxUSec','-p','WatchdogUSec','-p','TimeoutStartUSec','-p','StopWhenUnneeded','-p','JobTimeoutUSec']).replace('\n',' '))
+          print('REVERSE_DEPENDENCIES',run(['systemctl','list-dependencies','--reverse','--plain','--no-legend',target]).replace('\n',' '))
           candidates=set()
           for kind in ('timer','service','path'):
            for l in run(['systemctl','list-units','--all','--type='+kind,'--plain','--no-legend']).splitlines():
