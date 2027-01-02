@@ -75,4 +75,19 @@ jobs:
             p=P(x.group(1));print("DE_WEB_EXEC_METADATA="+json.dumps({"path":str(p),"resolved":str(p.resolve()),"exists":p.exists(),"executable":os.access(p,os.X_OK)}))
           ef=sh("systemctl","show","mnebyvpn-web-relocated.service","-p","EnvironmentFiles")
           print("DE_WEB_ENVFILE_PATHS="+json.dumps([p for p in re.findall(r'/[^\s()]+',ef) if safe(p)]))
+          vals={}
+          for name in ("/usr/local/bin/node","/usr/bin/node","/usr/bin/nodejs","/var/lib/mnebydns/by-de89-owner-v1/source/.by-node22"):
+            p=P(name);r=p.resolve();rec={"path":name,"exists":p.exists(),"symlink":p.is_symlink(),"resolved":str(r),"executable":os.access(p,os.X_OK)}
+            if r.is_file():
+              st=r.stat();rec.update({"size":st.st_size,"mode":oct(st.st_mode&0o777),"uid":st.st_uid,"sha256":hashlib.sha256(r.read_bytes()).hexdigest()})
+              z=subprocess.run(["dpkg-query","-S",str(r)],text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10)
+              rec["package_owner"]=z.stdout.split(":",1)[0] if z.returncode==0 else None
+            vals[name]=rec
+          v=re.search(r'(?m)^NODE_VERSION\s*=\s*["\x27]?([0-9]+[.][0-9]+[.][0-9]+)',P("/opt/mnebyvpn-web-relocated/private/web.env").read_text())
+          print("DE_NODE_EXECUTABLE_METADATA="+json.dumps({"paths":vals,"configured_version":v.group(1) if v else None}))
+          for u in ("mnebydns-by-de-customer.service","mnebydns-by-dot.service"):
+            pid=int(sh("systemctl","show",u,"-p","MainPID","--value"))
+            if pid>0:
+              p=P(f"/proc/{pid}/exe")
+              print("DE_LIVE_NODE_METADATA="+json.dumps({"unit":u,"exe_path":os.readlink(p),"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}))
           PY
