@@ -98,14 +98,19 @@ def healthy():
 def start(g):
  req(not active(WEB) and not port(8792) and not MARK.exists() and sha(safe(PROOF,0o600))==g["role_proof_sha256"],"proof mismatch or writer already attempted")
  q=json.loads(PROOF.read_text());req(q["final_manifest_sha256"]==g["final_manifest_sha256"] and q["old_web_still_fenced"] is True,"wrong final manifest")
- req(not DROP.exists() and not DROP.is_symlink() and not OVER.exists(),"DE overlay collision")
+ req(not DROP.is_symlink() and not OVER.is_symlink() and DROP.exists()==OVER.exists(),"partial or symlink DE overlay")
+ node=Path("/usr/local/bin/node");req(node.is_file() and not node.is_symlink() and node.stat().st_uid==0 and stat.S_IMODE(node.stat().st_mode)==0o755 and node.stat().st_size==121509208 and sha(node)=="8142d37c6f2f372ef040419e7a111a6baf17df89f8078d02447d6c639ae20c1d","official Node executable mismatch")
  env=parse_env()
  for k,(r,d) in ROLES.items():role_check(env[k],r,d)
  OVER.parent.mkdir(mode=0o700,exist_ok=True);req(not OVER.parent.is_symlink() and OVER.parent.stat().st_uid==0,"unsafe overlay parent")
  DROP.parent.mkdir(mode=0o755,exist_ok=True);req(not DROP.parent.is_symlink() and DROP.parent.stat().st_uid==0,"unsafe drop-in parent")
- write(OVER,"".join(k+"="+v+"\n" for k,v in sorted(FLAGS.items())),0o600)
- write(DROP,"[Service]\nEnvironmentFile="+str(OVER)+"\n",0o644)
- sh("systemctl","daemon-reload");sh("systemd-analyze","verify",WEB)
+ expected_env="".join(k+"="+v+"\n" for k,v in sorted(FLAGS.items()))
+ expected_drop="[Service]\nEnvironmentFile="+str(OVER)+"\n"
+ if OVER.exists():
+  req(safe(OVER,0o600).read_text()==expected_env and safe(DROP).read_text()==expected_drop and stat.S_IMODE(DROP.stat().st_mode) in (0o600,0o644),"existing DE overlay drift")
+ else:
+  write(OVER,expected_env,0o600);write(DROP,expected_drop,0o644)
+ sh("systemctl","daemon-reload");sh("systemd-analyze","verify",str(UNIT))
  write(MARK,"DE WEB MAY ACCEPT NEW WRITES; NEVER RESTART OLD SOURCE WITHOUT RECONCILIATION\n",0o600)
  try:
   sh("systemctl","start",WEB,timeout=45);healthy()
@@ -114,7 +119,12 @@ def start(g):
   proc=dict(x.split(b"=",1) for x in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in x)
   req(all(proc.get(k.encode())==v.encode() for k,v in FLAGS.items()) and all(proc.get(k.encode())==env[k].encode() for k in KEEP),"DE-only runtime environment mismatch")
   identity()
-  print("DE_WEB_ACTIVE_FI_HELD_DE_FLAGS_PRESERVED_CALLBACKS_STILL_FENCED")
+  for path in ("/sub/"+"A"*43,"/awg/setup"):
+   try:
+    urllib.request.urlopen("http://127.0.0.1:8792"+path,timeout=5)
+    raise RuntimeError("DE unknown subscription or FI setup unexpectedly accepted")
+   except urllib.error.HTTPError as e: req(e.code==404,"DE negative route not 404")
+  print("DE_WEB_ACTIVE_FI_HELD_DE_FLAGS_PRESERVED_CALLBACKS_STILL_FENCED;UNKNOWN_SUB404;FI_SETUP404")
  except BaseException:
   sh("systemctl","stop",WEB,check=False);print("DE_WEB_START_FAILED_STOPPED_POSSIBLE_NEW_WRITES_RECONCILE",flush=True);raise
 def selftest():
