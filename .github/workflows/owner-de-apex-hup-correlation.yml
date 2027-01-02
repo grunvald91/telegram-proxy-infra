@@ -1,0 +1,46 @@
+name: Read-only DE apex exact HUP timing correlation
+on:
+  push:
+    branches: [ops/de-apex-hup-correlation-readonly-20270102]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail;umask 077
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import datetime as d,re,subprocess,pathlib,collections,json
+          lo=d.datetime(2027,1,2,10,13,55,tzinfo=d.timezone.utc);hi=d.datetime(2027,1,2,10,14,45,tzinfo=d.timezone.utc)
+          tz=d.datetime.now().astimezone().tzinfo
+          print('SERVER_TIMEZONE',str(tz))
+          for unit in ['mnebyvpn-web-relocated.service','mnebydns-vpn-sni-selfroute-20261127.service','nginx.service']:
+           print('UNIT_STATE',unit,subprocess.check_output(['systemctl','show',unit,'-p','MainPID','-p','ActiveEnterTimestamp','-p','ExecMainStartTimestamp','-p','NRestarts','-p','ActiveState'],text=True).replace('\n',' '))
+           raw=subprocess.run(['journalctl','-u',unit,'--since','2027-01-02 10:13:55 UTC','--until','2027-01-02 10:14:45 UTC','-o','json','--no-pager'],capture_output=True,text=True).stdout
+           for l in raw.splitlines():
+            try:j=json.loads(l);m=j.get('MESSAGE','');t=d.datetime.fromtimestamp(int(j['__REALTIME_TIMESTAMP'])/1e6,d.timezone.utc).isoformat()
+            except Exception:continue
+            pat={'start':r'\b(?:Starting|Started|start(?:ed|ing))\b','stop':r'\b(?:Stopping|Stopped|stop(?:ped|ping))\b','reload':r'reload|SIGHUP|reconfigur','error':r'error|fail|refus|fatal|unhandled','worker':r'worker process|signal'}
+            cats=[k for k,v in pat.items() if re.search(v,m,re.I)]
+            if cats:print('JOURNAL_EVENT',unit,t,','.join(cats))
+          p=pathlib.Path('/var/log/nginx/error.log')
+          if p.exists():
+           for l in p.read_text(errors='replace').splitlines()[-1500:]:
+            try:t=d.datetime.strptime(l[:19],'%Y/%m/%d %H:%M:%S').replace(tzinfo=tz).astimezone(d.timezone.utc)
+            except ValueError:continue
+            if not (lo<=t<=hi) or 'mnebyvpn.site' not in l or 'upstream' not in l:continue
+            if 'Connection refused' in l:cat='connect_refused'
+            elif 'prematurely closed' in l:cat='premature_close'
+            elif 'timed out' in l:cat='timeout'
+            else:cat='other_upstream'
+            print('APEX_NGINX_EVENT',t.isoformat(),cat,'upstream8792',bool(re.search(r'127\.0\.0\.1:8792\b',l)))
+          
+          PY
