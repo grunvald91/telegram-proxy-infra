@@ -74,7 +74,7 @@ def run(known,password):
     require(known.is_file() and password)
     secret=secrets.token_bytes(16);wrong=secrets.token_bytes(16)
     require(wrong!=secret)
-    expiry=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(seconds=120)).isoformat(timespec="milliseconds").replace("+00:00","Z")
+    expiry=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(seconds=120)).isoformat(timespec="seconds").replace("+00:00","Z")
     data=json.dumps({"username":"dns_"+secrets.token_hex(12),"secret":secret.hex(),"expiration_rfc3339":expiry}).encode()
     p=None;possible=False;active=False;positive=False;negative=False;revoked=False
     try:
