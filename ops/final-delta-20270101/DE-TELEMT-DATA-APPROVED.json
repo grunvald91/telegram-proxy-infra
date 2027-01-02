@@ -1,0 +1,9 @@
+{
+  "approved": true,
+  "private_only": true,
+  "approved_at": "2027-01-02T10:36:45.173Z",
+  "target_pubkey": "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAj++1EYdideVunKZed+A4\nDX8KXyW/KzJwBfulhH/jgHl97EYkH1kOMDA8JZ78gI042OOiFHSDAg9OrK1ApwqJ\n/yWVWgVYLM7XzB+MO2BJtclnQsjkeufjyF9647B+K8UJwgrFHqjwNjb9dcKBnK7K\njQl0HA300mCZ+7N+KxYnUmgb675+W+HDOe0gi4kWEmiHmqbcJrNHJnf5mnCMm9Jk\nQH2Hoq9y5G7svDnDO48ZIoqCRNB3MbAV8PzFuJxL5WJQhSYxXeGT+sju/YY8tKug\nRTzchXxCUaz3NhUy6UWQUAKmkhkWoVnzdoUKlsz9VsCf7/TTgFHxPrY/wLiUVBZg\nTZtVbAFVhpu0qBAqIDuAhjAT3uiCJoGdMUeVYLu5X3hdljaeRmTyfIX/9tfjMEIh\nj8t8HaChxo3j1nshBrC92CmMuiwgeuqkkn+Z4H1Kr3kiZx3D3GcJPyrcX9C9/qqf\nCMxcGIlwKj6kVDE7UN7vQJ291IZuN7AApO5mqiLA1N29AgMBAAE=\n-----END PUBLIC KEY-----\n",
+  "target_loopback_port": 19946,
+  "provider_telemt_port": 9446,
+  "existing_transports_unchanged": true
+}
