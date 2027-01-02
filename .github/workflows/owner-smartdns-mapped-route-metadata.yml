@@ -1,0 +1,26 @@
+name: Smart DNS mapped A and 443 route exact metadata only
+on:
+  push:
+    branches: [ops/mneby-smartdns-mapped-ingress-readonly-20270102]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail;umask 077
+          cat > "$RUNNER_TEMP/known" <<'PIN'
+          188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq
+          89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x
+          PIN
+          opts=(-F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 python3 -B - RU < ops/final-delta-20270101/smartdns-mapped-route-metadata.py
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 python3 -B - DE < ops/final-delta-20270101/smartdns-mapped-route-metadata.py
