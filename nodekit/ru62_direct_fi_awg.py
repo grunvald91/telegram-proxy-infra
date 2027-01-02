@@ -2,7 +2,7 @@
 """One isolated RU62 direct FI AWG handshake diagnostic. No default routes, DNS or pool update."""
 import argparse,base64,json,os,re,stat,subprocess,sys
 from pathlib import Path
-ROOT=Path("/run/mneby-ru62-direct-awg");BIN=ROOT/"bin";IFACE="awgru62test";TIMER="mneby-ru62-direct-awg-cleanup"
+ROOT=Path("/run/mneby-ru62-direct-awg");BIN=Path("/root/migration-20270101/staging/ru62-direct-awg-bin-20270102");IFACE="awgru62test";TIMER="mneby-ru62-direct-awg-cleanup"
 RU="62.173.154.194";FI="217.11.167.91";CLIENT="10.73.91.253";GATEWAY="10.73.91.1"
 def require(v,msg):
  if not v:raise RuntimeError(msg)
@@ -23,6 +23,7 @@ def preflight():
  require(not Path("/sys/class/net",IFACE).exists(),"existing test interface")
  require(not call(["ip","-4","route","show","exact",GATEWAY+"/32"]).stdout.strip(),"existing exact gateway route")
  require(call(["systemctl","is-active","--quiet",TIMER+".timer"],check=False).returncode!=0,"existing test timer")
+ require(BIN.is_dir() and not BIN.is_symlink() and BIN.stat().st_uid==0 and stat.S_IMODE(BIN.stat().st_mode)==0o700,"root-only executable directory required")
  for n in ("awg","awg-quick","amneziawg-go"):
   p=BIN/n;require(p.is_file() and not p.is_symlink() and p.stat().st_uid==0 and not p.stat().st_mode&0o022 and os.access(p,os.X_OK),"verified staged AWG binaries required")
 def prepare():
