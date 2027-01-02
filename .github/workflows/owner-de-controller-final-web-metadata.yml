@@ -38,4 +38,16 @@ jobs:
           for p in (55433,8792,8793,8794,18865,18859,18857):
             rows=sh("ss","-H","-ltn","sport = :"+str(p)).splitlines()
             print("DE_PORT_META="+json.dumps({"port":p,"binds":[a.split()[3] for a in rows if len(a.split())>=5]}))
+          d=P("/root/mneby-de-callback-fence-held-20270102")
+          for name in ("mnebyvpn-telegram-8443.conf","mnebyvpn-relocated.conf"):
+            raw=(d/(name+".original")).read_text()
+            locs=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',raw))
+            out=[]
+            for j,m in enumerate(locs):
+              if "telegram" not in m.group(1).lower() or not re.search(r'webhook|callback',m.group(1),re.I):continue
+              end=locs[j+1].start() if j+1<len(locs) else len(raw)
+              block=raw[m.end():end]
+              targets=re.findall(r'proxy_pass\s+https?://((?:127\.0\.0\.1|10\.66\.77\.2):[0-9]+)',block)
+              out.append({"literal_private_upstreams":targets,"variable_proxy_pass":bool(re.search(r'proxy_pass\s+\,block)),"proxy_pass_count":len(re.findall(r'proxy_pass\s+',block))})
+            print("DE_CALLBACK_ORIGINAL_ROUTE_METADATA="+json.dumps({"name":name,"routes":out}))
           PY
