@@ -86,7 +86,11 @@ def main():
  ordinary=dns("example.org");req(ordinary and OLD not in ordinary and NEW not in ordinary,"ordinary DNS baseline")
  for h in controls:req(https_probe(h)==200,"new mapped TLS not active")
  for h in OWNED:req(https_probe(h)==200,"new owned web not active")
- pattern=rb'(?m)^([ \t]*answer "[^"\r\n]+ IN A )'+re.escape(OLD.encode())+rb'("[ \t]*)
+ pattern=rb'(?m)^([ \t]*answer "[^"\r\n]+ IN A )'+re.escape(OLD.encode())+rb'("[ \t]*)$'
+ cnew,count=re.subn(pattern,lambda m:m.group(1)+NEW.encode()+m.group(2),raw[CORE])
+ print("EXACT_MAPPED_ANSWER_MATCHES",count,"ALL_OLD_IP_MENTIONS",raw[CORE].count(OLD.encode()),flush=True)
+ req(count==845 and raw[CORE].count(OLD.encode())==845,"exact mapped count drift")
+ req(cnew.count(NEW.encode())==845 and OLD.encode() not in cnew,"new map count drift")
  g1=('PIN = "'+OLD+'"').encode();g2=g1.replace(OLD.encode(),NEW.encode())
  req(raw[GUARD].count(g1)==1 and raw[GUARD].count(OLD.encode())==1,"guard pin drift")
  gnew=raw[GUARD].replace(g1,g2);compile(gnew,str(GUARD),"exec")
