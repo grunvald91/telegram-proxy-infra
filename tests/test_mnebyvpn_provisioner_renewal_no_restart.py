@@ -1,4 +1,5 @@
 import copy
+import datetime as dt
 import importlib.util
 import pathlib
 import unittest
@@ -19,6 +20,14 @@ class FakeChild:
 
 
 class NonDisruptiveProvisioningTests(unittest.TestCase):
+    # Synthetic expiry fixtures must not depend on when CI runs.
+    FIXTURE_NOW = dt.datetime(2026, 12, 29, 0, 0, tzinfo=dt.timezone.utc)
+
+    def setUp(self):
+        clock = patch.object(provisioner, "utcnow", return_value=self.FIXTURE_NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     @staticmethod
     def item(enabled=True, revision=1, expiry="2026-12-30T00:00:00+00:00"):
         return {
@@ -115,9 +124,9 @@ class NonDisruptiveProvisioningTests(unittest.TestCase):
         self.assertIn("[redacted-ip]", redacted)
         self.assertLessEqual(len(redacted), 300)
 
-    def test_rewrite_populates_clients_for_ws_and_xhttp_inbounds(self):
+    def rewrite_inbounds(self, table, *, reality_public=None):
         agent = provisioner.Agent.__new__(provisioner.Agent)
-        agent.reality_public = None
+        agent.reality_public = reality_public
         agent.template = {
             "inbounds": [
                 {"protocol": "vless", "settings": {"clients": []}, "streamSettings": {"network": "ws", "security": "none"}},
@@ -133,12 +142,42 @@ class NonDisruptiveProvisioningTests(unittest.TestCase):
         fake_run = Mock(return_value=Mock(returncode=0))
         with patch.object(provisioner, "atomic_json", side_effect=fake_atomic), \
              patch.object(provisioner.subprocess, "run", fake_run):
-            agent._rewrite({"c1": self.item()})
+            agent._rewrite(table)
+        fake_run.assert_called_once()
+        return written["data"]["inbounds"]
 
-        inbounds = written["data"]["inbounds"]
+    def test_rewrite_populates_clients_for_ws_and_xhttp_inbounds(self):
+        inbounds = self.rewrite_inbounds({"c1": self.item()})
         self.assertEqual(inbounds[0]["settings"]["clients"], [{"id": "123e4567-e89b-42d3-a456-426614174000", "level": 0}])
         self.assertEqual(inbounds[1]["settings"]["clients"], [])
         self.assertEqual(inbounds[2]["settings"]["clients"], [{"id": "123e4567-e89b-42d3-a456-426614174000", "level": 0}])
+
+    def test_expired_boundary_and_disabled_clients_are_never_rewritten(self):
+        active = self.item(expiry="2026-12-29T00:00:01+00:00")
+        expired = dict(self.item(expiry="2026-12-28T23:59:59+00:00"),
+                       credential="123e4567-e89b-42d3-a456-426614174001")
+        at_boundary = dict(self.item(expiry="2026-12-29T00:00:00+00:00"),
+                           credential="123e4567-e89b-42d3-a456-426614174002")
+        disabled = dict(self.item(enabled=False),
+                        credential="123e4567-e89b-42d3-a456-426614174003")
+        inbounds = self.rewrite_inbounds({"active": active, "expired": expired,
+                                          "boundary": at_boundary, "disabled": disabled})
+        expected = [{"id": active["credential"], "level": 0}]
+        self.assertEqual(inbounds[0]["settings"]["clients"], expected)
+        self.assertEqual(inbounds[1]["settings"]["clients"], [])
+        self.assertEqual(inbounds[2]["settings"]["clients"], expected)
+
+    def test_reality_enabled_populates_only_active_clients_with_vision_flow(self):
+        active = self.item()
+        expired = dict(self.item(expiry="2026-12-28T23:59:59+00:00"),
+                       credential="123e4567-e89b-42d3-a456-426614174001")
+        inbounds = self.rewrite_inbounds({"active": active, "expired": expired},
+                                         reality_public={"synthetic": True})
+        expected = [{"id": active["credential"], "level": 0}]
+        self.assertEqual(inbounds[0]["settings"]["clients"], expected)
+        self.assertEqual(inbounds[1]["settings"]["clients"],
+                         [{**expected[0], "flow": "xtls-rprx-vision"}])
+        self.assertEqual(inbounds[2]["settings"]["clients"], expected)
 
 
 if __name__ == "__main__":
