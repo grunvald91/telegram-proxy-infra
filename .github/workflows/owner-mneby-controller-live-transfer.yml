@@ -1,0 +1,67 @@
+name: Held exact MNEBY controller LIVE ciphertext transfer
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-live-backup-20270102]
+    paths: ['ops/final-delta-20270101/MNEBY-CONTROLLER-LIVE-TRANSFER-APPROVED.json']
+permissions:
+  contents: read
+  statuses: write
+concurrency:
+  group: mneby-controller-live-transfer
+  cancel-in-progress: false
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    environment: node-fi
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Ciphertext-only direct pinned transfer with receiver-ready wait and single SSH attempt
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          python3 - <<'PY' > "$tmp/receipt"
+          import datetime as d,json,re
+          from pathlib import Path
+          g=json.loads(Path("ops/final-delta-20270101/MNEBY-CONTROLLER-LIVE-TRANSFER-APPROVED.json").read_text())
+          assert set(g)=={"schema_version","source","approved_at","target_receiver_ready","ciphertext_only","filename","sha256","bytes","live_backup_run_id"}
+          assert g["schema_version"]==1 and g["source"]=="ru188-mneby-controller-live" and g["target_receiver_ready"] is True and g["ciphertext_only"] is True
+          assert re.fullmatch(r"ru188-mneby-controller-live-[0-9]{8}T[0-9]{6}Z\.tar\.gz\.mnebak",g["filename"]) and re.fullmatch(r"[a-f0-9]{64}",g["sha256"])
+          assert type(g["bytes"]) is int and 0<g["bytes"]<=2*1024**3 and type(g["live_backup_run_id"]) is int and g["live_backup_run_id"]>0
+          assert -30<=(d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(g["approved_at"].replace("Z","+00:00"))).total_seconds()<=900
+          print(g["filename"]);print(g["sha256"]);print(g["bytes"])
+          PY
+          mapfile -t receipt < "$tmp/receipt"
+          name="${receipt[0]}";sha="${receipt[1]}";bytes="${receipt[2]}"
+          printf '%s\n' '188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq' > "$tmp/src-known"
+          printf '%s\n' '62.173.154.194 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICKPg929ZjIGv9QtH7NF9dnoFDvFI31fWFbxRodnCWKh' > "$tmp/dst-known"
+          test "$(ssh-keygen -lf "$tmp/dst-known" | awk '{print $2}')" = 'SHA256:bDeDy9UuLrs0J9ke1s5c/RunqmvhU1Y3eIcK/7GX3a4'
+          src=(sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$tmp/src-known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@188.120.254.223)
+          test "$("${src[@]}" "stat -c %s /var/backups/mnebyvpn-sealed/$name")" = "$bytes"
+          test "$("${src[@]}" "sha256sum /var/backups/mnebyvpn-sealed/$name" | awk '{print $1}')" = "$sha"
+          ssh-keygen -q -t ed25519 -N '' -C mneby-controller-live -f "$tmp/key"
+          fingerprint="$(ssh-keygen -lf "$tmp/key.pub" | awk '{print $2}')"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context=mneby-controller-live-receiver-key -f description="$(cat "$tmp/key.pub")" >/dev/null
+          # Root installs the exact public key and receipt in dedicated receiver,
+          # then commits matching ready file; never repeatedly guess auth.
+          for attempt in $(seq 1 36); do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/ops/final-delta-20270101/MNEBY-CONTROLLER-LIVE-RECEIVER-READY.json?ref=ops/ru188-mneby-controller-live-backup-20270102" --jq .content 2>/dev/null | base64 -d > "$tmp/ready" && python3 - "$tmp/ready" "$GITHUB_RUN_ID" "$fingerprint" "$name" "$sha" <<'PY'
+          import sys,json
+          p,run,fp,name,sha=sys.argv[1:]
+          g=json.load(open(p))
+          assert g=={"run_id":int(run),"fingerprint":fp,"filename":name,"sha256":sha,"installed":True}
+          PY
+            then break; fi
+            test "$attempt" != 36
+            sleep 10
+          done
+          dst=(ssh -F /dev/null -T -i "$tmp/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$tmp/dst-known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR mneby-controller-live-receiver@62.173.154.194)
+          "${src[@]}" "cat -- /var/backups/mnebyvpn-sealed/$name" | "${dst[@]}" "$name"
+          echo MNEBY_CONTROLLER_LIVE_CIPHERTEXT_TRANSFER_COMPLETE
