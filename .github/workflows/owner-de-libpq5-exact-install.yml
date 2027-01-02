@@ -1,0 +1,38 @@
+name: Exact DE libpq5 package preflight and approved install
+on:
+  push:
+    branches: [ops/by-de-libpq5-exact-install-20270102]
+    paths: ['.github/workflows/owner-de-libpq5-exact-install.yml']
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Pinned DE official package only; no unrelated upgrade or removal
+        env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' '89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x' > "$RUNNER_TEMP/known"
+          sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import ctypes,os,re,subprocess
+          def run(a):return subprocess.check_output(a,text=True,stderr=subprocess.STDOUT,timeout=120,env={**os.environ,"LC_ALL":"C","DEBIAN_FRONTEND":"noninteractive"})
+          def req(x,m):
+            if not x:raise RuntimeError(m)
+          policy=run(["apt-cache","policy","libpq5"])
+          req("Candidate: (none)" not in policy and "Candidate:" in policy,"no official candidate")
+          # Existing Debian/Ubuntu distro archive only, fail closed for third-party candidate.
+          req(re.search(r'https?://[^\s]*(?:debian\.org|ubuntu\.com)/',policy),"official apt archive not proven")
+          print("LIBPQ5_POLICY_OFFICIAL=true")
+          sim=run(["apt-get","-s","install","--no-install-recommends","libpq5"])
+          req(re.search(r'\b0 upgraded, 1 newly installed, 0 to remove\b',sim),"simulation includes unrelated package changes")
+          installs=re.findall(r'^Inst (\S+)',sim,re.M)
+          req(installs==["libpq5"],"simulation contains other package")
+          print("LIBPQ5_SIMULATION=0_UPGRADES_1_INSTALL_0_REMOVALS")
+          result=run(["apt-get","-y","install","--no-install-recommends","libpq5"])
+          ctypes.CDLL("libpq.so.5")
+          print("LIBPQ5_INSTALLED_AND_LOADABLE=true")
+          PY
