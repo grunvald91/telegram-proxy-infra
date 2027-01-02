@@ -86,11 +86,106 @@ def main():
  ordinary=dns("example.org");req(ordinary and OLD not in ordinary and NEW not in ordinary,"ordinary DNS baseline")
  for h in controls:req(https_probe(h)==200,"new mapped TLS not active")
  for h in OWNED:req(https_probe(h)==200,"new owned web not active")
- core_old=('answer "{{ .Name }} 20 IN A '+OLD+'"').encode()
- core_new=core_old.replace(OLD.encode(),NEW.encode())
- req(raw[CORE].count(core_old)==845 and raw[CORE].count(OLD.encode())==845,"exact mapped count drift")
- cnew=raw[CORE].replace(core_old,core_new)
- req(cnew.count(core_new)==845 and OLD.encode() not in cnew,"new map count drift")
+ pattern=rb'(?m)^([ \t]*answer "[^"\r\n]+ IN A )'+re.escape(OLD.encode())+rb'("[ \t]*)
+ g1=('PIN = "'+OLD+'"').encode();g2=g1.replace(OLD.encode(),NEW.encode())
+ req(raw[GUARD].count(g1)==1 and raw[GUARD].count(OLD.encode())==1,"guard pin drift")
+ gnew=raw[GUARD].replace(g1,g2);compile(gnew,str(GUARD),"exec")
+ snew=raw[SELF]
+ for h in OWNED:
+  pattern=rb"(?m)^(\s*"+re.escape(h.encode())+rb"\s+)"+re.escape((OLD+":443;").encode())+rb"$"
+  snew,count=re.subn(pattern,lambda m:m.group(1)+(NEW+":443;").encode(),snew);req(count==1,"owned host route drift")
+ req(snew.count(OLD.encode())==2 and snew.count(NEW.encode())==3,"site split drift")
+ req(list(profile_addresses(plistlib.loads(raw[PROFILE])))==[[OLD]],"profile address drift")
+ pn=raw[PROFILE].replace(OLD.encode(),NEW.encode())
+ req(raw[PROFILE].count(OLD.encode())==1 and list(profile_addresses(plistlib.loads(pn)))==[[NEW]],"profile replacement mismatch")
+ BACKUP.mkdir(mode=0o700);os.umask(0o077)
+ for p,b in raw.items():(BACKUP/(p.name+".original")).write_bytes(b)
+ (BACKUP/"nginx-held.conf").write_bytes(snew)
+ run(["nginx","-t","-c",str(BACKUP/"nginx-held.conf")])
+ # Exact source-controlled helper (no old executable copied); service owns only two new rules.
+ helper='''#!/bin/sh
+set -eu
+case "$1" in
+ start)
+  test "$(id -u mnebyvpn-xray)" = 992
+  for pair in 443:18443 853:8854; do
+   port=\${pair%:*}; dest=\${pair#*:}
+   /usr/sbin/iptables -w -t nat -C OUTPUT -d 62.173.154.194/32 -p tcp --dport "$port" -m owner --uid-owner 992 -j REDIRECT --to-ports "$dest" 2>/dev/null || /usr/sbin/iptables -w -t nat -I OUTPUT 1 -d 62.173.154.194/32 -p tcp --dport "$port" -m owner --uid-owner 992 -j REDIRECT --to-ports "$dest"
+  done
+  ;;
+ stop)
+  for pair in 443:18443 853:8854; do
+   port=\${pair%:*}; dest=\${pair#*:}
+   if /usr/sbin/iptables -w -t nat -C OUTPUT -d 62.173.154.194/32 -p tcp --dport "$port" -m owner --uid-owner 992 -j REDIRECT --to-ports "$dest" 2>/dev/null; then /usr/sbin/iptables -w -t nat -D OUTPUT -d 62.173.154.194/32 -p tcp --dport "$port" -m owner --uid-owner 992 -j REDIRECT --to-ports "$dest"; fi
+  done
+  ;;
+ *) exit 2;;
+esac
+'''.replace("\\$","$")
+ unit='''[Unit]
+Description=MNEBY DNS new Planeta Xray selfroute (old route retained)
+After=network-online.target mnebydns-vpn-sni-selfroute-20261127.service mnebydns-vpn-dot-selfroute-20261115.service mnebydns-dot.service
+Wants=network-online.target
+Requires=mnebydns-vpn-sni-selfroute-20261127.service mnebydns-vpn-dot-selfroute-20261115.service mnebydns-dot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mnebydns-new-planeta-selfroute start
+ExecStop=/usr/local/sbin/mnebydns-new-planeta-selfroute stop
+
+[Install]
+WantedBy=multi-user.target
+'''
+ changed=[];created=False
+ try:
+  HELPER.write_text(helper);HELPER.chmod(0o700);UNIT.write_text(unit);UNIT.chmod(0o644);created=True
+  run(["/bin/sh","-n",str(HELPER)]);run(["systemd-analyze","verify",str(UNIT)])
+  run(["systemctl","daemon-reload"]);run(["systemctl","start",UNIT.name])
+  for p,d in ((443,18443),(853,8854)):req(check_rule(OLD,p,d) and check_rule(NEW,p,d),"coexistence failed")
+  replace(SELF,snew);changed.append(SELF);route_hup()
+  replace(GUARD,gnew);changed.append(GUARD)
+  replace(CORE,cnew);changed.append(CORE)
+  # CoreDNS reload plugin should re-read without stopping the public process.
+  for i in range(36):
+   time.sleep(2)
+   try:
+    if all(dns(h)==[NEW] for h in controls):break
+   except Exception:pass
+  else:raise RuntimeError("new DNS not confirmed")
+  req(dns("example.org") and OLD not in dns("example.org") and NEW not in dns("example.org"),"ordinary DNS changed")
+  for h in controls:req(https_probe(h)==200,"mapped HTTPS after rewrite")
+  replace(PROFILE,pn);changed.append(PROFILE)
+  run(["systemctl","enable",UNIT.name])
+  print("DE_MAP_845_NEW_DNS_AND_HTTPS_PASS",flush=True)
+  print("DE_SELFROUTE_OLD_NEW_COEXISTENCE_AND_PROFILE_PASS",flush=True)
+  print(json.dumps({str(p):sha(p.read_bytes()) for p in HASHES},sort_keys=True),flush=True)
+ except BaseException:
+  for p in reversed(changed):replace(p,raw[p])
+  if SELF in changed:
+   try:route_hup()
+   except Exception:pass
+  if created:
+   run(["systemctl","disable","--now",UNIT.name],False)
+   run([str(HELPER),"stop"],False)
+   UNIT.unlink(missing_ok=True);HELPER.unlink(missing_ok=True)
+   run(["systemctl","daemon-reload"],False)
+  ok=all(sha(p.read_bytes())==h for p,h in HASHES.items()) and all(check_rule(OLD,p,d) and not check_rule(NEW,p,d) for p,d in ((443,18443),(853,8854)))
+  if CORE in changed:
+   for _ in range(30):
+    try:
+     if all(dns(h)==[OLD] for h in controls):break
+    except Exception:pass
+    time.sleep(2)
+   else:ok=False
+  print("DE_MAP_ROLLBACK_VERIFIED",ok,flush=True)
+  raise
+main()
+
+ cnew,count=re.subn(pattern,lambda m:m.group(1)+NEW.encode()+m.group(2),raw[CORE])
+ print("EXACT_MAPPED_ANSWER_MATCHES",count,"ALL_OLD_IP_MENTIONS",raw[CORE].count(OLD.encode()),flush=True)
+ req(count==845 and raw[CORE].count(OLD.encode())==845,"exact mapped count drift")
+ req(cnew.count(NEW.encode())==845 and OLD.encode() not in cnew,"new map count drift")
  g1=('PIN = "'+OLD+'"').encode();g2=g1.replace(OLD.encode(),NEW.encode())
  req(raw[GUARD].count(g1)==1 and raw[GUARD].count(OLD.encode())==1,"guard pin drift")
  gnew=raw[GUARD].replace(g1,g2);compile(gnew,str(GUARD),"exec")
