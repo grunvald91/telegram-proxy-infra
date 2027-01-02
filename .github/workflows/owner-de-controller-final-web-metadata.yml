@@ -90,4 +90,20 @@ jobs:
             if pid>0:
               p=P(f"/proc/{pid}/exe")
               print("DE_LIVE_NODE_METADATA="+json.dumps({"unit":u,"exe_path":os.readlink(p),"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}))
+          import http.client
+          d=P("/root/mneby-de-callback-fence-held-20270102")
+          for name in ("mnebyvpn-telegram-8443.conf","mnebyvpn-relocated.conf"):
+            raw=(d/(name+".original")).read_text()
+            locs=list(re.finditer(r'(?m)^\s*location\s+([^\n{]+)\s*\{',raw))
+            for j,m in enumerate(locs):
+              if m.group(1).strip()!="/":continue
+              end=locs[j+1].start() if j+1<len(locs) else len(raw)
+              body=raw[m.end():end]
+              print("DE_CALLBACK_ORIGINAL_ROOT="+json.dumps({"name":name,"return_codes":re.findall(r'\breturn\s+([0-9]{3})\b',body),"proxy_authorities":re.findall(r'proxy_pass\s+https?://([A-Za-z0-9_.:-]+)(?:/|\s*;)',body)}))
+            print("DE_CALLBACK_HELD_MATCH="+str((P("/etc/nginx/sites-available")/name).read_bytes()==(d/(name+".held")).read_bytes()).lower())
+          for port,path,label in ((8793,"/webhooks/telegram","cabinet"),(8792,"/webhooks/yookassa","yookassa"),(8792,"/webhooks/prodamus","prodamus")):
+            c=http.client.HTTPConnection("127.0.0.1",port,timeout=5)
+            try:
+              c.request("POST",path,body=b"",headers={"Content-Length":"0"});r=c.getresponse();r.read(4096);print("DE_CALLBACK_LOCAL_NEGATIVE="+json.dumps({"label":label,"status":r.status}))
+            finally:c.close()
           PY
