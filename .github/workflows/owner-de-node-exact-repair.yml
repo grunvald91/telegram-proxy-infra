@@ -1,0 +1,47 @@
+name: Restore exact verified official DE Node executable path
+on:
+  push:
+    branches: [ops/de-node-official-exact-repair-20270102]
+    paths: ['.github/workflows/owner-de-node-exact-repair.yml']
+permissions:
+  contents: read
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - env:
+          SSHPASS: ${{ secrets.RELAY89_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 python3 -B - <<'PY'
+          import hashlib,json,os,pathlib,shutil,stat,subprocess,tempfile
+          P=pathlib.Path;src=P("/var/lib/mnebydns/by-de89-owner-v1/source/.by-node22");target=P("/usr/local/bin/node")
+          sha="8142d37c6f2f372ef040419e7a111a6baf17df89f8078d02447d6c639ae20c1d"
+          def req(x,m):
+            if not x:raise RuntimeError(m)
+          def digest(p):
+            with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def active(u):return subprocess.run(["systemctl","is-active","--quiet",u],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+          req(os.geteuid()==0 and not active("mnebyvpn-web-relocated.service") and pathlib.Path("/root/mneby-de-callback-fence-held-20270102/FENCE_ACTIVE").is_file(),"DE web not held")
+          req(not pathlib.Path("/root/mneby-de-callback-fence-held-20270102/DE-WEB-WRITERS-POSSIBLY-STARTED").exists(),"web writer marker present")
+          req(src.is_file() and not src.is_symlink() and src.stat().st_uid==0 and stat.S_IMODE(src.stat().st_mode)==0o755 and src.stat().st_size==121509208 and digest(src)==sha,"verified official source binary changed")
+          req(target.parent.is_dir() and target.parent.resolve()==target.parent and target.parent.stat().st_uid==0 and not target.exists() and not target.is_symlink(),"exact missing target path not safe")
+          fd,name=tempfile.mkstemp(prefix=".mneby-node22.",dir=target.parent)
+          p=P(name)
+          try:
+            with os.fdopen(fd,"wb") as f,src.open("rb") as old:
+              shutil.copyfileobj(old,f);f.flush();os.fsync(f.fileno())
+            os.chmod(p,0o755);req(p.stat().st_uid==0 and digest(p)==sha,"copy verification failed")
+            os.link(p,target);p.unlink()
+          finally:p.unlink(missing_ok=True)
+          req(digest(target)==sha and subprocess.check_output([str(target),"--version"],text=True,timeout=10).strip()=="v22.16.0","exact official runtime verification failed")
+          req(digest(src)==sha,"BY source changed")
+          print("DE_NODE_OFFICIAL_EXACT_COPY_INSTALLED=true")
+          p=subprocess.run(["systemd-analyze","verify","/etc/systemd/system/mnebyvpn-web-relocated.service"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=20)
+          print("DE_WEB_EXACT_UNIT_VERIFY="+str(p.returncode==0).lower())
+          req(p.returncode==0,"exact DE unit still fails verification")
+          PY
