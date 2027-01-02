@@ -40,6 +40,8 @@ def routes_unchanged():
  for ip in (OLD,NEW):
   for port,dst in ((443,18443),(853,8854)):
    req(run(["iptables","-w","-t","nat","-C","OUTPUT","-d",ip+"/32","-p","tcp","--dport",str(port),"-m","owner","--uid-owner","992","-j","REDIRECT","--to-ports",str(dst)],False).returncode==0,"route rule drift")
+def on_term(*_):raise RuntimeError("bounded timeout")
+signal.signal(signal.SIGTERM,on_term)
 def main():
  req(os.geteuid()==0 and not BASE.exists(),"fresh stage required")
  raw=CONF.read_bytes();req(sha(raw)==EXPECTED,"selfroute hash drift")
