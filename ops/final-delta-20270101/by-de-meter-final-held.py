@@ -45,7 +45,8 @@ def validate_dsn(raw):
  return raw.strip()
 def role_check(raw):
  # Standard libpq only, password never passed argv or emitted.
- lib=ctypes.CDLL("libpq.so.5")
+ try:lib=ctypes.CDLL("libpq.so.5")
+ except OSError:raise RuntimeError("official libpq.so.5 unavailable")
  for name,args,ret in [("PQconnectdb",[ctypes.c_char_p],ctypes.c_void_p),("PQstatus",[ctypes.c_void_p],ctypes.c_int),("PQexec",[ctypes.c_void_p,ctypes.c_char_p],ctypes.c_void_p),("PQresultStatus",[ctypes.c_void_p],ctypes.c_int),("PQgetvalue",[ctypes.c_void_p,ctypes.c_int,ctypes.c_int],ctypes.c_char_p),("PQclear",[ctypes.c_void_p],None),("PQfinish",[ctypes.c_void_p],None)]:
   f=getattr(lib,name);f.argtypes=args;f.restype=ret
  old=os.environ.get("PGCONNECT_TIMEOUT");os.environ["PGCONNECT_TIMEOUT"]="5"
@@ -136,4 +137,4 @@ def main():
   else:{"fence":fence,"repoint":repoint,"enable":enable_customer,"rollback":rollback}[a.mode](j,dsn)
 if __name__=="__main__":
  try:main()
- except Exception as e:print("BY_DE_METER_BLOCKED:"+type(e).__name__,file=sys.stderr);sys.exit(2)
+ except Exception as e:print("BY_DE_METER_BLOCKED:"+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),file=sys.stderr);sys.exit(2)
