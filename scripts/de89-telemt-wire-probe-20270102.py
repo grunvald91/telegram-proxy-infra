@@ -4,6 +4,7 @@ import argparse,datetime as dt,hashlib,hmac,json,logging,os,pathlib,re,secrets,s
 # The reviewed third-party package logs raw secrets in debug and partial input
 # in INFO. Disable all Python log levels BEFORE importing it; never use CLI.
 logging.disable(logging.CRITICAL)
+DE_PASSWORD=os.environ.pop("DE_PASSWORD","")
 from mtproxy_checker.checker import check_once
 from mtproxy_checker.models import Mode,ParsedSecret,ProxyTarget,SecretKind
 from mtproxy_checker.protocol import parse_res_pq
@@ -130,7 +131,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument("--self-test",action="store_true");p.add_argument("--known",type=pathlib.Path);a=p.parse_args()
     if a.self_test:selftest();return 0
     require(a.known is not None)
-    pw=os.environ.pop("DE_PASSWORD","")
+    pw=DE_PASSWORD
     signal.signal(signal.SIGALRM,interrupt);signal.signal(signal.SIGTERM,interrupt);signal.signal(signal.SIGINT,interrupt)
     return 0 if run(a.known,pw) else 2
 if __name__=="__main__":
