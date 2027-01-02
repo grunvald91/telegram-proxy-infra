@@ -91,7 +91,7 @@ def freeze(g,p):
  print(json.dumps({"source_frozen":True,"operation_id":g["operation_id"],"quiesced_at":j["verified_at"],"journal_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"systemd_stopped":len(UNITS),"docker_stopped":len(CONTAINERS),"pg_client_sessions":0}),flush=True)
 def selftest():
  now=dt.datetime.now(dt.timezone.utc)
- g=dict(schema_version=1,source="ru188",scope="mneby-controller-only",operation_id="224ef892-2392-411b-a4f7-3a31d232fd4d",approved_at=now.isoformat(),operator_approved=True,target_ready=True,de_callback_fenced=True,no_dual_writers=True,expected_systemd=UNITS,expected_docker=CONTAINERS)
+ g=dict(schema_version=1,source="ru188",scope="mneby-controller-only",operation_id="224ef892-2392-411b-a4f7-3a31d232fd4d",approved_at=now.isoformat().replace("+00:00","Z"),operator_approved=True,target_ready=True,de_callback_fenced=True,no_dual_writers=True,expected_systemd=UNITS,expected_docker=CONTAINERS)
  validate(g,"freeze",now)
  for field,value in (("de_callback_fenced",False),("expected_docker",CONTAINERS+["other"]),("expected_systemd",[]),("approved_at","2020-01-01T00:00:00Z")):
   try:validate(dict(g,**{field:value}),"freeze",now)
