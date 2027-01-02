@@ -1,0 +1,65 @@
+name: DE89 exact held callback fence and old Node env read-only readiness
+on:
+  push:
+    branches: [ops/de89-germany-readonly-20270102]
+    paths: ['.github/workflows/de89-callback-fence-readonly-20270102.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 4
+    env:
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - name: Inspect exact held and original hashes, service states, env filenames only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -n "$DE_PASSWORD"
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh -T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR root@89.125.90.101 'python3 -' <<'PY'
+          import pathlib,re,hashlib,subprocess,json,stat
+          d=pathlib.Path('/root/mneby-de-callback-fence-held-20270102')
+          cfgs={
+            'mnebyvpn-telegram-8443.conf':('aa87dbb6a0c92b335f4b9128f5c62a563843d2e3b57fb3c72c41fba1ca37c9d9','4b4c7abb4387093b6a905086c411f058266179e6fff0c5035b933f70a2d9710e'),
+            'mnebyvpn-relocated.conf':('46fe8d56c1909353c37a9eec6c0e3f9925e4a69f4a11e290293388fe92082cf1','e0f3affc7277bc0b943aaffb89527f5dbac21367c6a5584caac262ae8eb6c49b')}
+          def cmd(*args):
+              p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=10)
+              return p.returncode,p.stdout.strip()
+          def sha(data):return hashlib.sha256(data).hexdigest()
+          print('DE_FENCE_MARKER_PRESENT='+str((d/'FENCE_ACTIVE').exists()).lower())
+          good=True
+          for n,(expected_orig,expected_held) in cfgs.items():
+              p=pathlib.Path('/etc/nginx/sites-available')/n
+              old=(d/(n+'.original')).read_bytes();held=(d/(n+'.held')).read_bytes();actual=p.read_bytes()
+              row={'config':n,'live_sha256':sha(actual),'original_sha256':sha(old),'held_sha256':sha(held),
+                   'live_equals_original':actual==old,'old_hash_matches':sha(old)==expected_orig,'held_hash_matches':sha(held)==expected_held,
+                   'held_retryable503_count':len(re.findall(rb'(?m)^\s*return\s+503\s*;',held))}
+              print(json.dumps(row,sort_keys=True))
+              good=good and row['live_equals_original'] and row['old_hash_matches'] and row['held_hash_matches']
+          units=['mnebyvpn-web-relocated.service','mnebyvpn-vpn-provisioner.service','mnebyvpn-web-relocated-tunnel.service','bandbook-frp-production-de-client.service','bandbook-frp-production-de-server.service','xray.service','telemt-direct-ozon.service']
+          for u in units:
+              _,a=cmd('systemctl','is-active',u);_,pid=cmd('systemctl','show',u,'-p','MainPID','--value')
+              print('DE_FENCE_UNIT',u,a,'pid_present='+str(pid.isdigit() and int(pid)>0).lower())
+              good=good and a=='active' and pid.isdigit() and int(pid)>0
+          rc,_=cmd('nginx','-t');print('DE_FENCE_LIVE_NGINX_SYNTAX='+('pass' if rc==0 else 'fail'));good=good and rc==0
+          for unit in ['mnebyvpn-web-relocated.service','mnebyvpn-vpn-provisioner.service']:
+              _,files=cmd('systemctl','show',unit,'-p','EnvironmentFiles','--value')
+              names=re.findall(r'(/[A-Za-z0-9_.\/-]{1,180})',files)
+              print('DE_UNIT_ENV_FILES',unit,json.dumps(names))
+              for n in names:
+                  p=pathlib.Path(n)
+                  if p.is_file() and p.stat().st_size<1024**2:
+                      keys=sorted(set(re.findall(r'(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=',p.read_text())))
+                      print('DE_ENV_FILE_KEY_NAMES',unit,n,json.dumps(keys))
+              _,pid=cmd('systemctl','show',unit,'-p','MainPID','--value')
+              if pid.isdigit() and int(pid)>0:
+                  data=pathlib.Path('/proc/'+pid+'/environ').read_bytes().split(b'\x00')
+                  keys=[x.split(b'=',1)[0].decode('ascii','ignore') for x in data if b'=' in x]
+                  keys=sorted(k for k in keys if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',k) and re.search(r'FI|FINLAND|AWG|NODE|COUNTRY|REGION|VPN|DNS',k,re.I))
+                  print('DE_RUNNING_ENV_KEY_NAMES',unit,json.dumps(keys))
+          print('DE_FENCE_READONLY_NO_POST_NO_STOP=true')
+          print('DE_FENCE_READY_HASHES_UNITS='+str(bool(good and not (d/'FENCE_ACTIVE').exists())).lower())
+          PY
