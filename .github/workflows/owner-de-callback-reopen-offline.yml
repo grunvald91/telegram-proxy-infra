@@ -1,0 +1,17 @@
+name: DE exact callback reopen offline fixture
+on:
+  push:
+    branches: [ops/de-controller-callback-reopen-held-20270102]
+    paths: ['ops/final-delta-20270101/de-callback-reopen-held.py','.github/workflows/owner-de-callback-reopen-offline.yml']
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -B ops/final-delta-20270101/de-callback-reopen-held.py --selftest
+          test ! -e ops/final-delta-20270101/DE-CALLBACK-REOPEN-APPROVED.json
