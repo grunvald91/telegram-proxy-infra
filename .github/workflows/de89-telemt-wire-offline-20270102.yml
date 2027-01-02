@@ -21,6 +21,7 @@ jobs:
           umask 077
           work="$(mktemp -d "$RUNNER_TEMP/telemt-wire-offline.XXXXXXXX")"
           trap 'rm -rf -- "$work"' EXIT
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
           bash -n scripts/de89-telemt-wire-deps-20270102.sh
           python3 -B scripts/de89-telemt-wire-admin-20270102.py --self-test
           bash scripts/de89-telemt-wire-deps-20270102.sh "$work"
