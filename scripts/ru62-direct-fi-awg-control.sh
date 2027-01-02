@@ -2,6 +2,8 @@
 # Real production FI217 AmneziaWG E2E: one ephemeral signed test client.
 set -Eeuo pipefail
 umask 077
+# Gate deletion triggers path-based workflow; do not contact either remote.
+if [[ ! -f nodekit/ru62-direct-gate.json ]]; then echo 'RU62_DIRECT_GATE_ABSENT_NO_REMOTE_ACTION'; exit 0; fi
 test "$FI_USER" = root
 test -n "$FI_PASSWORD"
 test -n "$RU_PASSWORD"
