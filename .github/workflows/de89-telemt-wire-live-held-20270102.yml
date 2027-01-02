@@ -55,6 +55,6 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          if [[ "$TELEMT_WORK" == "$RUNNER_TEMP/telemt-wire-live."* && -d "$TELEMT_WORK" ]];then
+          if [[ "${TELEMT_WORK:-}" == "$RUNNER_TEMP/telemt-wire-live."* && -d "${TELEMT_WORK:-}" ]];then
             rm -rf -- "$TELEMT_WORK"
           fi
