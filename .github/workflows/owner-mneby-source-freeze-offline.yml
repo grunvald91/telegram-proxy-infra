@@ -1,0 +1,18 @@
+name: Exact held MNEBY source freeze offline fixture
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-freeze-20270102]
+    paths: ['ops/final-delta-20270101/mneby-controller-source-freeze.py','.github/workflows/owner-mneby-source-freeze-offline.yml']
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -B ops/final-delta-20270101/mneby-controller-source-freeze.py --mode selftest
+          test ! -e ops/final-delta-20270101/MNEBY-SOURCE-FREEZE-APPROVED.json
+          test ! -e ops/final-delta-20270101/MNEBY-SOURCE-ROLLBACK-APPROVED.json

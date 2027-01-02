@@ -1,0 +1,37 @@
+name: Held exact MNEBY RU188 controller freeze or rollback
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-freeze-20270102]
+    paths: ['ops/final-delta-20270101/MNEBY-SOURCE-FREEZE-APPROVED.json','ops/final-delta-20270101/MNEBY-SOURCE-ROLLBACK-APPROVED.json']
+permissions:
+  contents: read
+concurrency:
+  group: mneby-controller-final-capture
+  cancel-in-progress: false
+jobs:
+  exact:
+    runs-on: ubuntu-latest
+    environment: node-fi
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned RU188 exact writers only, prestate journal and rollback
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          rel=ops/final-delta-20270101
+          f="$rel/MNEBY-SOURCE-FREEZE-APPROVED.json"; r="$rel/MNEBY-SOURCE-ROLLBACK-APPROVED.json"
+          if test ! -f "$f" && test ! -f "$r"; then echo MNEBY_FREEZE_GATE_ABSENT_NO_REMOTE_ACTION; exit 0; fi
+          if test -f "$f" && test ! -f "$r"; then mode=freeze; gate="$f"
+          elif test -f "$r" && test ! -f "$f"; then mode=rollback; gate="$r"
+          else exit 2; fi
+          python3 "$rel/mneby-controller-source-freeze.py" --mode selftest
+          printf '%s\n' '188.120.254.223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC+RGTajPK5EHRvBT1p6Rj0KmrAbd8fiF/gv+dygqOHq' > "$RUNNER_TEMP/known"
+          sshcmd=(sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@188.120.254.223)
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          d="/root/mneby-source-freeze-$GITHUB_RUN_ID"
+          tar -C "$rel" -cf - mneby-controller-source-freeze.py mneby-controller-scoped-final.py final-delta.py "$(basename "$gate")" | "${sshcmd[@]}" "set -eu; umask 077; install -d -m 700 '$d'; tar -C '$d' -xf -; chmod 600 '$d/$(basename "$gate")'; python3 '$d/mneby-controller-source-freeze.py' --mode '$mode' --gate '$d/$(basename "$gate")'"
