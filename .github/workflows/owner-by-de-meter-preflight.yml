@@ -20,4 +20,5 @@ jobs:
           umask 077
           printf '%s\n' '89.125.90.101 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8FYeNxaI64SnAeXVq4HDlKoQvSeBHqgP1EBBKKPz/x' > "$RUNNER_TEMP/known"
           sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@89.125.90.101 python3 -B - --mode preflight < ops/final-delta-20270101/by-de-meter-final-held.py
+          sshpass -e ssh -F /dev/null -T -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$RUNNER_TEMP/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=20 -o LogLevel=ERROR root@89.125.90.101 stat -c 'FAILED_GATE_UID_GID_MODE=%u:%g:%a' /root/mneby-by-meter-final-53278893093/BY-DE-METER-APPROVED.json
 
