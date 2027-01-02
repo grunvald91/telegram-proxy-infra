@@ -1,0 +1,43 @@
+name: RU62 direct FI AWG isolated synthetic material grant and independent revoke
+on:
+  push:
+    branches: [ops/ru62-direct-fi-awg-canary-20270102]
+    paths: ['nodekit/ru62-direct-gate.json']
+permissions:
+  contents: read
+concurrency:
+  group: mnebyvpn-fleet-fi
+  cancel-in-progress: false
+jobs:
+  grant:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y -qq --no-install-recommends sshpass python3-cryptography
+      - env:
+          MODE: grant
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+        run: bash scripts/ru62-direct-fi-awg-control.sh
+  independent-cleanup:
+    needs: grant
+    if: always()
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y -qq --no-install-recommends sshpass
+      - env:
+          MODE: cleanup
+          RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          FI_PASSWORD: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_PASSWORD }}
+          FI_USER: ${{ secrets.MNEBYVPN_NEW_NODE_SSH_USER }}
+        run: bash scripts/ru62-direct-fi-awg-control.sh
