@@ -1,0 +1,96 @@
+name: RU188 Flight channel publication state encrypted exact read-only export
+on:
+  push:
+    branches: [ops/ru188-flight-bandsync-readonly-20270101]
+    paths: ['.github/workflows/ru188-flight-channel-state-export-20270102.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-flight-channel-state-export-20270102
+  cancel-in-progress: false
+jobs:
+  channel-state:
+    environment: node-fi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read exact stopped Flight writer state over pinned SSH and encrypt to approved recipient
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          test "$(git rev-parse HEAD:ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$tmp/known"
+          test "$(wc -l < "$tmp/known")" = 1
+          cat > "$tmp/read.py" <<'PY'
+          import datetime as dt, json, os, stat, subprocess
+          from pathlib import Path
+          unit='flight-bot.service'
+          p=subprocess.run(['systemctl','show',unit,'-p','Id','-p','LoadState','-p','ActiveState','-p','MainPID','-p','WorkingDirectory'],capture_output=True,text=True,timeout=10,check=True)
+          d=dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
+          assert d=={'Id':unit,'LoadState':'loaded','ActiveState':'inactive','MainPID':'0','WorkingDirectory':'/opt/flight_bot'},'old Flight writer not inactive'
+          path=Path('/opt/flight_bot/private_cache/channel_publication.json')
+          assert path.resolve(strict=True)==path
+          fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+          with os.fdopen(fd,'rb') as f:
+              a=os.fstat(f.fileno())
+              assert stat.S_ISREG(a.st_mode) and 2<=a.st_size<=32768
+              raw=f.read(32769)
+              b=os.fstat(f.fileno())
+              assert len(raw)==a.st_size and (a.st_ino,a.st_size,a.st_mtime_ns)==(b.st_ino,b.st_size,b.st_mtime_ns)
+          doc=json.loads(raw)
+          assert set(doc)=={'channels'} and set(doc['channels'])=={'moscow','sochi'}
+          ids=[]
+          for item in doc['channels'].values():
+              assert isinstance(item,dict) and set(item)<={'chat_id','title','username','last_published_date','last_attempt_date','last_attempt_status','last_attempt_at','last_failure_alert_date'}
+              assert type(item['chat_id']) is int and item['chat_id']<0
+              ids.append(item['chat_id'])
+              for field in ('title','username','last_attempt_status'):
+                  if field in item: assert isinstance(item[field],str) and len(item[field])<=512
+              for field in ('last_published_date','last_attempt_date','last_failure_alert_date'):
+                  if item.get(field) is not None: assert len(item[field])==10 and dt.date.fromisoformat(item[field]).isoformat()==item[field]
+              if item.get('last_attempt_at') is not None: dt.datetime.fromisoformat(item['last_attempt_at'])
+          assert len(set(ids))==2
+          print(json.dumps(doc,separators=(',',':'),ensure_ascii=False))
+          PY
+          if ! sshpass -e ssh -T -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 root@"$HOST" 'python3 -E -s -B -' < "$tmp/read.py" > "$tmp/state.json" 2> "$tmp/source.err"; then
+            echo 'FLIGHT_CHANNEL_STATE_SOURCE_OR_SCHEMA_VALIDATION_FAILED'
+            exit 1
+          fi
+          STATE="$tmp/state.json" node <<'NODE'
+          const {readFileSync}=require('node:fs');
+          const {randomBytes,createCipheriv,publicEncrypt,createHash}=require('node:crypto');
+          try {
+            const raw=readFileSync(process.env.STATE);
+            if(raw.length<2||raw.length>32768)throw Error();
+            const parsed=JSON.parse(raw.toString('utf8'));
+            const validFields=new Set(['chat_id','title','username','last_published_date','last_attempt_date','last_attempt_status','last_attempt_at','last_failure_alert_date']);
+            if(Object.keys(parsed).join()!=='channels'||!parsed.channels||Object.keys(parsed.channels).sort().join()!=='moscow,sochi')throw Error();
+            const ids=[];
+            for(const key of ['moscow','sochi']){
+              const record=parsed.channels[key];
+              if(!record||Object.keys(record).some(x=>!validFields.has(x))||!Number.isSafeInteger(record.chat_id)||record.chat_id>=0)throw Error();
+              ids.push(record.chat_id);
+              for(const field of ['title','username','last_attempt_status'])if(field in record&&(typeof record[field]!=='string'||record[field].length>512))throw Error();
+              for(const field of ['last_published_date','last_attempt_date','last_failure_alert_date'])if(record[field]!=null&&(typeof record[field]!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(record[field])))throw Error();
+              if(record.last_attempt_at!=null&&(typeof record.last_attempt_at!=='string'||!Number.isFinite(Date.parse(record.last_attempt_at))))throw Error();
+            }
+            if(ids[0]===ids[1])throw Error();
+            const key=randomBytes(32),nonce=randomBytes(12);
+            const cipher=createCipheriv('aes-256-gcm',key,nonce);
+            const data=Buffer.concat([cipher.update(raw),cipher.final()]);
+            const wrapped=publicEncrypt({key:Buffer.from('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAp4lc2eXF4DW3RIMWVVXmUnwOBjtgyKm6rxgGtiaUhbz66Pb3UbZR2FGyZftZObwgmI5xPbvqryEGwHFpiCpxNjszNkb5eYU5PMxIHsvDjQc4jPD48tzHJP0EUR4tZe7zTPjObp2kIpGtq/nTPq1W6SEHqslBV2s4d8JPgSzTEQSM0eAufRiztR/SXyXfGzUEllV55DI43ow+cYU2o29p14vKGMZy/d3tqk6yv2bgC3sLFbxVoqjJlpcgwwE/3W6QyYvqSCgx5grZeGr8TD1IQWmqnoumBY3s4p9jTXQ/qUyZvKkNfnIeQwxxpuHFTTGuYRvCDeo9eoeKs8qvUx3llKeJesHP21dABgvMtaR90f6PP0S50MQBiTNCXitIqS2Ya/QSBUmXGnv/2AYo1nlzyR8qJWEHKPfVa8AQHRNtkvFQrkPO+UuN7zmG6bMGCQdceKDV2WQ0azr9fhT+yYdWSqKuJP5k06SO5KsJrEYPDsRM1sdCtZ+3n2jdtp+Aumu9AgMBAAE=','base64'),format:'der',type:'spki',oaepHash:'sha256'},key);
+            const env={key:wrapped.toString('base64'),nonce:nonce.toString('base64'),tag:cipher.getAuthTag().toString('base64'),data:data.toString('base64')};
+            console.log('FLIGHT_CHANNEL_SOURCE_VALIDATED=inactive_writer_two_distinct_bound_channels');
+            console.log('FLIGHT_CHANNEL_STATE_PLAINTEXT_SHA256='+createHash('sha256').update(raw).digest('hex')+' BYTES='+raw.length);
+            console.log('FLIGHT_CHANNEL_STATE_ENCRYPTED='+Buffer.from(JSON.stringify(env)).toString('base64'));
+          } catch {console.log('FLIGHT_CHANNEL_STATE_SEAL_FAILED');process.exitCode=1;}
+          NODE
