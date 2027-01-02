@@ -48,7 +48,14 @@ jobs:
               val='loopback_only' if all(x.startswith(('127.0.0.1:','[::1]:')) for x in matches) else 'present'
               assert name!='ADMIN' or val=='loopback_only'
               print('DE89_TELEMT_'+name+'_LISTENER='+val)
-          p=pathlib.Path('/etc/telemt/direct-ozon.toml')
+          pid=subprocess.run(['systemctl','show',unit,'-p','MainPID','--value'],capture_output=True,text=True,timeout=5,check=True).stdout.strip()
+          assert pid.isdigit() and int(pid)>1
+          argv=pathlib.Path('/proc/'+pid+'/cmdline').read_bytes().decode().split('\x00')
+          candidates=[x for x in argv if re.fullmatch(r'/[A-Za-z0-9_./-]{1,180}\.toml',x)]
+          print('DE89_TELEMT_RUNTIME_TOML_CANDIDATES='+str(len(candidates)))
+          assert len(candidates)==1
+          p=pathlib.Path(candidates[0]);assert p.is_file() and p.stat().st_size<1024**2
+          print('DE89_TELEMT_RUNTIME_CONFIG_PATH='+str(p))
           src=p.read_text()
           sec=re.search(r'(?ms)^\s*\[server\.api\]\s*$([\s\S]*?)(?=^\s*\[|\Z)',src)
           def config(k):
@@ -60,9 +67,7 @@ jobs:
           print('DE89_TELEMT_API_AUTH_CONFIGURED='+str(bool(auth)).lower())
           match=bool(re.search(r'(?m)^\s*tls_domain\s*=\s*"xapi[.]ozon[.]ru"\s*$',src))
           print('DE89_TELEMT_FAKE_TLS_DOMAIN_MATCH='+str(match).lower())
-          expected=subprocess.run(['systemctl','show',unit,'-p','ExecStart','--value'],capture_output=True,text=True,timeout=5).stdout
-          print('DE89_TELEMT_SERVICE_EXPECTED_CONFIG='+str(str(p) in expected).lower())
-          assert match and str(p) in expected
+          assert match
           import http.client
           def get(path,authenticated=False):
               conn=http.client.HTTPConnection('127.0.0.1',9096,timeout=5)
