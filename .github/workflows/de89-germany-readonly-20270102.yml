@@ -1,0 +1,137 @@
+name: DE89 Germany operator Reality and Telemt read-only proof
+on:
+  push:
+    branches: [ops/de89-germany-readonly-20270102]
+    paths: ['.github/workflows/de89-germany-readonly-20270102.yml']
+permissions: {contents: read}
+concurrency:
+  group: de89-germany-readonly-20270102
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 8
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - name: Validate bounded external client offline and read exact operator grant
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "$RU_PASSWORD" && test -n "$DE_PASSWORD"
+          grep -q '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
+          python3 -B scripts/de89-operator-reality-proof-20270102.py --self-test
+          python3 -B scripts/de89-operator-external-proof.py --self-test
+          work="$(mktemp -d "$RUNNER_TEMP/de89-reality-proof.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          opts=(-T -o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o HostKeyAlgorithms=ssh-ed25519
+            -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no
+            -o ForwardAgent=no -o ClearAllForwardings=yes -o LogLevel=ERROR)
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 \
+            'docker exec -i mnebyvpn-stage-postgres psql -qAtX -v ON_ERROR_STOP=1 -U mnebyvpn_stage -d mnebyvpn_stage' > "$work/id" <<'SQL'
+          BEGIN READ ONLY;
+          SELECT e.id::text FROM vpn_operator_test_grants g
+          JOIN entitlements e ON e.id=g.entitlement_id
+          JOIN vpn_subscription_links l ON l.entitlement_id=e.id AND l.token_sha256=g.token_sha256
+          WHERE g.revoked_at IS NULL AND l.revoked_at IS NULL AND e.product='vpn'
+            AND e.state='ACTIVE' AND e.expires_at>clock_timestamp();
+          COMMIT;
+          SQL
+          operator="$(python3 - "$work/id" <<'PY'
+          import pathlib,sys,uuid
+          rows=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          assert len(rows)==1
+          print(uuid.UUID(rows[0]))
+          PY
+          )"
+          rm -f -- "$work/id"
+          echo 'DE89_REALITY_OPERATOR_GRANT=unique_active;OLD_SOURCE_READ_COMPLETE'
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 \
+            "python3 - '$operator'" > "$work/reality-operator.json" <<'PY'
+          import datetime as dt,json,pathlib,sys,uuid,re
+          identity=str(uuid.UUID(sys.argv[1]))
+          s=json.loads(pathlib.Path('/var/lib/mnebyvpn-vpn/state.json').read_text())[identity]
+          assert s['enabled'] is True and dt.datetime.fromisoformat(s['expiresAt'].replace('Z','+00:00'))>dt.datetime.now(dt.timezone.utc)
+          key=str(uuid.UUID(s['credential']))
+          cfg=json.loads(pathlib.Path('/etc/mnebyvpn/xray-canary.json').read_text())
+          match=[x for x in cfg['inbounds'] if x.get('port')==2053 and x.get('protocol')=='vless' and x.get('streamSettings',{}).get('security')=='reality']
+          assert len(match)==1
+          stream=match[0]['streamSettings']; assert stream['network'] in ('tcp','raw')
+          settings=stream['realitySettings'];assert settings['serverNames']==['www.cloudflare.com']
+          clients=[c for c in match[0]['settings']['clients'] if c.get('id')==key]
+          assert len(clients)==1 and clients[0].get('flow')=='xtls-rprx-vision'
+          pub=json.loads(pathlib.Path('/etc/mnebyvpn/reality-public.json').read_text())
+          assert pub['port']==2053 and re.fullmatch(r'[A-Za-z0-9_-]{43}',pub['publicKey'])
+          assert re.fullmatch(r'[0-9a-f]{16}',pub['shortId']) and settings['shortIds']==[pub['shortId']]
+          print(json.dumps({'credential':key,'network':stream['network'],'flow':clients[0]['flow'],
+             'serverName':'www.cloudflare.com','publicKey':pub['publicKey'],'shortId':pub['shortId']}))
+          PY
+          echo 'DE89_REALITY_OPERATOR_STATE=present'
+          curl --fail --location --silent --show-error --max-time 45 \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$work/xray.zip"
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  $work/xray.zip" | sha256sum -c -
+          unzip -q "$work/xray.zip" xray -d "$work"
+          chmod 700 "$work/xray"
+          python3 -B scripts/de89-operator-reality-proof-20270102.py --work "$work"
+      - name: Read-only Germany Telemt transport and API health without reading users
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          python3 - <<'PY'
+          import socket
+          for name,port in [('TELEMT_NATIVE',9446),('REALITY',2053)]:
+              n=0
+              for _ in range(3):
+                  try:
+                      with socket.create_connection(('89.125.90.101',port),timeout=5):n+=1
+                  except OSError:pass
+              print(f'DE89_{name}_PUBLIC_TCP={n}/3')
+          PY
+          test -n "$DE_PASSWORD"
+          opts=(-T -o ConnectTimeout=12 -o StrictHostKeyChecking=yes
+            -o HostKeyAlgorithms=ssh-ed25519
+            -o "UserKnownHostsFile=$GITHUB_WORKSPACE/ops/mnebydns-owner-ssh-known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no
+            -o ForwardAgent=no -o ClearAllForwardings=yes -o LogLevel=ERROR)
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 -' <<'PY'
+          import json,pathlib,subprocess,tomllib,urllib.request,urllib.error
+          unit='telemt-direct-ozon.service'
+          s=subprocess.run(['systemctl','is-active',unit],capture_output=True,text=True,timeout=5)
+          print('DE89_TELEMT_UNIT='+('active' if s.stdout.strip()=='active' else 'inactive'))
+          listeners=subprocess.run(['ss','-H','-lnt'],capture_output=True,text=True,timeout=5,check=True).stdout.splitlines()
+          for name,port in [('DIRECT',9446),('ADMIN',9096)]:
+              matches=[x.split()[3] for x in listeners if len(x.split())>=4 and x.split()[3].endswith(':'+str(port))]
+              val='missing' if not matches else ('loopback_only' if all(x.startswith(('127.0.0.1:','[::1]:')) for x in matches) else 'present')
+              print('DE89_TELEMT_'+name+'_LISTENER='+val)
+          cfg=tomllib.loads(pathlib.Path('/etc/telemt/direct-ozon.toml').read_text())
+          api=cfg.get('server',{}).get('api',{})
+          auth=api.get('auth_header')
+          print('DE89_TELEMT_API_AUTH_CONFIGURED='+str(bool(auth)).lower())
+          print('DE89_TELEMT_FAKE_TLS_DOMAIN_MATCH='+str(cfg.get('censorship',{}).get('tls_domain')=='xapi.ozon.ru' or cfg.get('server',{}).get('tls_domain')=='xapi.ozon.ru').lower())
+          def get(path,authenticated=False):
+              r=urllib.request.Request('http://127.0.0.1:9096'+path,method='GET')
+              if authenticated and auth:r.add_header('Authorization',auth)
+              try:
+                  with urllib.request.urlopen(r,timeout=5) as resp:
+                      code=resp.status;data=resp.read(65536)
+                      ok=bool(json.loads(data).get('ok') is True) if path=='/v1/system/info' else False
+                      return str(code),str(ok).lower()
+              except urllib.error.HTTPError as exc:return str(exc.code),'false'
+              except Exception as exc:return type(exc).__name__,'false'
+          code,ok=get('/v1/system/info',True)
+          print('DE89_TELEMT_SYSTEM_INFO_AUTH_HTTP='+code)
+          print('DE89_TELEMT_SYSTEM_INFO_AUTH_ENVELOPE='+ok)
+          code,_=get('/v1/users/dns_000000000000000000000000')
+          print('DE89_TELEMT_UNKNOWN_UNAUTH_HTTP='+code)
+          print('DE89_TELEMT_WIRE_PROOF=not_performed_no_approved_existing_synthetic_credential')
+          PY
