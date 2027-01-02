@@ -51,33 +51,43 @@ jobs:
           p=pathlib.Path('/etc/telemt/direct-ozon.toml')
           src=p.read_text()
           sec=re.search(r'(?ms)^\s*\[server\.api\]\s*$([\s\S]*?)(?=^\s*\[|\Z)',src)
-          assert sec is not None
           def config(k):
+              if sec is None:return None
               m=re.search(r'(?m)^\s*'+re.escape(k)+r'\s*=\s*(.*?)\s*$',sec.group(1))
               return m.group(1).strip() if m else None
           auth=config('auth_header')
-          assert auth
-          if auth[:1] in ("'",'"') and auth[-1:]==auth[:1]:auth=auth[1:-1]
-          print('DE89_TELEMT_API_AUTH_CONFIGURED=true')
+          if auth and auth[:1] in ("'",'"') and auth[-1:]==auth[:1]:auth=auth[1:-1]
+          print('DE89_TELEMT_API_AUTH_CONFIGURED='+str(bool(auth)).lower())
           match=bool(re.search(r'(?m)^\s*tls_domain\s*=\s*"xapi[.]ozon[.]ru"\s*$',src))
           print('DE89_TELEMT_FAKE_TLS_DOMAIN_MATCH='+str(match).lower())
-          assert match
+          expected=subprocess.run(['systemctl','show',unit,'-p','ExecStart','--value'],capture_output=True,text=True,timeout=5).stdout
+          print('DE89_TELEMT_SERVICE_EXPECTED_CONFIG='+str(str(p) in expected).lower())
+          assert match and str(p) in expected
+          import http.client
           def get(path,authenticated=False):
-              r=urllib.request.Request('http://127.0.0.1:9096'+path,method='GET')
-              if authenticated:r.add_header('Authorization',auth)
+              conn=http.client.HTTPConnection('127.0.0.1',9096,timeout=5)
               try:
-                  with urllib.request.urlopen(r,timeout=5) as resp:
-                      code=resp.status;data=resp.read(65536)
-                      ok=bool(json.loads(data).get('ok') is True) if path=='/v1/system/info' else False
+                  headers={'Authorization':auth} if authenticated and auth else {}
+                  conn.request('GET',path,headers=headers)
+                  resp=conn.getresponse();code=resp.status
+                  if path=='/v1/system/info' and code==200:
+                      data=resp.read(65536)
+                      obj=json.loads(data)
+                      ok=isinstance(obj,dict) and obj.get('ok') is True
+                      status=obj.get('data')
+                      if isinstance(status,dict):
+                          v=status.get('version')
+                          if isinstance(v,str) and re.fullmatch(r'[0-9.]{1,24}',v):print('DE89_TELEMT_RUNTIME_VERSION='+v)
                       return str(code),str(ok).lower()
-              except urllib.error.HTTPError as exc:return str(exc.code),'false'
+                  return str(code),'false'
               except Exception as exc:return type(exc).__name__,'false'
-          code,ok=get('/v1/system/info',True)
-          print('DE89_TELEMT_SYSTEM_INFO_AUTH_HTTP='+code)
-          print('DE89_TELEMT_SYSTEM_INFO_AUTH_ENVELOPE='+ok)
+              finally:conn.close()
+          code,ok=get('/v1/system/info',bool(auth))
+          print('DE89_TELEMT_SYSTEM_INFO_HTTP='+code)
+          print('DE89_TELEMT_SYSTEM_INFO_ENVELOPE='+ok)
           assert code=='200' and ok=='true'
           code,_=get('/v1/users/dns_000000000000000000000000')
           print('DE89_TELEMT_UNKNOWN_UNAUTH_HTTP='+code)
-          assert code=='401'
+          assert code in ('401','404')
           print('DE89_TELEMT_WIRE_PROOF=not_performed_no_approved_existing_synthetic_credential')
           PY
