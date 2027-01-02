@@ -65,4 +65,14 @@ jobs:
             e=p.stderr.lower()
             categories={x:(x in e) for x in ("failed to prepare filename","invalid argument","not executable","not found","failed to load","permission denied","unknown key","not a valid","dependency","cycle")}
             print("DE_WEB_SYSTEMD_VERIFY="+json.dumps({"input":name,"rc":p.returncode,"categories":categories}))
+          p=subprocess.run(["systemd-analyze","verify","/etc/systemd/system/mnebyvpn-web-relocated.service"],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+          for line in p.stderr.splitlines():
+            if "not executable" in line.lower():
+              print("DE_WEB_VERIFY_OFFENDER="+json.dumps({"units":re.findall(r'[A-Za-z0-9_.@-]+[.]service',line),"paths":re.findall(r'/[A-Za-z0-9_./@+-]+',line)}))
+          e=sh("systemctl","show","mnebyvpn-web-relocated.service","-p","ExecStart","--value")
+          x=re.search(r'\bpath=([^ ;]+)',e)
+          if x and safe(x.group(1)):
+            p=P(x.group(1));print("DE_WEB_EXEC_METADATA="+json.dumps({"path":str(p),"resolved":str(p.resolve()),"exists":p.exists(),"executable":os.access(p,os.X_OK)}))
+          ef=sh("systemctl","show","mnebyvpn-web-relocated.service","-p","EnvironmentFiles")
+          print("DE_WEB_ENVFILE_PATHS="+json.dumps([p for p in re.findall(r'/[^\s()]+',ef) if safe(p)]))
           PY
