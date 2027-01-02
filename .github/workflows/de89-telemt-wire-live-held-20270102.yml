@@ -34,6 +34,7 @@ jobs:
           assert -30<=(d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(stamp.replace("Z","+00:00"))).total_seconds()<=900
           print("TELEMT_SYNTHETIC_EXACT_GATE_PASS")
           PY
+          test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
           grep -q '^89\.125\.90\.101 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts
           work="$(mktemp -d "$RUNNER_TEMP/telemt-wire-live.XXXXXXXX")"
           printf 'TELEMT_WORK=%s\n' "$work" >> "$GITHUB_ENV"
