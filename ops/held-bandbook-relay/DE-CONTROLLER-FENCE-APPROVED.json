@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "action": "fence-de-callbacks-stop-old-web-for-final-capture",
+  "operatorApproved": true,
+  "targetHeldReady": true,
+  "oldSourceWriterFreezeCoordinated": true,
+  "retryable503Only": true,
+  "noDnsChange": true
+}
