@@ -50,4 +50,10 @@ jobs:
               targets=re.findall(r'proxy_pass\s+https?://((?:127\.0\.0\.1|10\.66\.77\.2):[0-9]+)',block)
               out.append({"literal_private_upstreams":targets,"upstream_authority_only":re.findall(r'proxy_pass\s+https?://([A-Za-z0-9_.:-]+)(?:/|\s*;)',block),"variable_proxy_pass":bool(re.search(r'proxy_pass\s+\$',block)),"proxy_pass_count":len(re.findall(r'proxy_pass\s+',block))})
             print("DE_CALLBACK_ORIGINAL_ROUTE_METADATA="+json.dumps({"name":name,"routes":out}))
+          raw=sh("nginx","-T")
+          blocks=re.split(r'(?m)^# configuration file ([^\n]+):\n',raw)
+          for j in range(1,len(blocks),2):
+            p,body=blocks[j:j+2]
+            for m in re.finditer(r'(?ms)^\s*upstream\s+ru188_web_8794\s*\{(.*?)^\s*\}',body):
+              print("DE_CALLBACK_NAMED_UPSTREAM="+json.dumps({"path":p,"file_sha256":hashlib.sha256(P(p).read_bytes()).hexdigest(),"servers":re.findall(r'(?m)^\s*server\s+([A-Za-z0-9_.:-]+)\s*(?:;|[^\n;]+;)',m.group(1))}))
           PY
