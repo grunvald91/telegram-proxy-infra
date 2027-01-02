@@ -1,0 +1,89 @@
+name: Exact old RU and DE Telegram proxy route metadata only
+on:
+  push:
+    branches: [ops/mneby-legacy-telegram-route-audit-20270102]
+    paths: ['.github/workflows/mneby-legacy-telegram-route-audit-20270102.yml']
+permissions: {contents: read}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      RU_PASSWORD: ${{ secrets.SERVER188_SSH_PASSWORD }}
+      DE_PASSWORD: ${{ secrets.RELAY89_SSH_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -Eeuo pipefail
+          opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
+          cat >"$RUNNER_TEMP/metadata.py" <<'PY'
+          import json,subprocess,re,sys,pathlib
+          host=sys.argv[1]
+          assert host in ('ru188','de89')
+          known_hosts={"relay.servgo.ru","proxy.mnebyvpn.site","tg.servgo.ru","cdn.servgo.ru","mnebyvpn.site","www.mnebyvpn.site"}
+          ports={443,8443,9443,9446,9470,2052,2053,2086,2087,2096,8089,3128,10443,4433,9096}
+          processes={"nginx","telemt","mtg","tproxy-server","caddy","socat","haproxy","xray","docker-proxy"}
+          rows=subprocess.check_output(["ss","-H","-ltnp"],text=True).splitlines()
+          binds=[]
+          for l in rows:
+           f=l.split(maxsplit=5)
+           if len(f)<6:continue
+           p=f[3].rsplit(":",1)[-1];proc=set(re.findall(r'"([A-Za-z0-9._-]+)",pid=',f[-1]))
+           if p.isdigit() and (int(p) in ports or proc&{"telemt","mtg","tproxy-server"}):
+            binds.append({"local":f[3],"process":sorted(proc&processes)})
+          print(json.dumps({"host":host,"binds":binds}))
+          p=subprocess.run(["nginx","-T"],capture_output=True,text=True,timeout=12)
+          refs=[];chunks=re.split(r"^# configuration file ([^:\n]+):\s*$",p.stdout,flags=re.M)
+          for i in range(1,len(chunks),2):
+           path,s=chunks[i],chunks[i+1]
+           found=sorted(k for k in known_hosts if re.search(r"(?<![A-Za-z0-9.-])"+re.escape(k)+r"(?![A-Za-z0-9.-])",s))
+           endpoints=set();listens=set();default_targets=set();named=set()
+           for raw in s.splitlines():
+            l=raw.split("#",1)[0].strip()
+            if not l:continue
+            if re.match(r"listen\s",l):
+             m=re.search(r"(?:^listen\s+|:)(\d{2,5})(?:\s|;|$)",l)
+             if m and int(m[1]) in ports:listens.add(int(m[1]))
+            if re.match(r"(?:proxy_pass|server|default)\s",l):
+             for m in re.findall(r"(?<![0-9])(?:10\.66\.77\.[12]|127\.0\.0\.1|0\.0\.0\.0|89\.125\.90\.101|188\.120\.254\.223|62\.173\.154\.194):([0-9]{2,5})\b",l):
+              if int(m) in ports:endpoints.add(int(m))
+             for m in re.findall(r"(?<![0-9])(?:10\.66\.77\.[12]|127\.0\.0\.1|0\.0\.0\.0|89\.125\.90\.101|188\.120\.254\.223|62\.173\.154\.194):[0-9]{2,5}\b",l):
+              if int(m.rsplit(":",1)[1]) in ports or found:
+               if l.startswith("default "):default_targets.add(m)
+               named.add(m)
+           if found or (listens and named):
+            refs.append({"config":path,"exact_hosts":found,"listen_ports":sorted(listens),"known_upstream_endpoints":sorted(named),"default_targets":sorted(default_targets)})
+          print(json.dumps({"host":host,"nginx_ok":p.returncode==0,"route_file_metadata":refs,"no_opaque_paths_or_secrets":True}))
+          units=subprocess.run(["systemctl","list-units","--type=service","--state=running","--no-legend","--plain"],capture_output=True,text=True,timeout=8)
+          u=[]
+          for l in units.stdout.splitlines():
+           name=l.split()[0] if l.split() else ""
+           if re.fullmatch(r"[A-Za-z0-9_.@-]+\.service",name) and re.search(r"telemt|mtproxy|mtg|tproxy|telegram",name,re.I):u.append(name)
+          print(json.dumps({"host":host,"running_proxy_units":sorted(u)}))
+          if host=="de89":
+           names=subprocess.check_output(["docker","ps","--format","{{.Names}}"],text=True).splitlines()
+           for name in names:
+            if not (re.fullmatch(r"[A-Za-z0-9_.-]{1,100}",name) and "mneby" in name.lower() and any(x in name.lower() for x in ("web","public","site"))):continue
+            d=json.loads(subprocess.check_output(["docker","inspect",name]))[0];env=dict(x.split("=",1) for x in d["Config"]["Env"])
+            flags={k:env.get(k,"absent") if env.get(k,"absent") in ("yes","no","true","false","1","0","absent","enabled","disabled") else "unexpected" for k in ("WEB_DNS_MT_PROXY_BONUS_ENABLED","WEB_DNS_MT_PROXY_BONUS_E2E_VERIFIED","WEB_DNS_MT_PROXY_BONUS_REVOKER_VERIFIED","WEB_TELEGRAM_WS_PROXY_ENABLED")}
+            routes={}
+            for k in ("WEB_DNS_MT_PROXY_BONUS_ROUTES_JSON","WEB_TELEGRAM_WS_PROXY_ROUTES_JSON"):
+             try:
+              z=json.loads(env.get(k,"null"));v=[]
+              if isinstance(z,list):
+               for e in z:
+                if not isinstance(e,dict):continue
+                h=e.get("host") or str(e.get("server","")).split("/",1)[0]
+                if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}",h):h="invalid"
+                route=e.get("route") if e.get("route") in ("direct","ru") else "invalid"
+                port=e.get("port") if type(e.get("port"))==int else (443 if k.endswith("WS_PROXY_ROUTES_JSON") else None)
+                v.append({"route":route,"host":h,"port":port})
+              routes[k]=v
+             except Exception:routes[k]="invalid"
+            print(json.dumps({"host":host,"public_web_container":name,"flags":flags,"route_hosts_only":routes,"no_secret_values":True}))
+          
+          PY
+          SSHPASS="$RU_PASSWORD" sshpass -e ssh "${opts[@]}" root@188.120.254.223 'python3 - ru188' <"$RUNNER_TEMP/metadata.py"
+          SSHPASS="$DE_PASSWORD" sshpass -e ssh "${opts[@]}" root@89.125.90.101 'python3 - de89' <"$RUNNER_TEMP/metadata.py"
