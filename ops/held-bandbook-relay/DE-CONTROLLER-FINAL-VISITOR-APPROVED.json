@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "action": "switch-exact-de-controller-private-visitors",
+  "operatorApproved": true,
+  "oldSourceWritersFenced": true,
+  "finalSealedBackupVerified": true,
+  "targetActualRestoreVerified": true,
+  "targetPrivateServicesReady": true,
+  "oldDeWebFenced": true,
+  "noDualWriters": true
+}
