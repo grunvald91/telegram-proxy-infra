@@ -1,0 +1,42 @@
+name: RU188 emergency MNEBY controller LIVE scoped owner-encrypted backup
+on:
+  push:
+    branches: [ops/ru188-mneby-controller-live-backup-20270102]
+    paths: ['.github/workflows/ru188-mneby-controller-live-backup.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ru188-mneby-controller-live-backup-20270102
+  cancel-in-progress: false
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    environment: node-fi
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test live-only parser fixture and held final gate separately
+        run: |
+          python3 -B ops/final-delta-20270101/mneby-controller-scoped-live.py --selftest
+          python3 -B ops/final-delta-20270101/mneby-controller-scoped-final.py --selftest
+      - name: Read-only exact live controller snapshot, encrypted on source
+        env:
+          SSHPASS: ${{ secrets.SERVER188_SSH_PASSWORD }}
+          HOST: 188.120.254.223
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSHPASS"
+          umask 077
+          known="$RUNNER_TEMP/ru188-live-known"
+          grep -E '^188\.120\.254\.223 ssh-ed25519 ' ops/mnebydns-owner-ssh-known_hosts > "$known"
+          test -s "$known"
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ConnectTimeout=12 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1)
+          stage="/var/tmp/mneby-controller-live-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sshpass -e ssh -T "${opts[@]}" root@"$HOST" "umask 077; mkdir -m700 -- '$stage'"
+          cleanup() { sshpass -e ssh -T "${opts[@]}" root@"$HOST" "rm -rf -- '$stage'" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          tar -C ops/final-delta-20270101 -cf - mneby-controller-scoped-live.py mneby-controller-scoped-final.py final-delta.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem | sshpass -e ssh -T "${opts[@]}" root@"$HOST" "umask 077; tar -C '$stage' -xf -"
+          sshpass -e ssh -T "${opts[@]}" root@"$HOST" "python3 -E -s -B '$stage/mneby-controller-scoped-live.py'"
