@@ -118,9 +118,13 @@ def selftest():
  assert "ListenStream=127.0.0.1:18865" in SOCKET and "127.0.0.1:55433" in SERVICE
  print("BY_DE_METER_HELD_FIXTURE_PASS")
 def main():
- p=argparse.ArgumentParser();p.add_argument("--mode",choices=("selftest","fence","repoint","enable","rollback","hold-proxy"),required=True);p.add_argument("--gate",type=Path);a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument("--mode",choices=("selftest","preflight","fence","repoint","enable","rollback","hold-proxy"),required=True);p.add_argument("--gate",type=Path);a=p.parse_args()
  if a.mode=="selftest":return selftest()
  os.umask(0o077);req(os.geteuid()==0,"root required");identity()
+ if a.mode=="preflight":
+  req(active(C) and bool(port(18859)) and port(18865)==["127.0.0.1:18865"],"source BY not ready")
+  req(Path("/usr/lib/systemd/systemd-socket-proxyd").is_file(),"official socket-proxyd missing")
+  role_check(CRED.read_text());print("BY_DE_PREFLIGHT_ROLE_READONLY_PASS;OWNER_AND_CUSTOMER_UNCHANGED");return
  g=protected(a.gate);validate(g,a.mode,dt.datetime.now(dt.timezone.utc))
  ROOT.mkdir(mode=0o700,exist_ok=True);req(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid==0 and stat.S_IMODE(ROOT.stat().st_mode)==0o700,"unsafe state root")
  with (ROOT/"lock").open("a") as lock:
