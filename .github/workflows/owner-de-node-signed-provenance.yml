@@ -1,0 +1,31 @@
+name: Verify official signed Node 22.16.0 binary provenance
+on:
+  push:
+    branches: [ops/de-node-official-signed-provenance-20270102]
+    paths: ['.github/workflows/owner-de-node-signed-provenance.yml']
+permissions:
+  contents: read
+jobs:
+  signed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf -- "$d"' EXIT
+          cd "$d"
+          base=https://nodejs.org/dist/v22.16.0
+          archive=node-v22.16.0-linux-x64.tar.xz
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 90 "$base/$archive" -o "$archive"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 20 "$base/SHASUMS256.txt" -o SHASUMS256.txt
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 20 "$base/SHASUMS256.txt.sig" -o SHASUMS256.txt.sig
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 20 https://raw.githubusercontent.com/nodejs/release-keys/aa9c60e03ede6da1e133786ee621a6083b3a5e71/gpg/pubring.kbx -o pubring.kbx
+          gpgv --keyring "$d/pubring.kbx" --status-fd 1 SHASUMS256.txt.sig SHASUMS256.txt | grep -E '^\[GNUPG:\] VALIDSIG '
+          test "$(awk '$2=="node-v22.16.0-linux-x64.tar.xz"{print $1}' SHASUMS256.txt)" = f4cb75bb036f0d0eddf6b79d9596df1aaab9ddccd6a20bf489be5abe9467e84e
+          printf '%s  %s\n' f4cb75bb036f0d0eddf6b79d9596df1aaab9ddccd6a20bf489be5abe9467e84e "$archive" | sha256sum -c -
+          tar -xOf "$archive" node-v22.16.0-linux-x64/bin/node > node
+          echo "NODE_OFFICIAL_BINARY_SHA256=$(sha256sum node | awk '{print $1}')"
+          echo "NODE_OFFICIAL_BINARY_BYTES=$(stat -c %s node)"
+          if test "$(sha256sum node | awk '{print $1}')" = 8142d37c6f2f372ef040419e7a111a6baf17df89f8078d02447d6c639ae20c1d; then echo EXISTING_DE_NODE_EXACT_OFFICIAL_MATCH=true; else echo EXISTING_DE_NODE_EXACT_OFFICIAL_MATCH=false; fi
