@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "source": "ru188",
+  "approved_at": "2027-01-02T09:57:09.103Z",
+  "operator_approved": true,
+  "target_doT_external_verified": true,
+  "target_personal_verified": true,
+  "old_writers_fenced": true,
+  "expected_sha256": "6f93b2ae6ba4d69838c88aab890e4abff11548b0412b144978b516bab40b26a4"
+}
