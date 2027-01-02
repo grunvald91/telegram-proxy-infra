@@ -36,7 +36,7 @@ def validate(g,mode,now):
  req(str(uuid.UUID(g["operation_id"]))==g["operation_id"],"invalid operation")
  req(-30<=(now-dt.datetime.fromisoformat(g["approved_at"].replace("Z","+00:00"))).total_seconds()<=900,"stale gate")
  if mode=="fence":req(g["target_never_accepted_writes"] is True and g["target_authority_verified"] is False,"fence state invalid")
- if mode in ("repoint","enable"):req(g["old_writers_fenced"] is True and g["target_authority_verified"] is True and g["old_authority_verified"] is False,"new authority not verified")
+ if mode in ("repoint","enable","verify-enable"):req(g["old_writers_fenced"] is True and g["target_authority_verified"] is True and g["old_authority_verified"] is False,"new authority not verified")
  if mode=="hold-proxy":req(g["target_never_accepted_writes"] is True,"possible new writes")
  if mode=="rollback":req(g["old_authority_verified"] is True and g["target_never_accepted_writes"] is True and g["target_authority_verified"] is False,"unsafe rollback")
 def validate_dsn(raw):
@@ -105,6 +105,13 @@ def enable_customer(journal,dsn):
  run(["systemctl","start",C],timeout=45);req(active(C) and bool(port(18859)),"customer not ready");identity()
  run(["systemctl","enable",S]);dsn.unlink(missing_ok=True)
  j["state"]="customer_active";status(journal,j);print("BY_DE_CUSTOMER_ACTIVE_OWNER_PRESERVED")
+def verify_enable(journal,dsn):
+ j=protected(journal);req(j["state"]=="customer_may_write" and active(C) and bool(port(18859)) and active(S) and port(18865)==["127.0.0.1:18865"],"customer actual ready state mismatch")
+ req((UNITDIR/S).read_text()==SOCKET and (UNITDIR/P).read_text()==SERVICE,"proxy identity drift")
+ identity();role_check(CRED.read_text())
+ run(["systemctl","enable",S]);req(run(["systemctl","is-enabled",S],check=False)=="enabled","socket restart persistence failed")
+ dsn.unlink(missing_ok=True);j["state"]="customer_active";status(journal,j)
+ print("BY_DE_CUSTOMER_ACTIVE_OWNER_PRESERVED;PROXY_PERSISTED;TEMP_CREDENTIAL_REMOVED")
 def rollback(journal,dsn):
  j=protected(journal);req(j["state"] in ("fenced","proxy_verified") and not active(C),"possible new writes; refuse rollback")
  stop_proxy();req(port(18865)==["127.0.0.1:18865"],"old reverse must first reconnect")
@@ -119,7 +126,7 @@ def selftest():
  assert "ListenStream=127.0.0.1:18865" in SOCKET and "127.0.0.1:55433" in SERVICE
  print("BY_DE_METER_HELD_FIXTURE_PASS")
 def main():
- p=argparse.ArgumentParser();p.add_argument("--mode",choices=("selftest","preflight","fence","repoint","enable","rollback","hold-proxy"),required=True);p.add_argument("--gate",type=Path);a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument("--mode",choices=("selftest","preflight","fence","repoint","enable","verify-enable","rollback","hold-proxy"),required=True);p.add_argument("--gate",type=Path);a=p.parse_args()
  if a.mode=="selftest":return selftest()
  os.umask(0o077);req(os.geteuid()==0,"root required");identity()
  if a.mode=="preflight":
@@ -134,7 +141,7 @@ def main():
   if a.mode=="hold-proxy":
    req(g["target_never_accepted_writes"] is True and protected(j)["state"]=="proxy_verified" and not active(C),"possible new writes")
    stop_proxy();print("BY_DE_NEW_PROXY_STOPPED_CUSTOMER_FENCED")
-  else:{"fence":fence,"repoint":repoint,"enable":enable_customer,"rollback":rollback}[a.mode](j,dsn)
+  else:{"fence":fence,"repoint":repoint,"enable":enable_customer,"verify-enable":verify_enable,"rollback":rollback}[a.mode](j,dsn)
 if __name__=="__main__":
  try:main()
  except Exception as e:print("BY_DE_METER_BLOCKED:"+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),file=sys.stderr);sys.exit(2)
