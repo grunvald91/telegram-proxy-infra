@@ -19,6 +19,7 @@ class ScopeTest(unittest.TestCase):
                             c.execute("CREATE TABLE "+t+"(id INTEGER)")
                         c.execute("CREATE TABLE audio_objects(object_key TEXT,size_bytes INTEGER,content_hash TEXT)")
                     else:c.execute("CREATE TABLE cache(id INTEGER)")
+            elif rel==m.CHANNEL_STATE:p.write_text(json.dumps({"channels":{"moscow":{"chat_id":-100001,"last_published_date":"2027-01-01"},"sochi":{"chat_id":-100002,"last_published_date":"2027-01-01"}}}))
             else:p.write_bytes(b"synthetic fixture only")
         self.db=self.root/"opt/bandsongbook-sync/sync.db"
         self.audio=self.root/"opt/bandsongbook-sync/audio_objects";self.audio.mkdir()
@@ -46,9 +47,28 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(len(aud),2)
         self.assertEqual([x["selected"] for x in sorted(aud,key=lambda x:x["name"])],[True,False])
         self.assertEqual(counts["audio_objects"],2);self.assertEqual(len(snaps),2)
+        publication=[r for r in rows if r["name"]=="rootfs/"+m.CHANNEL_STATE]
+        self.assertEqual(len(publication),1)
+        self.assertEqual(publication[0]["kind"],"legacy-state");self.assertTrue(publication[0]["selected"])
+        self.assertEqual(publication[0]["sha256"],hashlib.sha256((self.root/m.CHANNEL_STATE).read_bytes()).hexdigest())
         self.assertGreaterEqual(excluded,1)
         self.assertFalse(any("unrelated" in x["name"] or "old.py" in x["name"] or "mnebyvpn" in x["name"] for x in rows))
         self.assertEqual(len({x["name"] for x in rows}),len(rows))
+    def test_channel_state_missing_or_invalid_blocks_capture(self):
+        p=self.root/m.CHANNEL_STATE
+        raw=p.read_bytes()
+        for bad in (
+            {"channels":{"moscow":{"chat_id":-100001}}},
+            {"channels":{"moscow":{"chat_id":-100001},"sochi":{"chat_id":-100001}}},
+            {"channels":{"moscow":{"chat_id":-100001,"last_published_date":"not-a-date"},"sochi":{"chat_id":-100002}}},
+            {"channels":{"moscow":{"chat_id":-100001,"secret":"unrelated"},"sochi":{"chat_id":-100002}}},
+        ):
+            p.write_text(json.dumps(bad))
+            with self.assertRaises(RuntimeError):m.inventory(self.root,self.work)
+        p.write_bytes(raw+b" "*32769)
+        with self.assertRaises(RuntimeError):m.inventory(self.root,self.work)
+        p.unlink()
+        with self.assertRaises((RuntimeError,FileNotFoundError)):m.inventory(self.root,self.work)
     def test_hash_mismatch(self):
         self.add("fixture/x.bin",hash_override="0"*64)
         with self.assertRaises(RuntimeError):m.inventory(self.root,self.work)

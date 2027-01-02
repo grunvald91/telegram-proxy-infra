@@ -15,11 +15,13 @@ MAX_HASH=4*1024**3
 MAX_DELTA=768*1024**2
 MAX_DB=512*1024**2
 MAX_FILES=10000
+CHANNEL_STATE="opt/flight_bot/private_cache/channel_publication.json"
 EXACT={
 "opt/flight_bot/.env":"legacy-config",
 "etc/flight-bot/airlabs.env":"legacy-config",
 "etc/flight-bot-profile.key":"legacy-config",
 "opt/flight_bot/private_cache/discovery.sqlite3":"legacy-state",
+CHANNEL_STATE:"legacy-state",
 "opt/bandsongbook-sync/.env":"legacy-config",
 "opt/bandsongbook-sync/sync.db":"legacy-state"}
 CODE_EXT={".sh",".bash",".zsh",".py",".pyc",".js",".mjs",".cjs",".ts",".tsx",".jsx",".php",".rb",".pl",".go",".rs",".c",".h",".cpp",".java",".class",".jar",".dll",".so",".dylib",".exe",".msi",".bat",".cmd",".ps1",".wasm"}
@@ -60,13 +62,42 @@ def descriptor(root,rel,kind,selected=True,sqlite=False,baseline="1970-01-01T00:
     p=file_at(root,rel);a=p.stat();h=hash_file(p);b=p.stat()
     require((a.st_ino,a.st_size,a.st_mtime_ns)==(b.st_ino,b.st_size,b.st_mtime_ns),"source changed")
     return {"name":"rootfs/"+rel,"size":a.st_size,"sha256":h,"mtime_ns":a.st_mtime_ns,"kind":kind,"baseline":baseline,"selected":selected,"sqlite":sqlite}
+def validate_channel_state(root):
+    """Keep binding IDs plus dedupe dates; never log values or copy unrelated cache."""
+    p=file_at(root,CHANNEL_STATE)
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,"rb") as f:
+        before=os.fstat(f.fileno())
+        require(stat.S_ISREG(before.st_mode) and 2<=before.st_size<=32768,"invalid channel state file")
+        raw=f.read(32769);after=os.fstat(f.fileno())
+        require(len(raw)==before.st_size and (before.st_ino,before.st_size,before.st_mtime_ns)==(after.st_ino,after.st_size,after.st_mtime_ns),"channel state changed")
+    try:
+        payload=json.loads(raw)
+        require(isinstance(payload,dict) and set(payload)=={"channels"} and isinstance(payload["channels"],dict) and set(payload["channels"])=={"moscow","sochi"},"invalid flight channel state")
+        allowed={"chat_id","title","username","last_published_date","last_attempt_date","last_attempt_status","last_attempt_at","last_failure_alert_date"}
+        ids=[]
+        for row in payload["channels"].values():
+            require(isinstance(row,dict) and set(row)<=allowed and type(row.get("chat_id")) is int and row["chat_id"]<0,"invalid flight channel binding")
+            ids.append(row["chat_id"])
+            for key in ("title","username","last_attempt_status"):
+                if key in row:require(isinstance(row[key],str) and len(row[key])<=512,"invalid channel metadata")
+            for key in ("last_published_date","last_attempt_date","last_failure_alert_date"):
+                if row.get(key) is not None:require(isinstance(row[key],str) and len(row[key])==10 and dt.date.fromisoformat(row[key]).isoformat()==row[key],"invalid channel date")
+            if row.get("last_attempt_at") is not None:dt.datetime.fromisoformat(row["last_attempt_at"])
+        require(len(set(ids))==2,"duplicate flight channel binding")
+    except (ValueError,TypeError,KeyError):
+        raise RuntimeError("invalid flight channel publication state") from None
+    return hashlib.sha256(raw).hexdigest()
+
 def inventory(root,work):
     root=root.resolve(strict=True)
     entries=[];snapshots={};scopes=[];hash_bytes=0;excluded=0
+    state_hash=validate_channel_state(root)
     # Exact always-captured protected data/config; no old unit executable.
     for i,(rel,kind) in enumerate(EXACT.items()):
         p=file_at(root,rel);is_sql=rel.endswith((".db",".sqlite3"))
         row=descriptor(root,rel,kind,sqlite=is_sql);entries.append(row)
+        if rel==CHANNEL_STATE:require(row["sha256"]==state_hash,"channel state changed after validation")
         hash_bytes+=row["size"];scopes.append({"path":"/"+rel,"kind":kind,"present":True,"baseline":row["baseline"]})
         if is_sql:snapshots[rel]=snapshot(p,work/f"sqlite-{i}.db")
     data=root/"opt/flight_bot/data"
