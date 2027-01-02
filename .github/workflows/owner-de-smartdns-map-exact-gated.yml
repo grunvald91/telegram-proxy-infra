@@ -18,10 +18,10 @@ jobs:
         run: |
           set -euo pipefail; umask 077
           script=ops/final-delta-20270101/de-smartdns-map-transition-20270102.py
-          test "$(git hash-object "$script")" = 9c110acc8e5da561db86d7813a4696174b4ef90c
+          test "$(git hash-object "$script")" = e935b4645f77574f7999ae6e0c55dce219fce6be
           test "$(git hash-object ops/mnebydns-owner-ssh-known_hosts)" = 9ac1b1e48e212ad0277c3edb1b3fc68e36ac0548
           python3 -m py_compile "$script"
           expected="$(sha256sum "$script" | cut -d' ' -f1)"
           [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
           opts=(-T -F /dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$PWD/ops/mnebydns-owner-ssh-known_hosts" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=15 -o LogLevel=ERROR)
-          sshpass -e ssh "${opts[@]}" root@89.125.90.101 "set -eu; umask 077; p=/root/de-smartdns-map-transition-20270102.py; test ! -e \$p; cat > \$p; test \$(sha256sum \$p | cut -d' ' -f1) = $expected; python3 -m py_compile \$p; systemd-run --wait --pipe --collect --unit=de-smartdns-map-transition-20270102 --property=RuntimeMaxSec=180 --property=TimeoutStopSec=45 /usr/bin/python3 -u \$p" < "$script"
+          sshpass -e ssh "${opts[@]}" root@89.125.90.101 "set -eu; umask 077; p=/root/de-smartdns-map-transition-v2-20270102.py; test ! -e \$p; cat > \$p; test \$(sha256sum \$p | cut -d' ' -f1) = $expected; python3 -m py_compile \$p; systemd-run --wait --pipe --collect --unit=de-smartdns-map-transition-v2-20270102 --property=RuntimeMaxSec=180 --property=TimeoutStopSec=45 /usr/bin/python3 -u \$p" < "$script"
