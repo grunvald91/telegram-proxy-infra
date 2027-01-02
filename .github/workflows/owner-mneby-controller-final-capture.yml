@@ -29,4 +29,4 @@ jobs:
           python3 "$rel/mneby-controller-scoped-final.py" --selftest
           d="/root/mneby-controller-final-$GITHUB_RUN_ID"
           [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
-          tar -C "$rel" -cf - mneby-controller-scoped-final.py final-delta.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem MNEBY-CONTROLLER-CAPTURE-APPROVED.json | "${sshcmd[@]}" "set -eu; umask 077; install -d -m 700 '$d'; tar -C '$d' -xf -; chmod 600 '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'; python3 '$d/mneby-controller-scoped-final.py' --gate '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'"
+          tar -C "$rel" -cf - mneby-controller-scoped-final.py final-delta.py mnebyvpn_seal.py mnebyvpn-recovery-public.pem MNEBY-CONTROLLER-CAPTURE-APPROVED.json | "${sshcmd[@]}" "set -eu; umask 077; install -d -m 700 '$d'; tar -C '$d' --no-same-owner -xf -; chmod 600 '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'; python3 '$d/mneby-controller-scoped-final.py' --gate '$d/MNEBY-CONTROLLER-CAPTURE-APPROVED.json'"
